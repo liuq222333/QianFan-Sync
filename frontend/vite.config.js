@@ -2,6 +2,9 @@
 import vue from '@vitejs/plugin-vue'
 import { resolve } from 'path'
 
+// Waitress 默认监听 IPv4，避免 localhost 优先解析到 ::1。
+const backendUrl = `http://127.0.0.1:${process.env.SAU_PORT || 5409}`
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [vue()],
@@ -22,96 +25,96 @@ export default defineConfig({
     open: true,
     proxy: {
       '/login': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
         timeout: 120000,
         proxyTimeout: 120000,
       },
       '/upload': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/uploadSave': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/getFiles': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/getFile': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/deleteFile': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/getAccounts': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/getValidAccounts': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/deleteAccount': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/postVideo': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
         timeout: 120000,
         proxyTimeout: 120000,
       },
       '/postVideoBatch': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
         timeout: 120000,
         proxyTimeout: 120000,
       },
       '/updateUserinfo': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/uploadCookie': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/downloadCookie': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/syncProfile': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
         timeout: 120000,
         proxyTimeout: 120000,
       },
       '/openCreatorCenter': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/checkAccount': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
         timeout: 120000,
         proxyTimeout: 120000,
       },
       // cookie 字符串导入账号（BasePlatform.import_cookie）
       '/importAccount': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
         timeout: 120000,
         proxyTimeout: 120000,
       },
       '/platforms': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
       '/api': {
-        target: 'http://localhost:5409',
+        target: backendUrl,
         changeOrigin: true,
       },
     }

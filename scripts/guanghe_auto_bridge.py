@@ -1,0 +1,942 @@
+# -*- coding: utf-8 -*-
+"""剪辑成品 -> QianFan-Sync（千帆）-> 淘宝光合 自动发布桥接。
+
+不修改 QianFan-Sync 源码，只调用它运行在 127.0.0.1:5409 的本地接口：
+  POST /api/materials/upload   上传成品到千帆素材库，得到 material_id
+  POST /batch/preview          用内容表格组装 rows 生成分配方案与 digest
+  POST /batch/runs             按方案执行（演练或正式）
+  GET  /batch/runs/<rid>       轮询结果
+  GET  /batch/options          校验账号与创作者声明
+
+信息获取沿用旧项目「创作罐头自动发布」的逻辑：
+  - 内容来自内容表格（CSV/XLSX），按成品文件名 / 所在编号文件夹 / 剪辑工具
+    work/state.json 的 referenceCode 匹配表格「编号」列；
+  - 表格「发布ID」已有值或任意单元格为「跳过」的行不再发布；
+  - 正式发布成功后回填「发布账号」「发布ID」；本地 JSON 台账防止重复上传/重复发布。
+
+用法（在 QianFan-Sync 根目录或剪辑工具根目录）：
+  python -X utf8 scripts\\guanghe_auto_bridge.py --check
+  python -X utf8 scripts\\guanghe_auto_bridge.py --scan
+  python -X utf8 scripts\\guanghe_auto_bridge.py --once
+  python -X utf8 scripts\\guanghe_auto_bridge.py
+  python -X utf8 scripts\\guanghe_auto_bridge.py --status
+  python -X utf8 scripts\\guanghe_auto_bridge.py --formal
+
+方案 A 部署（剪辑电脑跑桥接，发布电脑跑千帆）时，把 guanghe_auto_bridge.json 的
+api_base 改成「发布电脑的 Tailscale IP」：http://100.x.y.z:5409。
+只使用 Python 标准库；XLSX 表格需要 openpyxl（千帆后端虚拟环境已自带）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import os
+import re
+import stat
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_CONFIG_PATH = SCRIPT_DIR / "guanghe_auto_bridge.json"
+
+DEFAULT_CONFIG = {
+    "api_base": "http://127.0.0.1:5409",
+    "table_path": "",
+    "editor_root": "",
+    "watch_dirs": [],
+    "account_id": 2,
+    "account_name": "阿巴巴巴",
+    "account_domains": ["美妆", "家居", "服饰"],
+    "declaration": "内容含营销信息",
+    "dry_run": True,
+    "link_product": False,
+    "join_topic": False,
+    "products": 1,
+    "videos": 1,
+    "batch_size": 5,
+    "title_limit": 30,
+    "poll_interval": 10,
+    "stable_seconds": 5,
+    "max_per_cycle": 1,
+    "run_timeout_seconds": 3600,
+    "backfill_table": True,
+    "retry_failed": False,
+    "ledger_path": "guanghe_auto_bridge_ledger.json",
+    "log_path": "guanghe_auto_bridge.log",
+}
+
+_NUM_SUFFIX = re.compile(r"^(.+?)_(\d+)$")
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_CONFIG: dict = {}
+
+
+# ------------------------------------------------------------------ 基础工具
+
+def now_text() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log(message: str, cfg: dict | None = None) -> None:
+    line = f"[{now_text()}] {message}"
+    print(line, flush=True)
+    cfg = cfg if cfg is not None else _CONFIG
+    path = cfg.get("_log_path")
+    if path:
+        try:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+
+
+def normalize_code(value: str) -> str:
+    """与剪辑工具一致的编号规范化：NFKC + 去空白 + 小写。"""
+    return unicodedata.normalize("NFKC", value or "").strip().casefold()
+
+
+def _abs_key(path: str | os.PathLike) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _json_dumps(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
+# ------------------------------------------------------------------ 配置
+
+def _default_editor_root() -> str:
+    """脚本位于 <剪辑工具>/tools/guanghe/ 时自动识别剪辑工具根目录。"""
+    script = Path(__file__).resolve()
+    if len(script.parents) > 2:
+        candidate = script.parents[2]
+        if (candidate / "run.py").is_file() or (candidate / "server").is_dir():
+            return str(candidate)
+    return ""
+
+
+def load_config(config_path: Path) -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if config_path.is_file():
+        try:
+            loaded = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            raise SystemExit(f"读取配置失败 {config_path}: {exc}")
+        if not isinstance(loaded, dict):
+            raise SystemExit(f"配置文件格式错误：{config_path}")
+        cfg.update(loaded)
+    base = config_path.resolve().parent
+    if not cfg.get("editor_root"):
+        cfg["editor_root"] = _default_editor_root()
+    editor_root = Path(cfg["editor_root"]) if cfg.get("editor_root") else None
+    # 相对路径：监听目录和内容表格相对剪辑工具根目录；台账/日志相对配置文件目录
+    watch_dirs = []
+    for item in cfg.get("watch_dirs") or []:
+        p = Path(str(item))
+        watch_dirs.append(str(p if p.is_absolute() or editor_root is None else (editor_root / p)))
+    cfg["watch_dirs"] = watch_dirs
+    if cfg.get("table_path"):
+        tp = Path(str(cfg["table_path"]))
+        if not tp.is_absolute() and editor_root is not None:
+            cfg["table_path"] = str(editor_root / tp)
+    for key in ("ledger_path", "log_path"):
+        value = cfg.get(key) or DEFAULT_CONFIG[key]
+        p = Path(value)
+        cfg["_" + key] = str(p if p.is_absolute() else (base / p))
+    cfg["_config_path"] = str(config_path)
+    return cfg
+
+
+def check_api_base(cfg: dict) -> str:
+    base = str(cfg.get("api_base") or "").strip()
+    if not base or "<" in base or ">" in base or not re.match(r"^https?://", base):
+        raise RuntimeError(
+            "api_base 尚未配置：请把 guanghe_auto_bridge.json 的 api_base 改成 "
+            "http://<发布电脑的 Tailscale IP>:5409（例如 http://100.88.1.2:5409）"
+        )
+    return base.rstrip("/")
+
+
+# ------------------------------------------------------------------ 内容表格
+
+def read_table(path: str | os.PathLike) -> dict:
+    """读取 CSV/XLSX 第一张工作表，返回 headers / rows / encoding / kind。"""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"表格文件不存在：{p}")
+    suffix = p.suffix.lower()
+    if suffix == ".csv":
+        raw = p.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            encoding = "utf-8-sig"
+        else:
+            encoding = None
+            for candidate in ("utf-8", "gb18030"):
+                try:
+                    raw.decode(candidate)
+                    encoding = candidate
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if encoding is None:
+                encoding = "gb18030"
+        text = raw.decode(encoding, "replace")
+        parsed = list(csv.reader(io.StringIO(text, newline="")))
+        if not parsed:
+            return {"headers": [], "rows": [], "encoding": encoding, "kind": "csv"}
+        headers = [h.strip().lstrip("\ufeff") for h in parsed[0]]
+        while headers and headers[-1] == "":
+            headers.pop()
+        rows = []
+        for raw_row in parsed[1:]:
+            if not any(str(c).strip() for c in raw_row):
+                continue
+            rows.append({headers[i]: (raw_row[i].strip() if i < len(raw_row) else "")
+                         for i in range(len(headers))})
+        return {"headers": headers, "rows": rows, "encoding": encoding, "kind": "csv"}
+
+    if suffix in (".xlsx", ".xlsm"):
+        try:
+            from openpyxl import load_workbook
+        except ImportError as exc:
+            raise RuntimeError("读取 XLSX 需要 openpyxl（请使用千帆 backend/.venv 的 Python 运行）") from exc
+        book = load_workbook(p, read_only=True, data_only=True)
+        try:
+            sheet = book.worksheets[0]
+            iterator = sheet.iter_rows(values_only=True)
+            first = next(iterator, None)
+            if first is None:
+                return {"headers": [], "rows": [], "encoding": None, "kind": "xlsx"}
+            headers = [("" if c is None else str(c).strip()) for c in first]
+            while headers and headers[-1] == "":
+                headers.pop()
+            rows = []
+            for raw_row in iterator:
+                if raw_row is None or all(c is None or str(c).strip() == "" for c in raw_row):
+                    continue
+                rows.append({headers[i]: ("" if i >= len(raw_row) or raw_row[i] is None
+                                          else str(raw_row[i]).strip())
+                             for i in range(len(headers)) if headers[i]})
+            return {"headers": headers, "rows": rows, "encoding": None, "kind": "xlsx"}
+        finally:
+            book.close()
+    raise ValueError(f"不支持的表格格式：{p.suffix or '（无扩展名）'}（仅支持 .csv / .xlsx / .xlsm）")
+
+
+def build_table_index(table: dict) -> dict[str, dict]:
+    index: dict[str, dict] = {}
+    for row in table["rows"]:
+        code = normalize_code(row.get("编号", ""))
+        if code and code not in index:
+            index[code] = row
+    return index
+
+
+def row_block_reason(row: dict) -> str:
+    """表格行是否已被标记为不可发布。"""
+    publish_id = (row.get("发布ID") or row.get("发布视频id") or "").strip()
+    if publish_id:
+        return f"表格已有发布ID（{publish_id}）"
+    if any((str(v or "")).strip() == "跳过" for v in row.values()):
+        return "表格标记了跳过"
+    return ""
+
+
+def backfill_table(cfg: dict, code: str, publish_id: str, account_name: str) -> bool:
+    """正式发布成功后，把发布账号/发布ID 回填到表格对应「编号」行。"""
+    p = Path(cfg["table_path"])
+    if p.suffix.lower() != ".csv":
+        log(f"表格是 {p.suffix}，未实现 XLSX 回填；发布结果已记录在台账（编号 {code}，发布ID {publish_id}）", cfg)
+        return False
+    raw = p.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        encoding = "utf-8-sig"
+    else:
+        encoding = None
+        for candidate in ("utf-8", "gb18030"):
+            try:
+                raw.decode(candidate)
+                encoding = candidate
+                break
+            except UnicodeDecodeError:
+                continue
+        if encoding is None:
+            encoding = "gb18030"
+    text = raw.decode(encoding)
+    rows = list(csv.reader(io.StringIO(text, newline="")))
+    if not rows:
+        return False
+    header = [h.strip().lstrip("\ufeff") for h in rows[0]]
+    if "编号" not in header:
+        log("表格缺少「编号」列，无法回填", cfg)
+        return False
+    code_col = header.index("编号")
+
+    def ensure_col(name: str) -> int:
+        current = [str(h).strip().lstrip("\ufeff") for h in rows[0]]
+        if name in current:
+            return current.index(name)
+        rows[0].append(name)
+        width = len(rows[0])
+        for r in rows[1:]:
+            if len(r) < width:
+                r.extend([""] * (width - len(r)))
+        return width - 1
+
+    account_col = ensure_col("发布账号")
+    if "发布ID" in header:
+        id_col = header.index("发布ID")
+    elif "发布视频id" in header:
+        id_col = header.index("发布视频id")
+    else:
+        id_col = ensure_col("发布ID")
+
+    target = normalize_code(code)
+    changed = False
+    for r in rows[1:]:
+        if len(r) <= code_col:
+            continue
+        if normalize_code(r[code_col]) != target:
+            continue
+        if len(r) <= account_col:
+            r.extend([""] * (account_col - len(r) + 1))
+        if len(r) <= id_col:
+            r.extend([""] * (id_col - len(r) + 1))
+        if account_name and r[account_col] != account_name:
+            r[account_col] = account_name
+            changed = True
+        if publish_id:
+            existing = [x.strip() for x in (r[id_col] or "").split(",") if x.strip()]
+            if publish_id not in existing:
+                existing.append(publish_id)
+                r[id_col] = ",".join(existing)
+                changed = True
+        break
+    if not changed:
+        return False
+    out = io.StringIO(newline="")
+    csv.writer(out, lineterminator="\r\n").writerows(rows)
+    data = out.getvalue().encode(encoding)
+    tmp = p.with_name(p.name + ".tmp")
+    try:
+        tmp.write_bytes(data)
+    except OSError as exc:
+        log(f"写表格临时文件失败：{exc}", cfg)
+        return False
+    try:
+        os.replace(tmp, p)
+        return True
+    except OSError as exc:
+        try:
+            if not (p.stat().st_mode & stat.S_IWRITE):
+                os.chmod(p, p.stat().st_mode | stat.S_IWRITE)
+                os.replace(tmp, p)
+                return True
+        except OSError:
+            pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        log(f"表格回填失败（{p}）：{exc}。发布结果已记录在台账，可稍后手动补录或清只读后重试。", cfg)
+        return False
+
+
+# ------------------------------------------------------------------ 剪辑成品发现
+
+def load_state_map(editor_root: str) -> dict:
+    """读取剪辑工具 work/state.json，建立 (输出目录, 文件名) -> 任务记录 的映射。"""
+    result: dict = {}
+    if not editor_root:
+        return result
+    path = Path(editor_root) / "work" / "state.json"
+    if not path.is_file():
+        return result
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return result
+    if not isinstance(data, dict):
+        return result
+    for record in data.values():
+        if not isinstance(record, dict):
+            continue
+        if record.get("status") != "done" or not record.get("output") or not record.get("outDir"):
+            continue
+        key = (_abs_key(record["outDir"]), str(record["output"]).lower())
+        result[key] = record
+    return result
+
+
+def candidate_codes(path: Path, state_map: dict) -> list[str]:
+    """按优先级生成用于匹配表格编号的候选：state.referenceCode、父文件夹名、去序号的文件名。"""
+    stem = path.stem
+    raw: list[str] = []
+    record = state_map.get((_abs_key(path.parent), path.name.lower()))
+    if record:
+        if record.get("referenceCode"):
+            raw.append(str(record["referenceCode"]))
+        if record.get("outputGroup"):
+            raw.append(str(record["outputGroup"]))
+    if path.parent.name:
+        raw.append(path.parent.name)
+    match = _NUM_SUFFIX.match(stem)
+    if match:
+        raw.append(match.group(1))
+    raw.append(stem)
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for value in raw:
+        normalized = normalize_code(value)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            ordered.append(normalized)
+    return ordered
+
+
+def is_candidate_video(name: str) -> bool:
+    low = name.lower()
+    if not low.endswith(".mp4"):
+        return False
+    if name.startswith(".") or ".partial" in low:
+        return False
+    return True
+
+
+def ledger_skip(cfg: dict, ledger: dict, full_key: str, sig: str) -> str:
+    entry = ledger["processed"].get(full_key)
+    if not entry or entry.get("sig") != sig:
+        return ""
+    status = entry.get("status")
+    if status in ("success", "submitting", "unknown"):
+        return f"台账状态 {status}"
+    if status == "filled" and cfg["dry_run"]:
+        return "台账已有演练记录"
+    if status in ("failed", "skipped") and not cfg.get("retry_failed"):
+        return f"台账状态 {status}（如需重试请加 --retry-failed）"
+    return ""
+
+
+def scan_outputs(cfg: dict, table_index: dict, state_map: dict, ledger: dict,
+                 observed: dict, *, continuous: bool) -> list[dict]:
+    """扫描输出目录，返回已稳定、匹配表格、可提交的成品列表。"""
+    ready: list[dict] = []
+    seen_now: dict[str, str] = {}
+    stable_seconds = float(cfg.get("stable_seconds", 5))
+    now = time.time()
+    for root in cfg.get("watch_dirs") or []:
+        root_path = Path(root)
+        if not root_path.is_dir():
+            continue
+        for dirpath, dirs, files in os.walk(root_path):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in sorted(files):
+                if not is_candidate_video(name):
+                    continue
+                path = Path(dirpath) / name
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                if st.st_size <= 0:
+                    continue
+                sig = f"{st.st_size}:{st.st_mtime_ns}"
+                full_key = _abs_key(path)
+                seen_now[full_key] = sig
+                if now - st.st_mtime < stable_seconds:
+                    continue
+                if continuous and observed.get(full_key) != sig:
+                    continue
+                code = ""
+                for candidate in candidate_codes(path, state_map):
+                    if candidate in table_index:
+                        code = candidate
+                        break
+                if not code:
+                    continue
+                row = table_index[code]
+                if row_block_reason(row):
+                    continue
+                if ledger_skip(cfg, ledger, full_key, sig):
+                    continue
+                ready.append({
+                    "path": str(path),
+                    "full_key": full_key,
+                    "sig": sig,
+                    "size": st.st_size,
+                    "code": (row.get("编号") or "").strip(),
+                    "row": row,
+                })
+    if continuous:
+        observed.clear()
+        observed.update(seen_now)
+    ready.sort(key=lambda item: item["path"].lower())
+    return ready
+
+
+# ------------------------------------------------------------------ 千帆 HTTP 接口
+
+def _http_json(method: str, url: str, payload: dict | None = None, timeout: float = 60.0):
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")
+        try:
+            msg = json.loads(body).get("msg") or body
+        except Exception:
+            msg = body
+        raise RuntimeError(f"HTTP {exc.code}: {str(msg)[:400]}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"无法连接千帆后端 {url}（{exc.reason}）。请确认：发布电脑已运行 QianFan-Sync 并允许远程访问"
+            "（scripts\\start-local-tailscale.bat 或 start.bat，监听 0.0.0.0:5409）；Windows 防火墙已放行 TCP 5409；"
+            "两台电脑 Tailscale 都在线（tailscale status / tailscale ping）"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"请求千帆后端失败 {url}: {exc}") from exc
+    try:
+        obj = json.loads(body)
+    except ValueError as exc:
+        raise RuntimeError(f"千帆返回不是 JSON：{body[:300]}") from exc
+    if isinstance(obj, dict):
+        if "code" in obj and obj.get("code") not in (None, 200):
+            raise RuntimeError(str(obj.get("msg") or obj)[:400])
+        if "data" in obj and "code" in obj:
+            return obj["data"]
+    return obj
+
+
+def upload_material(api_base: str, file_path: str, timeout: float = 900.0) -> str:
+    """multipart 上传成品到千帆素材库，返回 material_id。"""
+    path = Path(file_path)
+    boundary = "----GuangheBridge" + uuid.uuid4().hex
+    filename = path.name.replace('"', "_")
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        "Content-Type: video/mp4\r\n\r\n"
+    ).encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    body = head + path.read_bytes() + tail
+    request = urllib.request.Request(
+        api_base.rstrip("/") + "/api/materials/upload",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                 "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        raise RuntimeError(f"上传素材失败 HTTP {exc.code}: {raw[:400]}") from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(f"上传素材失败：{exc}") from exc
+    try:
+        obj = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"上传素材返回不是 JSON：{raw[:300]}") from exc
+    if not isinstance(obj, dict) or obj.get("code") != 200:
+        raise RuntimeError(f"上传素材被拒绝：{str(obj)[:400]}")
+    material_id = (obj.get("data") or {}).get("id")
+    if not material_id:
+        raise RuntimeError(f"上传素材未返回素材 ID：{str(obj)[:400]}")
+    return str(material_id)
+
+
+def check_backend(cfg: dict) -> dict:
+    api_base = check_api_base(cfg)
+    options = _http_json("GET", api_base + "/batch/options")
+    accounts = options.get("accounts") or []
+    account = next((a for a in accounts if a.get("id") == cfg["account_id"]), None)
+    if not account:
+        raise RuntimeError(f"千帆里找不到账号 id={cfg['account_id']}（可用：{[(a.get('id'), a.get('name')) for a in accounts]}）")
+    if account.get("status") != 1:
+        raise RuntimeError(f"千帆账号 {account.get('name')}（id={account.get('id')}）登录失效或不可用")
+    if cfg.get("account_name") and account.get("name") != cfg["account_name"]:
+        log(f"注意：配置账号名「{cfg['account_name']}」与千帆账号 id={cfg['account_id']} 的「{account.get('name')}」不一致，按 id 执行", cfg)
+    declarations = options.get("declarations") or []
+    if cfg["declaration"] not in declarations:
+        raise RuntimeError(f"创作者声明「{cfg['declaration']}」不在千帆可选范围：{declarations}")
+    return options
+
+
+def build_payload(cfg: dict, material_id: str, row: dict) -> dict:
+    item = {
+        "material_id": material_id,
+        "code": (row.get("编号") or "").strip(),
+        "title": (row.get("标题") or "").strip(),
+        "body": (row.get("文案") or "").strip(),
+        "domain": (row.get("领域") or "").strip(),
+        "product_link": (row.get("商品链接") or "").strip(),
+        "product_name": (row.get("商品名称") or "").strip(),
+        "topic": (row.get("话题") or "").strip(),
+    }
+    return {
+        "products": int(cfg["products"]),
+        "videos": int(cfg["videos"]),
+        "batch_size": int(cfg["batch_size"]),
+        "title_limit": int(cfg["title_limit"]),
+        "dry_run": bool(cfg["dry_run"]),
+        "link_product": bool(cfg["link_product"]),
+        "join_topic": bool(cfg["join_topic"]),
+        "declaration": cfg["declaration"],
+        "accounts": [{"id": int(cfg["account_id"]), "domains": list(cfg.get("account_domains") or [])}],
+        "rows": [item],
+    }
+
+
+def wait_run(cfg: dict, api_base: str, rid: str) -> dict:
+    deadline = time.time() + float(cfg.get("run_timeout_seconds", 3600))
+    last_note = ""
+    while True:
+        detail = _http_json("GET", f"{api_base}/batch/runs/{rid}")
+        status = detail.get("status")
+        items = detail.get("items") or []
+        summary = "，".join(
+            f"{item.get('filename') or item.get('code')}:{item.get('status')}"
+            + (f"({item.get('message')})" if item.get("message") else "")
+            for item in items
+        )
+        note = f"{status}|{summary}"
+        if note != last_note:
+            log(f"千帆任务 {rid}：{status} {summary}", cfg)
+            last_note = note
+        if status == "done":
+            return detail
+        if time.time() > deadline:
+            raise RuntimeError(f"等待千帆任务 {rid} 超时，任务可能仍在运行，请到千帆页面查看")
+        time.sleep(3)
+
+
+# ------------------------------------------------------------------ 台账
+
+def load_ledger(path: str | os.PathLike) -> dict:
+    p = Path(path)
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    else:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("processed", {})
+    return data
+
+
+def save_ledger(path: str | os.PathLike, ledger: dict) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(_json_dumps(ledger), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def record_entry(cfg: dict, ledger: dict, cand: dict, **fields) -> None:
+    entry = {
+        "file": cand["path"],
+        "sig": cand["sig"],
+        "code": cand["code"],
+        "account": cfg.get("account_name", ""),
+        "updated_at": now_text(),
+    }
+    entry.update(fields)
+    ledger["processed"][cand["full_key"]] = entry
+    save_ledger(cfg["_ledger_path"], ledger)
+
+
+# ------------------------------------------------------------------ 单条处理
+
+def process_candidate(cfg: dict, cand: dict, ledger: dict) -> bool:
+    api_base = cfg["api_base"].rstrip("/")
+    row = cand["row"]
+    name = Path(cand["path"]).name
+    log(f"开始处理 {name}（编号 {cand['code']}，{cand['size'] / 1024 / 1024:.1f} MB）", cfg)
+
+    material_id = ""
+    rid = ""
+    try:
+        material_id = upload_material(api_base, cand["path"])
+        log(f"已上传千帆素材库：material_id={material_id}", cfg)
+
+        payload = build_payload(cfg, material_id, row)
+        preview = _http_json("POST", api_base + "/batch/preview", payload)
+        notes = preview.get("notes") or []
+        if notes:
+            log("千帆预览提示：" + "；".join(str(n) for n in notes), cfg)
+        items = preview.get("items") or []
+        if not items:
+            raise RuntimeError("千帆预览没有可分配的条目（请检查领域、账号配额、表格字段）")
+        if not any(str(i.get("material_id")) == material_id for i in items):
+            raise RuntimeError("千帆预览结果未包含本次上传的素材")
+        digest = preview.get("digest")
+        if not digest:
+            raise RuntimeError("千帆预览未返回 digest")
+
+        run_payload = dict(payload, digest=digest, confirm=(not cfg["dry_run"]))
+        started = _http_json("POST", api_base + "/batch/runs", run_payload)
+        rid = str((started or {}).get("id") or "")
+        if not rid:
+            raise RuntimeError("千帆未返回运行 ID")
+        log(f"已提交千帆批量任务 run_id={rid}（{'演练模式，不点击发布' if cfg['dry_run'] else '正式发布'}）", cfg)
+
+        detail = wait_run(cfg, api_base, rid)
+    except Exception as exc:
+        status = "unknown" if rid else "failed"
+        message = str(exc)[:500]
+        log(f"{name} 处理失败（{status}）：{message}", cfg)
+        record_entry(cfg, ledger, cand, status=status, message=message,
+                     material_id=material_id, run_id=rid, dry_run=bool(cfg["dry_run"]),
+                     publish_id="")
+        return False
+
+    items = detail.get("items") or []
+    mine = next((i for i in items if str(i.get("material_id")) == material_id),
+                items[0] if items else {})
+    status = str(mine.get("status") or "failed")
+    publish_id = str(mine.get("publish_id") or "").strip()
+    message = str(mine.get("message") or detail.get("message") or "")[:500]
+
+    record_entry(cfg, ledger, cand, status=status, message=message,
+                 material_id=material_id, run_id=rid, dry_run=bool(cfg["dry_run"]),
+                 publish_id=publish_id)
+
+    if status == "filled":
+        log(f"{name} 演练完成（已上传并填写表单，未点击发布）", cfg)
+        return True
+    if status == "success":
+        log(f"{name} 发布成功，视频ID={publish_id or '（未取到）'}", cfg)
+        if not cfg["dry_run"] and cfg.get("backfill_table", True):
+            if publish_id:
+                if backfill_table(cfg, cand["code"], publish_id, cfg.get("account_name", "")):
+                    log(f"已回填表格：编号 {cand['code']} -> 发布账号 {cfg.get('account_name')}，发布ID {publish_id}", cfg)
+            else:
+                log(f"发布成功但未取到视频ID，未回填表格（编号 {cand['code']}，请到光合后台核实）", cfg)
+        return True
+    log(f"{name} 未成功：状态 {status}，{message or '无附加信息'}", cfg)
+    return False
+
+
+# ------------------------------------------------------------------ 入口
+
+def resolve_watch_dirs(cfg: dict, override: list[str] | None) -> None:
+    if override:
+        cfg["watch_dirs"] = [str(Path(p).resolve()) for p in override]
+
+
+def cmd_status(cfg: dict) -> int:
+    ledger = load_ledger(cfg["_ledger_path"])
+    entries = list(ledger["processed"].values())
+    print(f"台账：{cfg['_ledger_path']}")
+    print(f"共 {len(entries)} 条记录")
+    counts: dict[str, int] = {}
+    for e in entries:
+        counts[str(e.get("status"))] = counts.get(str(e.get("status")), 0) + 1
+    for key, value in sorted(counts.items()):
+        print(f"  {key}: {value}")
+    recent = sorted(entries, key=lambda e: str(e.get("updated_at") or ""), reverse=True)[:10]
+    for e in recent:
+        print(f"  [{e.get('updated_at')}] {e.get('code')} {Path(str(e.get('file') or '')).name} "
+              f"{e.get('status')} run={e.get('run_id') or '-'} id={e.get('publish_id') or '-'}")
+    return 0
+
+
+def cmd_check(cfg: dict) -> int:
+    """部署自检：配置/表格/输出目录/千帆连通性与账号声明。"""
+    problems: list[str] = []
+    print(f"配置文件：{cfg['_config_path']}")
+    print(f"千帆地址：{cfg.get('api_base')}")
+    print(f"剪辑工具：{cfg.get('editor_root') or '（未设置）'}")
+    print(f"运行模式：{'演练（只填写不发布）' if cfg['dry_run'] else '正式发布'} | "
+          f"账号：{cfg.get('account_name')}(id={cfg['account_id']}) | 声明：{cfg['declaration']} | 标题上限：{cfg['title_limit']}")
+
+    try:
+        table = read_table(cfg["table_path"])
+        index = build_table_index(table)
+        print(f"[OK] 内容表格：{cfg['table_path']}（{len(table['rows'])} 行，{len(index)} 个编号）")
+        headers = set(table["headers"])
+        for required in ("编号", "标题", "文案", "领域"):
+            if required not in headers:
+                problems.append(f"内容表格缺少列：{required}")
+    except Exception as exc:
+        problems.append(f"内容表格不可用：{exc}")
+        print(f"[X] 内容表格：{exc}")
+
+    watch = cfg.get("watch_dirs") or []
+    if not watch:
+        problems.append("watch_dirs 为空")
+    for root in watch:
+        p = Path(root)
+        if p.is_dir():
+            count = sum(1 for f in p.rglob("*.mp4") if f.is_file() and not f.name.startswith(".") and ".partial" not in f.name.lower())
+            print(f"[OK] 监听目录：{p}（{count} 个 mp4）")
+        else:
+            print(f"[!] 监听目录不存在（对应模板未使用可忽略）：{p}")
+
+    state_json = Path(cfg["editor_root"]) / "work" / "state.json" if cfg.get("editor_root") else None
+    if state_json and state_json.is_file():
+        print(f"[OK] 剪辑任务记录：{state_json}（{len(load_state_map(cfg['editor_root']))} 条 done 记录）")
+    else:
+        print("[!] 未找到剪辑工具 work/state.json（仍可按编号文件夹名/文件名匹配）")
+
+    try:
+        api_base = check_api_base(cfg)
+        options = _http_json("GET", api_base + "/batch/options")
+        accounts = options.get("accounts") or []
+        account = next((a for a in accounts if a.get("id") == cfg["account_id"]), None)
+        print(f"[OK] 千帆后端可达：{api_base}")
+        print(f"     可用淘宝光合账号：{[(a.get('id'), a.get('name'), a.get('status')) for a in accounts]}")
+        if not account:
+            problems.append(f"千帆中找不到账号 id={cfg['account_id']}")
+        elif account.get("status") != 1:
+            problems.append(f"账号 {account.get('name')} 登录失效（status={account.get('status')}）")
+        declarations = options.get("declarations") or []
+        if cfg["declaration"] not in declarations:
+            problems.append(f"创作者声明「{cfg['declaration']}」不在千帆可选范围：{declarations}")
+        else:
+            print(f"[OK] 创作者声明可用：{cfg['declaration']}")
+    except Exception as exc:
+        problems.append(str(exc))
+        print(f"[X] 千帆后端检查失败：{exc}")
+
+    if problems:
+        print("\n检查未通过：")
+        for item in problems:
+            print(f"  - {item}")
+        return 1
+    print("\n全部检查通过，可执行 --scan / --once 或双击启动脚本。")
+    return 0
+
+
+def cmd_scan(cfg: dict) -> int:
+    table = read_table(cfg["table_path"])
+    index = build_table_index(table)
+    ledger = load_ledger(cfg["_ledger_path"])
+    state_map = load_state_map(cfg.get("editor_root", ""))
+    ready = scan_outputs(cfg, index, state_map, ledger, {}, continuous=False)
+    print(f"表格：{cfg['table_path']}（{len(table['rows'])} 行，{len(index)} 个编号）")
+    print(f"输出目录：{cfg.get('watch_dirs')}")
+    if not ready:
+        print("没有发现可发布的成品（需文件名/编号文件夹能匹配表格编号，且表格未标记已发布或跳过）")
+        return 0
+    for c in ready:
+        row = c["row"]
+        title = " ".join((row.get("标题") or "").split())
+        print(f"  {c['path']}  ->  编号 {c['code']} | 标题({len(title)}字): {title[:30]} | "
+              f"领域: {row.get('领域')} | 文案({len((row.get('文案') or '').strip())}字)")
+    print(f"共 {len(ready)} 条可提交（当前模式：{'演练' if cfg['dry_run'] else '正式发布'}，"
+          f"账号 {cfg.get('account_name')}(id={cfg['account_id']})，标题上限 {cfg['title_limit']}）")
+    return 0
+
+
+def cmd_run(cfg: dict, once: bool) -> int:
+    observed: dict[str, str] = {}
+    backend_ready = False
+    while True:
+        try:
+            api_base = check_api_base(cfg)
+            if not backend_ready:
+                options = check_backend(cfg)
+                backend_ready = True
+                account = next(a for a in options.get("accounts", []) if a.get("id") == cfg["account_id"])
+                log(f"千帆后端就绪：{api_base}，账号 {account.get('name')}(id={account.get('id')})，"
+                    f"声明「{cfg['declaration']}」，模式：{'演练' if cfg['dry_run'] else '正式发布'}", cfg)
+
+            table = read_table(cfg["table_path"])
+            index = build_table_index(table)
+            ledger = load_ledger(cfg["_ledger_path"])
+            state_map = load_state_map(cfg.get("editor_root", ""))
+            ready = scan_outputs(cfg, index, state_map, ledger, observed, continuous=not once)
+            limit = max(1, int(cfg.get("max_per_cycle", 1)))
+            for cand in ready[:limit]:
+                ok = process_candidate(cfg, cand, ledger)
+                if not ok:
+                    break
+            if once:
+                if not ready:
+                    log("没有发现待处理的成品", cfg)
+                return 0
+        except KeyboardInterrupt:
+            log("已停止监听", cfg)
+            return 0
+        except Exception as exc:
+            log(f"本轮异常：{exc}", cfg)
+            if once:
+                return 1
+        try:
+            time.sleep(max(1.0, float(cfg.get("poll_interval", 10))))
+        except KeyboardInterrupt:
+            log("已停止监听", cfg)
+            return 0
+
+
+def main() -> int:
+    global _CONFIG
+    parser = argparse.ArgumentParser(description="剪辑成品 -> 千帆 -> 淘宝光合 自动发布桥接")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    parser.add_argument("--table", help="覆盖内容表格路径")
+    parser.add_argument("--watch-dir", action="append", help="覆盖监听目录（可多次指定）")
+    parser.add_argument("--formal", action="store_true", help="本次强制正式发布（覆盖配置 dry_run）")
+    parser.add_argument("--dry-run", action="store_true", help="本次强制演练模式（覆盖配置 dry_run）")
+    parser.add_argument("--retry-failed", action="store_true", help="允许重试台账里 failed/skipped 的成品")
+    parser.add_argument("--once", action="store_true", help="只扫描并处理一轮后退出")
+    parser.add_argument("--scan", action="store_true", help="只列出匹配到的待发布成品，不调用千帆")
+    parser.add_argument("--check", action="store_true", help="检查配置、表格、目录与千帆连通性")
+    parser.add_argument("--api-base", help="覆盖千帆后端地址，如 http://100.88.1.2:5409")
+    parser.add_argument("--status", action="store_true", help="查看本地台账")
+    args = parser.parse_args()
+
+    cfg = load_config(Path(args.config))
+    if args.table:
+        cfg["table_path"] = args.table
+    if args.api_base:
+        cfg["api_base"] = args.api_base
+    resolve_watch_dirs(cfg, args.watch_dir)
+    if args.formal and args.dry_run:
+        raise SystemExit("--formal 与 --dry-run 不能同时使用")
+    if args.formal:
+        cfg["dry_run"] = False
+    if args.dry_run:
+        cfg["dry_run"] = True
+    if args.retry_failed:
+        cfg["retry_failed"] = True
+    _CONFIG = cfg
+
+    if not cfg.get("table_path"):
+        raise SystemExit("配置缺少 table_path（内容表格路径）")
+    if args.status:
+        return cmd_status(cfg)
+    if args.check:
+        return cmd_check(cfg)
+    if args.scan:
+        return cmd_scan(cfg)
+    return cmd_run(cfg, once=args.once)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

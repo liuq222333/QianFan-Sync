@@ -136,6 +136,7 @@ const navItems = [
   { path: '/account-management', icon: User, title: '账号管理' },
   { path: '/material-management', icon: Picture, title: '素材管理' },
   { path: '/publish-center', icon: Upload, title: '视频发布' },
+  { path: '/guanghe-batch', icon: Promotion, title: '光合批量发布' },
   { path: '/image-publish', icon: Picture, title: '图集发布' },
   { path: '/article-publish', icon: EditPen, title: '文章发布' },
   { path: '/drafts', icon: Document, title: '草稿箱' },

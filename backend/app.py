@@ -1923,4 +1923,5 @@ if __name__ == "__main__":
     os.environ["SAU_PORT"] = str(port)
     # threads=16：默认 4 线程会被「并发 checkCookie + 多个 SSE /login 长连接」
     # 占满，导致后端假死。加大线程池让两者不再互相挤占。
-    serve(app, host="0.0.0.0", port=port, threads=16)
+    host = "127.0.0.1" if os.environ.get("SAU_LOCAL_ONLY") == "1" else "0.0.0.0"
+    serve(app, host=host, port=port, threads=16)

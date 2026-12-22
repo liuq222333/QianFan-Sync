@@ -63,7 +63,10 @@
             <!-- 左列：发布内容 Hero 卡 + 评论列表 -->
             <div class="detail-main-col">
             <section class="hero-card" :class="{ 'hero-card--failed': selectedItem.status === 'failed' }">
-              <!-- 失败错误横幅：仅失败时显示 -->
+              <div v-if="selectedItem.status === 'unknown'" class="error-banner">
+                <strong>发布结果待核实</strong>
+                <router-link :to="{ path: '/guanghe-batch', query: { tab: 'runs', run: selectedItem.account_configs?.guangheRun } }">前往光合批量运行记录核实</router-link>
+              </div>
               <div v-if="selectedItem.status === 'failed'" class="error-banner">
                 <el-icon :size="18"><CircleCloseFilled /></el-icon>
                 <div class="error-banner-body">
@@ -313,6 +316,7 @@ function getCoverUrl(item) {
 function statusLabel(status) {
   return ({
     pending: '等待中',
+    unknown: '待核实',
     running: '发布中',
     success: '全部成功',
     partial: '部分失败',
@@ -334,6 +338,10 @@ function formatDuration(s) {
 }
 
 function retryFailedVideo() {
+  if (selectedItem.value?.account_configs?.guangheRun) {
+    router.push({ path: '/guanghe-batch', query: { tab: 'runs', run: selectedItem.value.account_configs.guangheRun } })
+    return
+  }
   router.push({ path: '/publish-center', query: { retryBatch: batch.value.id, retryItem: selectedItem.value.id } })
 }
 

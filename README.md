@@ -23,6 +23,8 @@
 
 项目源自开源项目 [dreammis/social-auto-upload](https://github.com/dreammis/social-auto-upload)，在其 Playwright 自动化能力基础上**完全重写了前端交互**，提供可视化、可批量、可定时的发布体验。整体采用 **Vue 3 前端 + Python Flask 后端 + TypeScript MCP 服务** 的三层架构，以本地 Web 服务形式运行，数据全部留在本地。
 
+[淘宝光合批量发布指南](docs/光合批量发布.md) · 表格匹配、领域分配、演练与结果核实
+
 ### ✨ 核心特性
 
 | 能力 | 说明 |

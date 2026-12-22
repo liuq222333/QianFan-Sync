@@ -97,6 +97,7 @@
             <el-option label="全部成功" value="success" />
             <el-option label="部分失败" value="partial" />
             <el-option label="全部失败" value="failed" />
+            <el-option label="待核实" value="unknown" />
           </el-select>
         </div>
 
@@ -319,6 +320,7 @@ function computeChannelsSummary(items) {
 function statusLabel(status) {
   return ({
     pending: '等待中',
+    unknown: '待核实',
     running: '发布中',
     success: '全部成功',
     partial: '部分失败',
