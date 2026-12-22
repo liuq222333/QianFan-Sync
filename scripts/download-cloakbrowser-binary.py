@@ -3,7 +3,7 @@
 存到 ``src-tauri/bundle-resources/cloakbrowser/``。
 
 运行方式：
-    pip install cloakbrowser
+    pip install -r backend/requirements.txt
     python scripts/download-cloakbrowser-binary.py
 """
 import shutil

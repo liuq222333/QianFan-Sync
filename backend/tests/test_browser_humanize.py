@@ -12,23 +12,12 @@ from impl import _browser
 from impl.base_platform import BasePlatform
 
 
-@pytest.mark.parametrize("humanize", [False, True])
-def test_create_browser_humanize(monkeypatch, humanize):
-    launch = AsyncMock()
-    monkeypatch.setattr(cloakbrowser, "launch_async", launch)
-
-    async def check_async():
-        platform = Mock(spec=BasePlatform)
-        browser = await BasePlatform.create_browser(platform, headless=True, humanize=humanize)
-        await _browser.create_context(browser)
-        assert launch.call_args.kwargs["humanize"] is humanize
-        # 统一入口保持窗口自适应；拟人化默认关闭，避免与 no_viewport 冲突。
-        assert browser.new_context.call_args.kwargs["no_viewport"] is True
-
-    asyncio.run(check_async())
-
-
-def test_browser_defaults(monkeypatch):
+@pytest.mark.parametrize("options, expected", [
+    ({}, True),
+    ({"humanize": False}, False),
+    ({"humanize": True}, True),
+])
+def test_browser_humanize(monkeypatch, options, expected):
     launch = AsyncMock()
     persistent = AsyncMock()
     sync = Mock()
@@ -38,16 +27,21 @@ def test_browser_defaults(monkeypatch):
 
     async def check_async():
         platform = Mock(spec=BasePlatform)
-        await BasePlatform.create_browser(platform, headless=True)
-        assert launch.call_args.kwargs["humanize"] is False
+        await _browser.create_browser(headless=True, **options)
+        assert launch.call_args.kwargs["humanize"] is expected
+        browser = await BasePlatform.create_browser(platform, headless=True, **options)
+        await _browser.create_context(browser)
+        assert launch.call_args.kwargs["humanize"] is expected
+        assert browser.new_context.call_args.kwargs["no_viewport"] is True
 
-        await BasePlatform.create_persistent_context(platform, "profile")
+        await BasePlatform.create_persistent_context(platform, "profile", **options)
         assert persistent.call_args.kwargs["headless"] is False
-        assert "humanize" not in persistent.call_args.kwargs
+        assert persistent.call_args.kwargs["humanize"] is expected
+        assert persistent.call_args.kwargs["no_viewport"] is True
 
     asyncio.run(check_async())
 
-    browser = _browser.create_browser_sync()
-    assert "humanize" not in sync.call_args.kwargs
+    browser = _browser.create_browser_sync(**options)
+    assert sync.call_args.kwargs["humanize"] is expected
     _browser.create_context_sync(browser)
     assert browser.new_context.call_args.kwargs["no_viewport"] is True

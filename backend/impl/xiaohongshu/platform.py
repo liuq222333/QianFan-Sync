@@ -508,8 +508,6 @@ class XiaohongshuPlatform(BasePlatform):
                                 tags=tags,
                                 publish_date=pub_date,
                                 account_file=str(cookie_path),
-                                # 不开 humanize:no_viewport=True 与拟人化鼠标轨迹冲突,
-                                # 会抛 "Viewport size not available"
                                 create_browser_fn=self.create_browser,
                                 create_context_fn=self.create_context,
                                 thumbnail_path=effective_cover,
@@ -640,8 +638,6 @@ class XiaohongshuPlatform(BasePlatform):
                         files=files,
                         tags=tags,
                         account_file=cookie_path,
-                        # 不开 humanize:no_viewport=True 与拟人化鼠标轨迹冲突,
-                        # 会抛 "Viewport size not available"
                         create_browser_fn=self.create_browser,
                         create_context_fn=self.create_context,
                         desc=desc,

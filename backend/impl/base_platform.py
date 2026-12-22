@@ -20,6 +20,7 @@ from conf import BASE_DIR
 from util._logger import get_channel_logger
 
 from ._browser import (
+    DEFAULT_HUMANIZE,
     create_browser as _create_browser,
     create_context as _create_context,
     create_persistent_context as _create_persistent_context,
@@ -63,13 +64,12 @@ class BasePlatform(ABC):
         self,
         headless: bool | None = None,
         login_mode: bool = False,
-        humanize: bool = False,
+        humanize: bool = DEFAULT_HUMANIZE,
         human_preset: str = "default",
     ):
         """Create a stealth Chromium browser via CloakBrowser.
 
-        humanize=True 启用 CloakBrowser 拟人化操作层，仅建议在发布动作
-        开启（会让操作明显变慢，login/cookie 校验等场景保持默认关闭）。
+        默认启用拟人化操作，单次调用可传 humanize=False 关闭。
         """
         return await _create_browser(
             headless=headless,
@@ -114,11 +114,13 @@ class BasePlatform(ABC):
         self,
         user_data_dir: str,
         headless: bool = False,
+        humanize: bool = DEFAULT_HUMANIZE,
     ):
         """Create a persistent browser context with a local user data dir."""
         return await _create_persistent_context(
             user_data_dir=user_data_dir,
             headless=headless,
+            humanize=humanize,
         )
 
     # ------------------------------------------------------------------

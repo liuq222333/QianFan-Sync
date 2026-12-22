@@ -15,6 +15,8 @@ from util._logger import get_channel_logger
 
 logger = get_channel_logger("browser")
 
+DEFAULT_HUMANIZE = True
+
 
 def _download_binary():
     """Download CloakBrowser stealth binary."""
@@ -36,7 +38,7 @@ def init():
 async def create_browser(
     headless: bool | None = None,
     login_mode: bool = False,
-    humanize: bool = False,
+    humanize: bool = DEFAULT_HUMANIZE,
     human_preset: str = "default",
 ):
     """异步入口：创建 stealth Chromium 浏览器。
@@ -48,9 +50,7 @@ async def create_browser(
     流程立即终止并返回失败。而发布成功后平台代码主动 browser.close()
     的正常收尾不会误触发（内部已 disarm）。
 
-    humanize=True 时启用 CloakBrowser 拟人化操作层（贝塞尔鼠标轨迹、
-    逐键打字、平滑滚动等），仅建议在发布动作开启——会让操作明显变慢，
-    login/check_cookie/sync_profile 等高频轻量调用保持关闭更稳妥。
+    默认启用拟人化点击、输入和滚动，单次调用可传 humanize=False 关闭。
     human_preset: 'default'(正常人速度) 或 'careful'(更慢更谨慎)。
     """
     if headless is None:
@@ -178,12 +178,14 @@ async def close_browser(browser, is_close_by_code: bool = True) -> None:
 async def create_persistent_context(
     user_data_dir: str,
     headless: bool = False,
+    humanize: bool = DEFAULT_HUMANIZE,
 ):
     """异步入口：登录扫码用持久化 context（no_viewport，跟随窗口自适应）。"""
     from cloakbrowser import launch_persistent_context_async
     return await launch_persistent_context_async(
         user_data_dir,
         headless=headless,
+        humanize=humanize,
         no_viewport=True,
         args=["--window-size=1920,1080", "--start-maximized"],
     )
@@ -191,10 +193,10 @@ async def create_persistent_context(
 
 # ──────────── 同步入口 ────────────
 
-def create_browser_sync(headless: bool = False):
+def create_browser_sync(headless: bool = False, humanize: bool = DEFAULT_HUMANIZE):
     """同步入口：创建 stealth Chromium 浏览器。"""
     from cloakbrowser import launch
-    return launch(headless=headless)
+    return launch(headless=headless, humanize=humanize)
 
 
 def create_context_sync(

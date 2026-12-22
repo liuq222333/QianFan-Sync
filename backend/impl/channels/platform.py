@@ -1831,8 +1831,7 @@ class ChannelsPlatform(BasePlatform):
                         logger.info("[上传视频] 简介: %s", desc)
                         logger.info("[上传视频] 标签: %s", tags)
 
-                        # 有头模式发布(便于观察);不开 humanize(no_viewport=True 与
-                        # 拟人化鼠标轨迹冲突,会抛 "Viewport size not available")
+                        # 有头模式发布，便于观察。
                         browser = await self.create_browser(headless=False)
                         keep_browser_open = False  # 演练时保留浏览器供人工检查，不计为发布成功
                         try:
