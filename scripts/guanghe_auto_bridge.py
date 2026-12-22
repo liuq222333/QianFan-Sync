@@ -3,10 +3,10 @@
 
 不修改 QianFan-Sync 源码，只调用它运行在 127.0.0.1:5409 的本地接口：
   POST /api/materials/upload   上传成品到千帆素材库，得到 material_id
-  POST /batch/preview          用内容表格组装 rows 生成分配方案与 digest
-  POST /batch/runs             按方案执行（演练或正式）
-  GET  /batch/runs/<rid>       轮询结果
-  GET  /batch/options          校验账号与创作者声明
+  POST /api/taobao_guanghe/batch/preview          用内容表格组装 rows 生成分配方案与 digest
+  POST /api/taobao_guanghe/batch/runs             按方案执行（演练或正式）
+  GET  /api/taobao_guanghe/batch/runs/<rid>       轮询结果
+  GET  /api/taobao_guanghe/batch/options          校验账号与创作者声明
 
 信息获取沿用旧项目「创作罐头自动发布」的逻辑：
   - 内容来自内容表格（CSV/XLSX），按成品文件名 / 所在编号文件夹 / 剪辑工具
@@ -242,7 +242,9 @@ def build_table_index(table: dict) -> dict[str, dict]:
     index: dict[str, dict] = {}
     for row in table["rows"]:
         code = normalize_code(row.get("编号", ""))
-        if code and code not in index:
+        if code in index:
+            raise ValueError(f"登记表编号重复：{code}，请先核对")
+        if code:
             index[code] = row
     return index
 
@@ -541,7 +543,8 @@ def upload_material(api_base: str, file_path: str, timeout: float = 900.0) -> st
     tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
     body = head + path.read_bytes() + tail
     request = urllib.request.Request(
-        api_base.rstrip("/") + "/api/materials/upload",
+        # 光合自行生成智能封面，桥接任务不需要素材库预览图。
+        api_base.rstrip("/") + "/api/materials/upload?skip_thumbnail=1",
         data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
                  "Accept": "application/json"},
@@ -569,7 +572,7 @@ def upload_material(api_base: str, file_path: str, timeout: float = 900.0) -> st
 
 def check_backend(cfg: dict) -> dict:
     api_base = check_api_base(cfg)
-    options = _http_json("GET", api_base + "/batch/options")
+    options = _http_json("GET", api_base + "/api/taobao_guanghe/batch/options")
     accounts = options.get("accounts") or []
     account = next((a for a in accounts if a.get("id") == cfg["account_id"]), None)
     if not account:
@@ -577,7 +580,7 @@ def check_backend(cfg: dict) -> dict:
     if account.get("status") != 1:
         raise RuntimeError(f"千帆账号 {account.get('name')}（id={account.get('id')}）登录失效或不可用")
     if cfg.get("account_name") and account.get("name") != cfg["account_name"]:
-        log(f"注意：配置账号名「{cfg['account_name']}」与千帆账号 id={cfg['account_id']} 的「{account.get('name')}」不一致，按 id 执行", cfg)
+        raise RuntimeError(f"账号名称不匹配：配置为 {cfg['account_name']}，当前账号为 {account.get('name')}，已停止任务")
     declarations = options.get("declarations") or []
     if cfg["declaration"] not in declarations:
         raise RuntimeError(f"创作者声明「{cfg['declaration']}」不在千帆可选范围：{declarations}")
@@ -585,15 +588,23 @@ def check_backend(cfg: dict) -> dict:
 
 
 def build_payload(cfg: dict, material_id: str, row: dict) -> dict:
+    body = (row.get("文案") or "").strip()
+    tags = (row.get("话题") or "").strip()
+    # 登记表中的 #标签 是正文内容，官方征稿活动使用独立列。
+    if cfg.get("append_hashtags") and tags and body:
+        missing = [tag for tag in dict.fromkeys(tags.split())
+                   if tag.startswith(("#", "＃")) and len(tag) > 1 and tag not in body.split()]
+        if missing:
+            body += " " + " ".join(missing)
     item = {
         "material_id": material_id,
         "code": (row.get("编号") or "").strip(),
         "title": (row.get("标题") or "").strip(),
-        "body": (row.get("文案") or "").strip(),
+        "body": body,
         "domain": (row.get("领域") or "").strip(),
         "product_link": (row.get("商品链接") or "").strip(),
         "product_name": (row.get("商品名称") or "").strip(),
-        "topic": (row.get("话题") or "").strip(),
+        "topic": (row.get("话题活动") or ("" if cfg.get("append_hashtags") else tags)).strip(),
     }
     return {
         "products": int(cfg["products"]),
@@ -613,7 +624,7 @@ def wait_run(cfg: dict, api_base: str, rid: str) -> dict:
     deadline = time.time() + float(cfg.get("run_timeout_seconds", 3600))
     last_note = ""
     while True:
-        detail = _http_json("GET", f"{api_base}/batch/runs/{rid}")
+        detail = _http_json("GET", f"{api_base}/api/taobao_guanghe/batch/runs/{rid}")
         status = detail.get("status")
         items = detail.get("items") or []
         summary = "，".join(
@@ -685,7 +696,7 @@ def process_candidate(cfg: dict, cand: dict, ledger: dict) -> bool:
         log(f"已上传千帆素材库：material_id={material_id}", cfg)
 
         payload = build_payload(cfg, material_id, row)
-        preview = _http_json("POST", api_base + "/batch/preview", payload)
+        preview = _http_json("POST", api_base + "/api/taobao_guanghe/batch/preview", payload)
         notes = preview.get("notes") or []
         if notes:
             log("千帆预览提示：" + "；".join(str(n) for n in notes), cfg)
@@ -699,7 +710,7 @@ def process_candidate(cfg: dict, cand: dict, ledger: dict) -> bool:
             raise RuntimeError("千帆预览未返回 digest")
 
         run_payload = dict(payload, digest=digest, confirm=(not cfg["dry_run"]))
-        started = _http_json("POST", api_base + "/batch/runs", run_payload)
+        started = _http_json("POST", api_base + "/api/taobao_guanghe/batch/runs", run_payload)
         rid = str((started or {}).get("id") or "")
         if not rid:
             raise RuntimeError("千帆未返回运行 ID")
@@ -806,7 +817,7 @@ def cmd_check(cfg: dict) -> int:
 
     try:
         api_base = check_api_base(cfg)
-        options = _http_json("GET", api_base + "/batch/options")
+        options = _http_json("GET", api_base + "/api/taobao_guanghe/batch/options")
         accounts = options.get("accounts") or []
         account = next((a for a in accounts if a.get("id") == cfg["account_id"]), None)
         print(f"[OK] 千帆后端可达：{api_base}")
@@ -815,6 +826,8 @@ def cmd_check(cfg: dict) -> int:
             problems.append(f"千帆中找不到账号 id={cfg['account_id']}")
         elif account.get("status") != 1:
             problems.append(f"账号 {account.get('name')} 登录失效（status={account.get('status')}）")
+        elif cfg.get("account_name") and account.get("name") != cfg["account_name"]:
+            problems.append(f"账号名称不匹配：预期 {cfg['account_name']}，实际 {account.get('name')}")
         declarations = options.get("declarations") or []
         if cfg["declaration"] not in declarations:
             problems.append(f"创作者声明「{cfg['declaration']}」不在千帆可选范围：{declarations}")

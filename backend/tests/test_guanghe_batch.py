@@ -92,10 +92,20 @@ def fake_form():
     page = MagicMock()
     page.upload_videos.return_value = UploadOutcome(uploaded={'a.mp4':'','b.mp4':''})
     page.read_declaration.return_value = '内容含营销信息'
-    page.click_publish.side_effect = lambda before_submit: before_submit()
+    page.click_publish.side_effect = lambda filename, before_submit: before_submit()
     page.wait_publish_result.return_value = PublishOutcome(success_count=2, published=[
         {'texts':['文案1'], 'id':'123456789123456789'}, {'texts':['文案0'], 'id':'234'}])
     return page
+
+
+def test_unconfirmed_second_cover_blocks_batch(client):
+    job = start(client, payload(dry=False))
+    page = fake_form()
+    page.wait_cover_ready.side_effect = [0.5, runner.PageError('未确认智能封面')]
+    with pytest.raises(runner.PageError, match='未确认智能封面'):
+        runner.execute_page(page, job, job['items'], ['a.mp4', 'b.mp4'])
+    assert [c.args[0] for c in page.wait_cover_ready.call_args_list] == ['a.mp4', 'b.mp4']
+    page.click_publish.assert_not_called()
 
 
 @pytest.mark.parametrize('dry', [True, False])
@@ -137,6 +147,25 @@ def test_mixed_results(client):
     assert all(r['status'] == 'unknown' for r in job['items'])
 
 
+def test_no_product_or_activity_in_dry_run(client):
+    data = payload(dry=True)
+    data.update(link_product=False, join_topic=False)
+    for row in data['rows']:
+        row.update(product_link='https://e.tb.cn/example', topic='#亲子')
+    job = start(client, data)
+    page = fake_form()
+    runner.execute_page(page, job, job['items'], ['a.mp4', 'b.mp4'])
+    page.attach_product.assert_not_called()
+    page.read_attached_products.assert_not_called()
+    page.join_topic_activity.assert_not_called()
+    page.click_publish.assert_not_called()
+
+
+def test_activity_title_and_product_id():
+    assert plan.topics('#亲子出游，看大大的世界 #亲子户外运动') == ['亲子出游，看大大的世界', '亲子户外运动']
+    assert plan.product_id('https://detail.tmall.hk/item.htm?id=650039948460') == '650039948460'
+
+
 def test_product_mismatch(client):
     data = payload()
     for item in data['rows']:
@@ -160,6 +189,17 @@ def test_offline_browser(client, tmp_path):
       <input type=file multiple onchange="add(this.files[0].name)">
       <div id=list></div>
       <div class=video-show--info-- id=preview></div>
+      <div>视频封面<span>*</span></div>
+      <div><img width=120 height=160><span>智能封面</span></div>
+      <div><b>智能封面图</b><span id=busy></span>
+        <div><img width=90 height=120><span id=undo>撤销使用</span></div>
+        <div><img width=90 height=120></div>
+      </div>
+      <script>
+        for (const img of document.images)
+          img.src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='90' height='120'></svg>"
+      </script>
+      <div>视频描述</div>
       <input id=titleBox placeholder="加个标题让内容更吸引人" oninput="row.title=this.value">
       <div class=rich-text-content style="min-height:30px" onclick="editor.focus()"></div>
       <textarea data-cangjie-dockey id=editor oninput="row.body=this.value;render()"></textarea>
@@ -231,6 +271,19 @@ def test_offline_browser(client, tmp_path):
             runner.execute_page(form, run, run['items'], list(map(str, paths)))
             assert page.evaluate('window.landingUsed') is True
             assert form._eval_frame('clicks') == 1
+            name = form._eval_frame("document.querySelector('.batchItemWrap-active .batchItemTitle').innerText")
+            probe = form._COVER_STATE_JS.replace('__EXPECTED_ITEM__', form._item_locator(name))
+            assert form._eval_frame(probe)['ready']
+            assert '不匹配' in form._eval_frame(probe.replace(name, 'other.mp4'))['reason']
+            form._eval_frame("busy.innerText='智能封面图生成中，请耐心等待'")
+            assert '生成中' in form._eval_frame(probe)['reason']
+            form._eval_frame("busy.innerText='生成失败'")
+            with pytest.raises(runner.PageError, match='生成失败'):
+                form.wait_cover_ready(name, timeout=1)
+            form._eval_frame("busy.innerText=''; undo.hidden=true")
+            assert '未确认' in form._eval_frame(probe)['reason']
+            form._eval_frame("undo.hidden=false; document.images[1].removeAttribute('src')")
+            assert '未加载' in form._eval_frame(probe)['reason']
         finally:
             browser.close()
     with ledger.connect() as db:

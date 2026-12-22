@@ -205,8 +205,8 @@ def upload():
         conn.close()
         print(f"[materials] 数据库写入成功")
 
-        # 视频素材异步抽帧作为缩略图
-        if file_type == "video":
+        # 光合桥接可跳过预览图，时长、尺寸和方向仍需识别。
+        if file_type == "video" and request.args.get("skip_thumbnail") != "1":
             threading.Thread(
                 target=_async_extract_thumb,
                 args=(file_id, relative_path),

@@ -658,49 +658,83 @@ class BatchPublishPage:
 
     def _body_matches(self, text: str) -> bool:
         got = self._read_body()
-        norm = lambda s: re.sub(r"\s+", "", s or "")
+        norm = lambda s: (s or "").replace("\r\n", "\n").strip()
         return norm(got) == norm(text)
 
     def read_form(self) -> dict:
         return {"title": self._read_title() or "", "body": self._read_body() or ""}
 
-    _COVER_BUSY_JS = """
+    _COVER_STATE_JS = r"""
     (() => {
-      const text = document.body ? (document.body.innerText || '') : '';
-      if (!text) return false;
-      for (const line of text.split(/\\r?\\n/)) {
-        const t = line.replace(/\\s+/g, '');
-        if (!t) continue;
-        if (t.includes('封面') && (t.includes('生成中') || t.includes('请耐心等待'))) return true;
-        if (t.includes('智能封面') && t.includes('等待')) return true;
+      const active = document.querySelectorAll('.batchItemWrap-active');
+      if (active.length !== 1 || active[0] !== (__EXPECTED_ITEM__)) return {reason:'当前视频不匹配'};
+      const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible'
+        && !el.closest('[hidden],[aria-hidden="true"]');
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      const labels = [];
+      for (let n; (n = walker.nextNode());) {
+        const text = n.data.trim();
+        if (text && visible(n.parentElement)) labels.push({text, el:n.parentElement});
       }
-      return false;
+      const start = labels.findIndex(x => x.text === '视频封面');
+      const end = labels.findIndex((x,i) => i > start && x.text === '视频描述');
+      if (start < 0 || end < 0) return {reason:'未找到视频封面区域'};
+      const area = labels.slice(start + 1, end);
+      const text = area.map(x => x.text).join('').replace(/\s/g, '');
+      if (/生成失败|生成出错|无法生成/.test(text)) return {reason:'智能封面生成失败', failed:true};
+      if (/生成中|请耐心等待/.test(text)) return {reason:'智能封面生成中'};
+      const heading = area.findIndex(x => x.text === '智能封面图');
+      if (heading < 0) return {reason:'未找到智能封面图'};
+      const badges = area.slice(0, heading).filter(x => x.text === '智能封面');
+      const undo = area.slice(heading + 1).filter(x => x.text === '撤销使用');
+      if (badges.length !== 1 || undo.length !== 1) return {reason:'未确认唯一已应用的智能封面'};
+
+      // 分别从主图角标和“撤销使用”查找对应图片，避免把相邻候选图当作已选图。
+      function imageFor(marker) {
+        for (let el = marker; el && !el.contains(area[heading].el); el = el.parentElement) {
+          const images = [...el.querySelectorAll('img')].filter(img =>
+            visible(img) && img.width >= 40 && img.height >= 40);
+          if (!images.length) continue;
+          const img = images[0];
+          if (images.length !== 1 || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
+          return img.currentSrc || img.src;
+        }
+        return null;
+      }
+      const preview = imageFor(badges[0].el);
+      const selected = imageFor(undo[0].el);
+      if (!preview || !selected) return {reason:'主封面或选中图片未加载'};
+      return {ready:true, preview, selected};
     })()
     """
 
-    def wait_cover_ready(self, timeout: float = COVER_READY_TIMEOUT, cancelled=None) -> float:
-        """等待当前视频的智能封面生成完成（页面「智能封面图生成中，请耐心等待」消失）。
-
-        返回实际等待的秒数（无需等待返回 0）；超时抛 PageError，避免封面没生成就提交。
-        """
+    def wait_cover_ready(self, filename: str, timeout: float = COVER_READY_TIMEOUT, cancelled=None) -> float:
+        """连续两次读到当前视频的同一组已应用封面状态才放行。"""
+        expression = self._COVER_STATE_JS.replace('__EXPECTED_ITEM__', self._item_locator(filename))
+        previous = None
+        reason = '未读取到封面状态'
         start = time.monotonic()
         deadline = start + timeout
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled():
                 raise PageError("用户取消")
             try:
-                busy = bool(self._eval_frame(self._COVER_BUSY_JS))
+                state = self._eval_frame(expression) or {}
             except PageError:
-                busy = True  # 页面重绘期间没有读到状态，继续等待，避免误提交
-            if not busy:
+                state = {'reason': '发布表单暂不可读'}
+            reason = state.get('reason', '等待封面状态稳定')
+            if state.get('failed'):
+                raise PageError(f"{filename}：{reason}，已停止提交")
+            if state.get('ready') and previous == state:
                 return time.monotonic() - start
+            previous = state
             interaction.pause(0.5)
-        raise PageError(f"等待智能封面生成超时（{timeout:.0f} 秒），已停止提交以免封面缺失")
+        raise PageError(f"{filename}：智能封面校验超时（{timeout:g} 秒），{reason}，已停止提交")
 
     def verify_video(self, filename: str, title: str, body: str, timeout: float = 12.0) -> None:
         """切到该视频并回读表单，确认标题/文案已经真正保存到该视频上。"""
         self._click_video_item(filename)
-        norm = lambda s: re.sub(r"\s+", "", s or "")
+        norm = lambda s: (s or "").replace("\r\n", "\n").strip()
         deadline = time.monotonic() + timeout
         next_reclick = time.monotonic() + 3.0
         got_title = got_body = ""
@@ -741,7 +775,7 @@ class BatchPublishPage:
           if (!wrap) return '';
           const checked = [...wrap.querySelectorAll('label.next-radio-wrapper')].find(l => {
             const i = l.querySelector('input[type="radio"]');
-            return i && i.checked;
+            return i && (i.checked || i.getAttribute('aria-checked') === 'true');
           });
           return checked ? (checked.innerText || '').trim() : '';
         })()
@@ -755,7 +789,9 @@ class BatchPublishPage:
           return [...wrap.querySelectorAll('label.next-radio-wrapper')].find(l =>
             l.querySelector('.next-radio-label')?.innerText.trim() === {json.dumps(label)});
         }})()"""
-        self._click(*self._frame_click_point(locator))
+        if self.read_declaration() == label:
+            return
+        self._click(*self._frame_click_point(f"({locator}).querySelector('.next-radio-label')"))
         # 等 React 状态更新后再确认
         deadline = time.monotonic() + 4.0
         while time.monotonic() < deadline:
@@ -861,15 +897,11 @@ class BatchPublishPage:
             except ValueError:
                 data = {}
             cards = data.get("cards") or []
-            want_name = self._norm_text(product_name)
             for card in cards:
                 href = card.get("href", "") or ""
                 href_id = self._id_from_href(href)
-                text_norm = self._norm_text(card.get("text", ""))
                 if product_id and href_id == product_id:
                     return True, product_id
-                if not href_id and want_name and want_name in text_norm:
-                    return True, (href_id or product_id)
             if data.get("notfound"):
                 return False, ""
             if cards:
@@ -884,8 +916,8 @@ class BatchPublishPage:
     def attach_product(self, product_id: str, product_name: str = "", product_link: str = "") -> str:
         """给当前视频关联商品（严格模式：搜不到就抛错）。
 
-        在「关联商品」弹层按 商品名称 → 商品ID → 商品链接 依次搜索，按结果卡片链接里的商品 id
-        或标题匹配，勾选后点「确定」，并回读「已关联商品」区域确认 data-id 已出现。
+        在「关联商品」弹层按 商品ID → 商品名称 依次搜索，按结果卡片链接里的商品 id
+        精确匹配，勾选后点「确定」，并回读「已关联商品」区域确认 data-id 已出现。
         """
         if product_id and product_id in self.read_attached_products():
             return product_id
@@ -905,7 +937,7 @@ class BatchPublishPage:
             raise PageError("关联商品弹层里找不到搜索输入框")
         try:
             keywords: list[str] = []
-            for kw in (product_name, product_id, product_link):
+            for kw in (product_id, product_name):
                 kw = (kw or "").strip()
                 if kw and kw not in keywords:
                     keywords.append(kw)
@@ -922,7 +954,6 @@ class BatchPublishPage:
                     "关联商品失败：在淘宝可选商品里搜不到「"
                     + (product_name or product_id or product_link or "未知商品") + "」"
                 )
-            want_name = self._norm_text(product_name)
             tagged = self._eval_frame(f"""
             (() => {{
               const d = {dialog};
@@ -932,14 +963,6 @@ class BatchPublishPage:
                 const a = c.querySelector('a[href]');
                 const m = a ? (a.getAttribute('href') || '').match(/[?&]id=(\\d+)/) : null;
                 if (m && {json.dumps(chosen_id)} && m[1] === {json.dumps(chosen_id)}) {{
-                  c.setAttribute('data-qf-pick', '1');
-                  return true;
-                }}
-              }}
-              for (const c of cards) {{
-                const t = (c.innerText || '').replace(/\\s+/g, '').toLowerCase();
-                if (c.querySelector('a[href*="id="]')) continue;
-                if ({json.dumps(want_name)} && t.indexOf({json.dumps(want_name)}) >= 0) {{
                   c.setAttribute('data-qf-pick', '1');
                   return true;
                 }}
@@ -976,10 +999,8 @@ class BatchPublishPage:
             ids: list[str] = []
             while time.monotonic() < deadline:
                 ids = self.read_attached_products()
-                if chosen_id and chosen_id in ids:
+                if chosen_id and ids == [chosen_id]:
                     return chosen_id
-                if not chosen_id and ids:
-                    return ids[-1]
                 interaction.pause(0.3)
             raise PageError(
                 "关联商品失败：确定后「已关联商品」里没有出现目标商品"
@@ -1047,15 +1068,11 @@ class BatchPublishPage:
             interaction.pause(0.4)
         return []
 
-    def join_topic_activity(self, keywords, prefer_index: int = 0) -> str | None:
-        """给当前视频参与官方话题活动（宽松模式：关键词都搜不到就跳过返回 None）。
-
-        用表格「话题」列拆出的关键词依次搜索，取第一个有结果的关键词；结果只在前 3 个活动里
-        按 prefer_index 轮换（同一账号第 1 条拿第 1 个、第 2 条拿第 2 个……循环）。
-        """
+    def join_topic_activity(self, keywords) -> str:
+        """仅选择完整名称匹配的官方活动，禁止从模糊结果中轮选。"""
         kws = [k.strip() for k in (keywords or ()) if k and k.strip()]
         if not kws:
-            return None
+            raise PageError("未指定话题活动")
         trigger = "document.querySelector('.topic-v2-root [class*=\"publish-content__topic-v2--select_right--\"]')"
         if not self._eval_frame(f"!!({trigger})"):
             # 已选过话题时入口显示为“替换”
@@ -1080,20 +1097,30 @@ class BatchPublishPage:
                 cards = self._topic_search(dialog, keyword)
                 if not cards:
                     continue
-                pool = cards[:3]
-                pick = pool[prefer_index % len(pool)]
+                matches = [c for c in cards if c["title"].strip().lstrip("#＃").strip() == keyword]
+                if len(matches) != 1:
+                    continue
+                pick = matches[0]
                 card_loc = (
                     "[...(" + dialog + ").querySelectorAll('[class*=\"publish-content__topic-v2--topic-card--\"]')]"
                     "[" + str(int(pick["idx"])) + "]"
                 )
                 x, y = self._frame_click_point(card_loc, fy=0.4)
                 self._click(x, y)
-                active_js = f"""
+                active_js = rf"""
                 (() => {{
                   const d = {dialog};
                   if (!d) return false;
                   const card = d.querySelectorAll('[class*="publish-content__topic-v2--topic-card--"]')[{int(pick["idx"])}];
-                  return !!(card && card.querySelector('[class*="topic-card-select-active"]'));
+                  if (!card) return false;
+                  const title = card.querySelector('[class*="topic-title-font--"]')?.innerText.trim();
+                  if (title !== {json.dumps(pick["title"])}) return false;
+                  const summary = (d.innerText || '').split('当前选中话题');
+                  if (summary.length === 2) {{
+                    const selected = summary[1].replace(/^[\s：:#＃]+/, '').split(/\n|确认提交/)[0].trim();
+                    return selected === {json.dumps(keyword)};
+                  }}
+                  return !!card.querySelector('[class*="topic-card-select-active"]');
                 }})()
                 """
                 if not self._wait_frame_until(active_js, timeout=2.5):
@@ -1118,7 +1145,7 @@ class BatchPublishPage:
                         return pick["title"]
                     interaction.pause(0.25)
                 raise PageError(f"话题活动校验失败：期望「{pick['title']}」，页面实际「{got or '未参与'}」")
-            return None
+            raise PageError("未找到唯一匹配的官方话题活动")
         finally:
             try:
                 still_open = self._eval_frame(f"!!({dialog})")
@@ -1129,9 +1156,9 @@ class BatchPublishPage:
 
     # ---------------- 提交与结果 ----------------
 
-    def click_publish(self, before_submit=None) -> None:
+    def click_publish(self, filename: str, before_submit=None) -> None:
         # 提交前再确认一次当前视频的智能封面已经生成完
-        self.wait_cover_ready()
+        self.wait_cover_ready(filename)
         locator = """[...document.querySelectorAll('button')].find(b =>
             (b.innerText || '').trim() === '批量发布' && b.getClientRects().length && !b.disabled)"""
         # 仅在本批准备提交时开始收集发布响应。

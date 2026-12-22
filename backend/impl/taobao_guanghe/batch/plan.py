@@ -15,7 +15,7 @@ def product_id(link):
     try:
         parsed = urlparse(link if '://' in link else 'https://' + link)
         host = parsed.hostname or ''
-        if any(host == d or host.endswith('.' + d) for d in ('taobao.com', 'tmall.com', 'tb.cn')):
+        if any(host == d or host.endswith('.' + d) for d in ('taobao.com', 'tmall.com', 'tmall.hk', 'tb.cn')):
             value = parse_qs(parsed.query).get('id', [''])[0]
             if value.isascii() and value.isdigit():
                 return value
@@ -117,7 +117,8 @@ def build(db, data):
         seen.add(mid)
         name = mat['original_filename']
         row = {k: str(item.get(k) or '').strip() for k in FIELDS}
-        row['title'] = ' '.join(row['title'].split())
+        if '\n' in row['title'] or '\r' in row['title']:
+            raise ValueError(f'{name} 标题不能包含换行')
         row['code'] = row['code'] or Path(name).stem
         row['domain'] = row['domain'] or '未分类'
         row.update(material_id=mid, filename=name, product_id=product_id(row['product_link']))
@@ -131,6 +132,8 @@ def build(db, data):
         duration = mat['duration'] or 0
         if (mat['file_size'] or 0) > 1.5 * 1024**3 or duration > 1800 or 0 < duration < 5:
             raise ValueError(f'{name} 超出光合视频限制（5 至 1800 秒，最大 1.5 GB）')
+        if opts['join_topic'] and not topics(row['topic']):
+            raise ValueError(f'{name} 缺少官方话题活动名称')
         if opts['link_product'] and not row['product_id']:
             raise ValueError(f'{name} 缺少可识别商品 ID 的淘宝或天猫链接')
         rows.append(row)
@@ -143,4 +146,6 @@ def build(db, data):
 
 
 def topics(text):
-    return list(dict.fromkeys(filter(None, re.split(r'[#＃\s,，、;；]+', text))))
+    # 官方活动名可包含逗号、空格，例如“亲子出游，看大大的世界”。
+    names = (s.strip() for s in re.split(r'[#＃\r\n]+', text))
+    return list(dict.fromkeys(filter(None, names)))

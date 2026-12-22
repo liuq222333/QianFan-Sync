@@ -66,7 +66,9 @@ def execute_page(form, run, items, paths):
             if chosen != item['product_id']:
                 raise PageError('商品 ID 不匹配，停止本批发布')
         if opts['join_topic']:
-            item['activity'] = form.join_topic_activity(topics(item['topic']), item['position']) or ''
+            item['activity'] = form.join_topic_activity(topics(item['topic']))
+            if not item['activity']:
+                raise PageError(f'{name} 未匹配到指定话题活动')
     ledger.mark(run, group, 'running', '逐条校验并等待封面')
     for name, item in active.items():
         form.verify_video(name, item['title'], item['body'])
@@ -76,14 +78,14 @@ def execute_page(form, run, items, paths):
             raise PageError('关联商品校验失败')
         if item.get('activity') and form._norm_text(item['activity']) != form._norm_text(form.read_topic_activity()):
             raise PageError('话题活动校验失败')
-        form.wait_cover_ready()
+        form.wait_cover_ready(name)
     form._check_uploaded(form.get_items(), uploaded)
     interaction.check_cancel()
     if opts['dry_run']:
         ledger.mark(run, group, 'filled', '已校验，未提交')
         return
 
-    form.click_publish(before_submit=lambda: ledger.mark(run, group, 'submitting', '等待光合返回结果'))
+    form.click_publish(next(reversed(active)), before_submit=lambda: ledger.mark(run, group, 'submitting', '等待光合返回结果'))
     result = form.wait_publish_result()
     ids = match_ids(group, result.published)
     if result.ok and result.success_count == len(group):
