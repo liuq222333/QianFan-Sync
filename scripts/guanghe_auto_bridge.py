@@ -60,13 +60,14 @@ DEFAULT_CONFIG = {
     "table_path": "",
     "editor_root": "",
     "watch_dirs": [],
+    "publish_mode": "single",
     "account_mode": "auto",
     "dispatch_mode": "domain",
     "domain_pool": ["美妆", "家居", "服饰"],
     "account_domains": {},
     "account_id": None,
     "account_name": "",
-    "declaration": "内容含营销信息",
+    "declaration": "内容无需标注",
     "dry_run": True,
     "link_product": False,
     "join_topic": False,
@@ -148,6 +149,9 @@ def load_config(config_path: Path) -> dict:
             if "domain_pool" not in loaded:
                 cfg["domain_pool"] = loaded["account_domains"]
             cfg["account_domains"] = {}
+    cfg["publish_mode"] = str(cfg.get("publish_mode") or "single").strip().lower()
+    if cfg["publish_mode"] not in ("single", "batch"):
+        raise SystemExit(f"publish_mode 无效：{cfg['publish_mode']}（仅支持 single / batch）")
     cfg["account_mode"] = str(cfg.get("account_mode") or "auto").strip().lower()
     if cfg["account_mode"] not in ("auto", "manual"):
         raise SystemExit(f"account_mode 无效：{cfg['account_mode']}（仅支持 auto / manual）")
@@ -549,8 +553,8 @@ def _http_json(method: str, url: str, payload: dict | None = None, timeout: floa
     return obj
 
 
-def upload_material(api_base: str, file_path: str, timeout: float = 900.0) -> str:
-    """multipart 上传成品到千帆素材库，返回 material_id。"""
+def upload_material(api_base: str, file_path: str, timeout: float = 900.0) -> tuple[str, str]:
+    """multipart 上传成品到千帆素材库，返回 (material_id, stored_path)。"""
     path = Path(file_path)
     boundary = "----GuangheBridge" + uuid.uuid4().hex
     filename = path.name.replace('"', "_")
@@ -583,10 +587,25 @@ def upload_material(api_base: str, file_path: str, timeout: float = 900.0) -> st
         raise RuntimeError(f"上传素材返回不是 JSON：{raw[:300]}") from exc
     if not isinstance(obj, dict) or obj.get("code") != 200:
         raise RuntimeError(f"上传素材被拒绝：{str(obj)[:400]}")
-    material_id = (obj.get("data") or {}).get("id")
+    data = obj.get("data") or {}
+    material_id = data.get("id")
+    stored_path = str(data.get("stored_path") or "")
     if not material_id:
         raise RuntimeError(f"上传素材未返回素材 ID：{str(obj)[:400]}")
-    return str(material_id)
+    return str(material_id), stored_path
+
+
+def _attach_cookie_files(api_base: str, accounts: list[dict]) -> None:
+    """从 /getAccounts 补充每个淘宝光合账号的 cookie 文件名（单发 /postVideo 必填）。"""
+    rows = _http_json("GET", api_base + "/getAccounts") or []
+    by_id: dict[int, str] = {}
+    for row in rows:
+        if isinstance(row, list) and len(row) >= 3 and row[1] == 18:
+            by_id[int(row[0])] = str(row[2] or "")
+    for acc in accounts:
+        fp = by_id.get(int(acc["id"]), "")
+        if fp:
+            acc["file_path"] = fp
 
 
 def check_backend(cfg: dict) -> tuple[dict, list[dict]]:
@@ -609,16 +628,25 @@ def check_backend(cfg: dict) -> tuple[dict, list[dict]]:
             raise RuntimeError(f"千帆账号 {account.get('name')}（id={account.get('id')}）登录失效或不可用")
         if cfg.get("account_name") and account.get("name") != cfg["account_name"]:
             raise RuntimeError(f"账号名称不匹配：配置为 {cfg['account_name']}，当前账号为 {account.get('name')}，已停止任务")
-        return options, [account]
+        online = [dict(account)]
+    else:
+        online = [
+            dict(a)
+            for a in sorted(
+                (a for a in accounts if a.get("status") == 1),
+                key=lambda a: int(a.get("id", 0)),
+            )
+        ]
+        if not online:
+            raise RuntimeError(
+                f"发布端没有已登录且有效的淘宝光合账号（当前账号：{[(a.get('id'), a.get('name'), a.get('status')) for a in accounts]}）"
+            )
 
-    online = sorted(
-        (a for a in accounts if a.get("status") == 1),
-        key=lambda a: int(a.get("id", 0)),
-    )
-    if not online:
-        raise RuntimeError(
-            f"发布端没有已登录且有效的淘宝光合账号（当前账号：{[(a.get('id'), a.get('name'), a.get('status')) for a in accounts]}）"
-        )
+    if cfg.get("publish_mode") == "single":
+        _attach_cookie_files(api_base, online)
+        missing = [a.get("name") for a in online if not a.get("file_path")]
+        if missing:
+            raise RuntimeError(f"单发模式缺少账号 cookie 文件路径：{missing}")
     return options, online
 
 
@@ -763,6 +791,46 @@ def build_payload(cfg: dict, material_id: str, row: dict, account: dict) -> dict
     }
 
 
+def build_single_payload(cfg: dict, stored_path: str, row: dict, account: dict) -> dict:
+    """组装千帆单条发布接口 POST /postVideo 的请求体。"""
+    body = (row.get("文案") or "").strip()
+    tags = (row.get("话题") or "").strip()
+    if cfg.get("append_hashtags") and tags and body:
+        missing = [tag for tag in dict.fromkeys(tags.split())
+                   if tag.startswith(("#", "＃")) and len(tag) > 1 and tag not in body.split()]
+        if missing:
+            body += " " + " ".join(missing)
+    title = (row.get("标题") or "").strip()[: int(cfg["title_limit"])]
+    return {
+        "type": 18,
+        "title": title,
+        "description": body,
+        "tags": [],
+        "fileList": [stored_path],
+        "accountList": [account["file_path"]],
+        "guangheClaim": cfg["declaration"],
+        "enableTimer": False,
+    }
+
+
+def wait_single_task(cfg: dict, api_base: str, task_id: str) -> dict:
+    deadline = time.time() + float(cfg.get("run_timeout_seconds", 3600))
+    last_note = ""
+    while True:
+        detail = _http_json("GET", f"{api_base}/postVideo/status/{task_id}")
+        status = str(detail.get("status") or "")
+        msg = str(detail.get("msg") or detail.get("error") or "")
+        note = f"{status}|{msg}"
+        if note != last_note:
+            log(f"千帆单发任务 {task_id}：{status}" + (f"({msg})" if msg else ""), cfg)
+            last_note = note
+        if status in ("success", "failed"):
+            return detail
+        if time.time() > deadline:
+            raise RuntimeError(f"等待千帆单发任务 {task_id} 超时，请到千帆页面查看")
+        time.sleep(3)
+
+
 def wait_run(cfg: dict, api_base: str, rid: str) -> dict:
     deadline = time.time() + float(cfg.get("run_timeout_seconds", 3600))
     last_note = ""
@@ -842,9 +910,50 @@ def process_candidate(cfg: dict, cand: dict, ledger: dict, account: dict, route_
     )
 
     material_id = ""
+    stored_path = ""
     rid = ""
+    if cfg.get("publish_mode") == "single":
+        if cfg["dry_run"]:
+            raise RuntimeError("single 单发模式不支持 dry_run 演练，请将 dry_run 设为 false 或加 --formal")
+        try:
+            material_id, stored_path = upload_material(api_base, cand["path"])
+            if not stored_path:
+                raise RuntimeError("上传素材未返回 stored_path，无法调用单发接口")
+            log(f"已上传千帆素材库：material_id={material_id} ({stored_path})", cfg)
+
+            payload = build_single_payload(cfg, stored_path, row, account)
+            started = _http_json("POST", api_base + "/postVideo", payload)
+            rid = str((started or {}).get("taskId") or "")
+            if not rid:
+                raise RuntimeError("千帆单发接口未返回 taskId")
+            log(f"已提交千帆单发任务 task_id={rid}（账号 {acc_name}，正式发布）", cfg)
+
+            detail = wait_single_task(cfg, api_base, rid)
+        except Exception as exc:
+            status = "unknown" if rid else "failed"
+            message = str(exc)[:500]
+            log(f"{name} 单发处理失败（{status}）：{message}", cfg)
+            record_entry(cfg, ledger, cand, status=status, message=message,
+                         account=acc_name, account_id=acc_id, route_reason=route_reason,
+                         material_id=material_id, run_id=rid, dry_run=False, publish_id="")
+            return False
+
+        status = str(detail.get("status") or "failed")
+        message = str(detail.get("msg") or detail.get("error") or "")[:500]
+        record_entry(cfg, ledger, cand, status=status, message=message,
+                     account=acc_name, account_id=acc_id, route_reason=route_reason,
+                     material_id=material_id, run_id=rid, dry_run=False, publish_id="")
+        if status == "success":
+            log(f"{name} 单发成功，账号={acc_name}", cfg)
+            if cfg.get("backfill_table", True):
+                if backfill_table(cfg, cand["code"], "", acc_name):
+                    log(f"已回填表格发布账号：编号 {cand['code']} -> {acc_name}", cfg)
+            return True
+        log(f"{name} 单发未成功：账号 {acc_name}，状态 {status}，{message or '无附加信息'}", cfg)
+        return False
+
     try:
-        material_id = upload_material(api_base, cand["path"])
+        material_id, _ = upload_material(api_base, cand["path"])
         log(f"已上传千帆素材库：material_id={material_id}", cfg)
 
         payload = build_payload(cfg, material_id, row, account)
@@ -941,7 +1050,7 @@ def cmd_check(cfg: dict) -> int:
     print(f"千帆地址：{cfg.get('api_base')}")
     print(f"剪辑工具：{cfg.get('editor_root') or '（未设置）'}")
     print(f"运行模式：{'演练（只填写不发布）' if cfg['dry_run'] else '正式发布'} | "
-          f"账号模式：{cfg['account_mode']} | 分配策略：{cfg['dispatch_mode']} | "
+          f"发布通道：{cfg['publish_mode']} | 账号模式：{cfg['account_mode']} | 分配策略：{cfg['dispatch_mode']} | "
           f"领域池：{cfg['domain_pool']} | 声明：{cfg['declaration']} | 标题上限：{cfg['title_limit']}")
 
     try:

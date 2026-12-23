@@ -1502,24 +1502,80 @@ class TaobaoGuanghePlatform(BasePlatform):
 
     @staticmethod
     async def _set_claim(page, claim_value: str):
-        """创作者声明（光合必填，radiogroup 内的 .next-radio-label）。
+        """创作者声明（光合必填，radiogroup 内的 label.next-radio-wrapper）。
 
         可选值见 _CLAIM_OPTIONS。未传值时默认选「内容无需标注」。
-        用文本匹配定位 radio label。
+        先滚动到可见区域再点击，并回读确认 radio 确实处于选中状态。
         """
         if not claim_value or claim_value not in _CLAIM_OPTIONS:
             claim_value = "内容无需标注"
         logger.info(f"[创作者声明] 选择: {claim_value}")
-        try:
-            radio_label = page.locator(
-                f'.next-radio-label:has-text("{claim_value}")'
+
+        async def _is_checked() -> bool:
+            try:
+                return bool(await page.evaluate("""(target) => {
+                    const labels = [...document.querySelectorAll('label.next-radio-wrapper')];
+                    const hit = labels.find(l => {
+                        const t = (l.querySelector('.next-radio-label')?.innerText || l.innerText || '').trim();
+                        return t === target;
+                    });
+                    if (!hit) return false;
+                    const inp = hit.querySelector('input[type="radio"]');
+                    return hit.classList.contains('checked')
+                        || hit.getAttribute('aria-checked') === 'true'
+                        || Boolean(inp && inp.checked);
+                }""", claim_value))
+            except Exception:
+                return False
+
+        if await _is_checked():
+            logger.info("[创作者声明] ✓ 已处于选中状态")
+            return
+
+        wrapper = page.locator(
+            f'label.next-radio-wrapper:has(.next-radio-label:text-is("{claim_value}"))'
+        ).first
+        if await wrapper.count() == 0:
+            wrapper = page.locator(
+                f'label.next-radio-wrapper:has-text("{claim_value}")'
             ).first
-            await radio_label.wait_for(state="visible", timeout=10000)
-            await radio_label.click()
-            logger.info("[创作者声明] ✓ 已选择")
-            await asyncio.sleep(0.5)
-        except Exception as e:
-            logger.info(f"[创作者声明] 选择失败（非致命）: {e}")
+
+        await wrapper.wait_for(state="visible", timeout=10000)
+        try:
+            await wrapper.scroll_into_view_if_needed(timeout=5000)
+        except Exception:
+            pass
+        await asyncio.sleep(0.3)
+
+        strategies = [
+            ("label.click", lambda: wrapper.locator('.next-radio-label').first.click(timeout=5000)),
+            ("wrapper.click(force)", lambda: wrapper.click(timeout=5000, force=True)),
+            ("js.click", lambda: page.evaluate("""(target) => {
+                const labels = [...document.querySelectorAll('label.next-radio-wrapper')];
+                const hit = labels.find(l => {
+                    const t = (l.querySelector('.next-radio-label')?.innerText || l.innerText || '').trim();
+                    return t === target;
+                });
+                if (!hit) return false;
+                hit.scrollIntoView({ block: 'center', inline: 'center' });
+                const targetEl = hit.querySelector('.next-radio-label') || hit.querySelector('input[type="radio"]') || hit;
+                targetEl.click();
+                return true;
+            }""", claim_value)),
+        ]
+
+        for name, action in strategies:
+            try:
+                await action()
+            except Exception as e:
+                logger.info(f"[创作者声明] 策略 {name} 异常: {e}")
+            for _ in range(6):
+                await asyncio.sleep(0.25)
+                if await _is_checked():
+                    logger.info(f"[创作者声明] ✓ 已选中({name}): {claim_value}")
+                    return
+
+        raise RuntimeError(f"创作者声明「{claim_value}」未能选中，已终止提交")
 
     @staticmethod
     async def _set_schedule_time(page, publish_date):
@@ -1761,14 +1817,33 @@ class TaobaoGuanghePlatform(BasePlatform):
                 return False
 
             # 等待主 page 跳转（URL 含 /page/workspace/tb = 成功），最多 60s
+            # 同时检测表单报错弹窗，避免未填必填项时傻等 60s 后误判成功
+            _error_markers = ("请检查表单信息", "请选择创作者声明", "请输入标题", "发布失败")
             for _ in range(30):
                 await asyncio.sleep(2)
                 new_url = url_check_target.url or ""
                 if _PUBLISH_SUCCESS_URL_MARK in new_url and new_url != current_url:
                     logger.info(f"[发布] ✓ 页面已跳转: {new_url}")
                     return True
-            logger.info("[发布] 60s 内页面未跳转到成功页，按成功处理")
-            return True
+                try:
+                    err_text = await frame.evaluate("""(markers) => {
+                        const nodes = document.querySelectorAll('.next-message, .next-dialog, [role="alert"], .ant-message');
+                        for (const el of nodes) {
+                            const txt = (el.innerText || '').trim();
+                            if (!txt) continue;
+                            for (const m of markers) {
+                                if (txt.includes(m)) return txt.slice(0, 120);
+                            }
+                        }
+                        return '';
+                    }""", list(_error_markers))
+                    if err_text:
+                        logger.error(f"[发布] 检测到表单/发布错误提示: {err_text}")
+                        return False
+                except Exception:
+                    pass
+            logger.error("[发布] 60s 内页面未跳转到成功页，判定发布失败")
+            return False
         except Exception as exc:
             logger.info(f"[发布] 点击发布失败: {exc}")
             return False
