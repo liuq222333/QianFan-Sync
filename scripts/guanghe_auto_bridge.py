@@ -60,9 +60,12 @@ DEFAULT_CONFIG = {
     "table_path": "",
     "editor_root": "",
     "watch_dirs": [],
-    "account_id": 2,
-    "account_name": "阿巴巴巴",
-    "account_domains": ["美妆", "家居", "服饰"],
+    "account_mode": "auto",
+    "dispatch_mode": "domain",
+    "domain_pool": ["美妆", "家居", "服饰"],
+    "account_domains": {},
+    "account_id": None,
+    "account_name": "",
     "declaration": "内容含营销信息",
     "dry_run": True,
     "link_product": False,
@@ -140,6 +143,22 @@ def load_config(config_path: Path) -> dict:
         if not isinstance(loaded, dict):
             raise SystemExit(f"配置文件格式错误：{config_path}")
         cfg.update(loaded)
+        # 兼容旧配置：account_domains 为列表时作为 domain_pool 使用
+        if isinstance(loaded.get("account_domains"), list):
+            if "domain_pool" not in loaded:
+                cfg["domain_pool"] = loaded["account_domains"]
+            cfg["account_domains"] = {}
+    cfg["account_mode"] = str(cfg.get("account_mode") or "auto").strip().lower()
+    if cfg["account_mode"] not in ("auto", "manual"):
+        raise SystemExit(f"account_mode 无效：{cfg['account_mode']}（仅支持 auto / manual）")
+    cfg["dispatch_mode"] = str(cfg.get("dispatch_mode") or "domain").strip().lower()
+    if cfg["dispatch_mode"] not in ("domain", "round_robin"):
+        raise SystemExit(f"dispatch_mode 无效：{cfg['dispatch_mode']}（仅支持 domain / round_robin）")
+    cfg["domain_pool"] = list(dict.fromkeys(
+        str(d).strip() for d in (cfg.get("domain_pool") or []) if str(d).strip()
+    ))
+    if not isinstance(cfg.get("account_domains"), dict):
+        cfg["account_domains"] = {}
     base = config_path.resolve().parent
     if not cfg.get("editor_root"):
         cfg["editor_root"] = _default_editor_root()
@@ -570,24 +589,147 @@ def upload_material(api_base: str, file_path: str, timeout: float = 900.0) -> st
     return str(material_id)
 
 
-def check_backend(cfg: dict) -> dict:
+def check_backend(cfg: dict) -> tuple[dict, list[dict]]:
+    """校验发布端连通性、创作者声明并返回当前可用的在线淘宝光合账号列表。"""
     api_base = check_api_base(cfg)
     options = _http_json("GET", api_base + "/api/taobao_guanghe/batch/options")
     accounts = options.get("accounts") or []
-    account = next((a for a in accounts if a.get("id") == cfg["account_id"]), None)
-    if not account:
-        raise RuntimeError(f"千帆里找不到账号 id={cfg['account_id']}（可用：{[(a.get('id'), a.get('name')) for a in accounts]}）")
-    if account.get("status") != 1:
-        raise RuntimeError(f"千帆账号 {account.get('name')}（id={account.get('id')}）登录失效或不可用")
-    if cfg.get("account_name") and account.get("name") != cfg["account_name"]:
-        raise RuntimeError(f"账号名称不匹配：配置为 {cfg['account_name']}，当前账号为 {account.get('name')}，已停止任务")
     declarations = options.get("declarations") or []
     if cfg["declaration"] not in declarations:
         raise RuntimeError(f"创作者声明「{cfg['declaration']}」不在千帆可选范围：{declarations}")
-    return options
+
+    if cfg.get("account_mode") == "manual":
+        acc_id = cfg.get("account_id")
+        account = next((a for a in accounts if a.get("id") == acc_id), None)
+        if not account:
+            raise RuntimeError(
+                f"千帆里找不到账号 id={acc_id}（可用：{[(a.get('id'), a.get('name'), a.get('status')) for a in accounts]}）"
+            )
+        if account.get("status") != 1:
+            raise RuntimeError(f"千帆账号 {account.get('name')}（id={account.get('id')}）登录失效或不可用")
+        if cfg.get("account_name") and account.get("name") != cfg["account_name"]:
+            raise RuntimeError(f"账号名称不匹配：配置为 {cfg['account_name']}，当前账号为 {account.get('name')}，已停止任务")
+        return options, [account]
+
+    online = sorted(
+        (a for a in accounts if a.get("status") == 1),
+        key=lambda a: int(a.get("id", 0)),
+    )
+    if not online:
+        raise RuntimeError(
+            f"发布端没有已登录且有效的淘宝光合账号（当前账号：{[(a.get('id'), a.get('name'), a.get('status')) for a in accounts]}）"
+        )
+    return options, online
 
 
-def build_payload(cfg: dict, material_id: str, row: dict) -> dict:
+def assign_domains_to_accounts(online_accounts: list[dict], cfg: dict) -> tuple[dict[int, list[str]], dict[str, list[dict]]]:
+    """将领域池分配给在线账号。
+
+    规则（领域池 + 共享/兜底轮询）：
+    1. 先应用 account_domains 中手动固定的账号领域；
+    2. 未分配的领域池条目依次均分给未固定领域的在线账号；
+       - 领域数 >= 空闲账号数：每账号获得 1 个或多个不重复领域；
+       - 账号数 > 领域数：多出来的在线账号按轮询共享领域池，避免账号闲置；
+    3. 若所有账号都手动固定了领域，剩余未分配领域按负载最少依次分配给在线账号。
+    """
+    pool = list(cfg.get("domain_pool") or [])
+    pinned_cfg = cfg.get("account_domains") or {}
+
+    acc_domains: dict[int, list[str]] = {int(a["id"]): [] for a in online_accounts}
+    pinned_domains: set[str] = set()
+    for acc in online_accounts:
+        aid = int(acc["id"])
+        aname = str(acc.get("name") or "")
+        raw = pinned_cfg.get(str(aid))
+        if raw is None and aname:
+            raw = pinned_cfg.get(aname)
+        if isinstance(raw, list):
+            cleaned = list(dict.fromkeys(str(d).strip() for d in raw if str(d).strip()))
+            acc_domains[aid] = cleaned
+            pinned_domains.update(cleaned)
+
+    unassigned = [d for d in pool if d not in pinned_domains]
+    free_accounts = [a for a in online_accounts if not acc_domains[int(a["id"])]]
+
+    if free_accounts:
+        if unassigned:
+            for idx, domain in enumerate(unassigned):
+                target = free_accounts[idx % len(free_accounts)]
+                acc_domains[int(target["id"])].append(domain)
+            # 账号数 > 未分配领域数：剩余空闲账号共享领域池
+            still_free = [a for a in free_accounts if not acc_domains[int(a["id"])]]
+            if still_free and pool:
+                for idx, acc in enumerate(still_free):
+                    acc_domains[int(acc["id"])].append(pool[idx % len(pool)])
+        elif pool:
+            for idx, acc in enumerate(free_accounts):
+                acc_domains[int(acc["id"])].append(pool[idx % len(pool)])
+    elif unassigned and online_accounts:
+        for domain in unassigned:
+            target = min(online_accounts, key=lambda a: (len(acc_domains[int(a["id"])]), int(a["id"])))
+            acc_domains[int(target["id"])].append(domain)
+
+    domain_to_accounts: dict[str, list[dict]] = {}
+    for acc in online_accounts:
+        for domain in acc_domains[int(acc["id"])]:
+            domain_to_accounts.setdefault(domain, []).append(acc)
+    return acc_domains, domain_to_accounts
+
+
+def pick_round_robin(candidates: list[dict], rr_state: dict, bucket_key: str, *, advance: bool = True) -> dict:
+    """按账号 id 升序做持久化轮询，增删在线账号时游标依然稳定。"""
+    ordered = sorted(candidates, key=lambda a: int(a["id"]))
+    last_id = rr_state.get(bucket_key)
+    chosen = None
+    if last_id is not None:
+        for acc in ordered:
+            if int(acc["id"]) > int(last_id):
+                chosen = acc
+                break
+    if chosen is None:
+        chosen = ordered[0]
+    if advance:
+        rr_state[bucket_key] = int(chosen["id"])
+    return chosen
+
+
+def select_account_for_row(
+    row: dict,
+    online_accounts: list[dict],
+    domain_to_accounts: dict[str, list[dict]],
+    cfg: dict,
+    rr_state: dict,
+    *,
+    advance: bool = True,
+) -> tuple[dict, str]:
+    """为单条视频选择发布账号，返回 (account, 分配说明)。"""
+    domain = (row.get("领域") or "").strip()
+    if cfg.get("dispatch_mode") == "round_robin" or not domain_to_accounts:
+        chosen = pick_round_robin(online_accounts, rr_state, "__all__", advance=advance)
+        return chosen, "全局轮询均分"
+
+    matched = domain_to_accounts.get(domain)
+    if matched:
+        chosen = pick_round_robin(matched, rr_state, f"domain:{domain}", advance=advance)
+        if len(matched) > 1:
+            return chosen, f"领域「{domain}」共享轮询"
+        return chosen, f"领域「{domain}」专属"
+
+    chosen = pick_round_robin(online_accounts, rr_state, "__fallback__", advance=advance)
+    return chosen, f"兜底轮询（池外领域：{domain or '未分类'}）"
+
+
+def format_domain_assignment(online_accounts: list[dict], acc_domains: dict[int, list[str]]) -> str:
+    parts = []
+    for acc in online_accounts:
+        aid = int(acc["id"])
+        domains = acc_domains.get(aid) or []
+        d_text = "/".join(domains) if domains else "全领域(兜底)"
+        parts.append(f"{acc.get('name')}(id={aid})→[{d_text}]")
+    return "，".join(parts)
+
+
+def build_payload(cfg: dict, material_id: str, row: dict, account: dict) -> dict:
     body = (row.get("文案") or "").strip()
     tags = (row.get("话题") or "").strip()
     # 登记表中的 #标签 是正文内容，官方征稿活动使用独立列。
@@ -615,7 +757,8 @@ def build_payload(cfg: dict, material_id: str, row: dict) -> dict:
         "link_product": bool(cfg["link_product"]),
         "join_topic": bool(cfg["join_topic"]),
         "declaration": cfg["declaration"],
-        "accounts": [{"id": int(cfg["account_id"]), "domains": list(cfg.get("account_domains") or [])}],
+        # 桥接端已完成领域池/轮询路由，此处传空 domains 确保单条直达目标账号
+        "accounts": [{"id": int(account["id"]), "domains": []}],
         "rows": [item],
     }
 
@@ -657,6 +800,8 @@ def load_ledger(path: str | os.PathLike) -> dict:
     if not isinstance(data, dict):
         data = {}
     data.setdefault("processed", {})
+    if not isinstance(data.get("rr_last_id"), dict):
+        data["rr_last_id"] = {}
     return data
 
 
@@ -673,7 +818,7 @@ def record_entry(cfg: dict, ledger: dict, cand: dict, **fields) -> None:
         "file": cand["path"],
         "sig": cand["sig"],
         "code": cand["code"],
-        "account": cfg.get("account_name", ""),
+        "account": fields.get("account", ""),
         "updated_at": now_text(),
     }
     entry.update(fields)
@@ -683,11 +828,18 @@ def record_entry(cfg: dict, ledger: dict, cand: dict, **fields) -> None:
 
 # ------------------------------------------------------------------ 单条处理
 
-def process_candidate(cfg: dict, cand: dict, ledger: dict) -> bool:
+def process_candidate(cfg: dict, cand: dict, ledger: dict, account: dict, route_reason: str = "") -> bool:
     api_base = cfg["api_base"].rstrip("/")
     row = cand["row"]
     name = Path(cand["path"]).name
-    log(f"开始处理 {name}（编号 {cand['code']}，{cand['size'] / 1024 / 1024:.1f} MB）", cfg)
+    acc_id = int(account["id"])
+    acc_name = str(account.get("name") or "")
+    reason_text = f" [{route_reason}]" if route_reason else ""
+    log(
+        f"开始处理 {name}（编号 {cand['code']}，{cand['size'] / 1024 / 1024:.1f} MB）"
+        f" -> 账号 {acc_name}(id={acc_id}){reason_text}",
+        cfg,
+    )
 
     material_id = ""
     rid = ""
@@ -695,7 +847,7 @@ def process_candidate(cfg: dict, cand: dict, ledger: dict) -> bool:
         material_id = upload_material(api_base, cand["path"])
         log(f"已上传千帆素材库：material_id={material_id}", cfg)
 
-        payload = build_payload(cfg, material_id, row)
+        payload = build_payload(cfg, material_id, row, account)
         preview = _http_json("POST", api_base + "/api/taobao_guanghe/batch/preview", payload)
         notes = preview.get("notes") or []
         if notes:
@@ -714,7 +866,10 @@ def process_candidate(cfg: dict, cand: dict, ledger: dict) -> bool:
         rid = str((started or {}).get("id") or "")
         if not rid:
             raise RuntimeError("千帆未返回运行 ID")
-        log(f"已提交千帆批量任务 run_id={rid}（{'演练模式，不点击发布' if cfg['dry_run'] else '正式发布'}）", cfg)
+        log(
+            f"已提交千帆批量任务 run_id={rid}（账号 {acc_name}，{'演练模式，不点击发布' if cfg['dry_run'] else '正式发布'}）",
+            cfg,
+        )
 
         detail = wait_run(cfg, api_base, rid)
     except Exception as exc:
@@ -722,6 +877,7 @@ def process_candidate(cfg: dict, cand: dict, ledger: dict) -> bool:
         message = str(exc)[:500]
         log(f"{name} 处理失败（{status}）：{message}", cfg)
         record_entry(cfg, ledger, cand, status=status, message=message,
+                     account=acc_name, account_id=acc_id, route_reason=route_reason,
                      material_id=material_id, run_id=rid, dry_run=bool(cfg["dry_run"]),
                      publish_id="")
         return False
@@ -734,22 +890,23 @@ def process_candidate(cfg: dict, cand: dict, ledger: dict) -> bool:
     message = str(mine.get("message") or detail.get("message") or "")[:500]
 
     record_entry(cfg, ledger, cand, status=status, message=message,
+                 account=acc_name, account_id=acc_id, route_reason=route_reason,
                  material_id=material_id, run_id=rid, dry_run=bool(cfg["dry_run"]),
                  publish_id=publish_id)
 
     if status == "filled":
-        log(f"{name} 演练完成（已上传并填写表单，未点击发布）", cfg)
+        log(f"{name} 演练完成（账号 {acc_name}，已上传并填写表单，未点击发布）", cfg)
         return True
     if status == "success":
-        log(f"{name} 发布成功，视频ID={publish_id or '（未取到）'}", cfg)
+        log(f"{name} 发布成功，账号={acc_name}，视频ID={publish_id or '（未取到）'}", cfg)
         if not cfg["dry_run"] and cfg.get("backfill_table", True):
             if publish_id:
-                if backfill_table(cfg, cand["code"], publish_id, cfg.get("account_name", "")):
-                    log(f"已回填表格：编号 {cand['code']} -> 发布账号 {cfg.get('account_name')}，发布ID {publish_id}", cfg)
+                if backfill_table(cfg, cand["code"], publish_id, acc_name):
+                    log(f"已回填表格：编号 {cand['code']} -> 发布账号 {acc_name}，发布ID {publish_id}", cfg)
             else:
                 log(f"发布成功但未取到视频ID，未回填表格（编号 {cand['code']}，请到光合后台核实）", cfg)
         return True
-    log(f"{name} 未成功：状态 {status}，{message or '无附加信息'}", cfg)
+    log(f"{name} 未成功：账号 {acc_name}，状态 {status}，{message or '无附加信息'}", cfg)
     return False
 
 
@@ -784,7 +941,8 @@ def cmd_check(cfg: dict) -> int:
     print(f"千帆地址：{cfg.get('api_base')}")
     print(f"剪辑工具：{cfg.get('editor_root') or '（未设置）'}")
     print(f"运行模式：{'演练（只填写不发布）' if cfg['dry_run'] else '正式发布'} | "
-          f"账号：{cfg.get('account_name')}(id={cfg['account_id']}) | 声明：{cfg['declaration']} | 标题上限：{cfg['title_limit']}")
+          f"账号模式：{cfg['account_mode']} | 分配策略：{cfg['dispatch_mode']} | "
+          f"领域池：{cfg['domain_pool']} | 声明：{cfg['declaration']} | 标题上限：{cfg['title_limit']}")
 
     try:
         table = read_table(cfg["table_path"])
@@ -817,22 +975,19 @@ def cmd_check(cfg: dict) -> int:
 
     try:
         api_base = check_api_base(cfg)
-        options = _http_json("GET", api_base + "/api/taobao_guanghe/batch/options")
+        options, online = check_backend(cfg)
         accounts = options.get("accounts") or []
-        account = next((a for a in accounts if a.get("id") == cfg["account_id"]), None)
+        offline = [a for a in accounts if a.get("status") != 1]
         print(f"[OK] 千帆后端可达：{api_base}")
-        print(f"     可用淘宝光合账号：{[(a.get('id'), a.get('name'), a.get('status')) for a in accounts]}")
-        if not account:
-            problems.append(f"千帆中找不到账号 id={cfg['account_id']}")
-        elif account.get("status") != 1:
-            problems.append(f"账号 {account.get('name')} 登录失效（status={account.get('status')}）")
-        elif cfg.get("account_name") and account.get("name") != cfg["account_name"]:
-            problems.append(f"账号名称不匹配：预期 {cfg['account_name']}，实际 {account.get('name')}")
-        declarations = options.get("declarations") or []
-        if cfg["declaration"] not in declarations:
-            problems.append(f"创作者声明「{cfg['declaration']}」不在千帆可选范围：{declarations}")
+        print(f"     在线淘宝光合账号({len(online)})：{[(a.get('id'), a.get('name')) for a in online]}")
+        if offline:
+            print(f"     [!] 离线/失效账号({len(offline)})：{[(a.get('id'), a.get('name'), a.get('status')) for a in offline]}")
+        acc_domains, _ = assign_domains_to_accounts(online, cfg)
+        if cfg["dispatch_mode"] == "domain":
+            print(f"[OK] 领域池分配方案：{format_domain_assignment(online, acc_domains)}（池外领域兜底轮询）")
         else:
-            print(f"[OK] 创作者声明可用：{cfg['declaration']}")
+            print(f"[OK] 分配方案：不按领域，{len(online)} 个在线账号全局轮询均分")
+        print(f"[OK] 创作者声明可用：{cfg['declaration']}")
     except Exception as exc:
         problems.append(str(exc))
         print(f"[X] 千帆后端检查失败：{exc}")
@@ -854,31 +1009,50 @@ def cmd_scan(cfg: dict) -> int:
     ready = scan_outputs(cfg, index, state_map, ledger, {}, continuous=False)
     print(f"表格：{cfg['table_path']}（{len(table['rows'])} 行，{len(index)} 个编号）")
     print(f"输出目录：{cfg.get('watch_dirs')}")
+    online: list[dict] = []
+    domain_to_accounts: dict[str, list[dict]] = {}
+    try:
+        _, online = check_backend(cfg)
+        acc_domains, domain_to_accounts = assign_domains_to_accounts(online, cfg)
+        print(f"在线账号({len(online)})：{format_domain_assignment(online, acc_domains)}")
+    except Exception as exc:
+        print(f"[!] 未拉取到发布端在线账号（仅预览成品）：{exc}")
+
     if not ready:
         print("没有发现可发布的成品（需文件名/编号文件夹能匹配表格编号，且表格未标记已发布或跳过）")
         return 0
+    sim_rr = dict(ledger.get("rr_last_id") or {})
     for c in ready:
         row = c["row"]
         title = " ".join((row.get("标题") or "").split())
+        route_text = ""
+        if online:
+            acc, reason = select_account_for_row(row, online, domain_to_accounts, cfg, sim_rr, advance=True)
+            route_text = f" | 预计分配: {acc.get('name')}(id={acc.get('id')})[{reason}]"
         print(f"  {c['path']}  ->  编号 {c['code']} | 标题({len(title)}字): {title[:30]} | "
-              f"领域: {row.get('领域')} | 文案({len((row.get('文案') or '').strip())}字)")
+              f"领域: {row.get('领域')} | 文案({len((row.get('文案') or '').strip())}字){route_text}")
     print(f"共 {len(ready)} 条可提交（当前模式：{'演练' if cfg['dry_run'] else '正式发布'}，"
-          f"账号 {cfg.get('account_name')}(id={cfg['account_id']})，标题上限 {cfg['title_limit']}）")
+          f"策略：{cfg['dispatch_mode']}，标题上限 {cfg['title_limit']}）")
     return 0
 
 
 def cmd_run(cfg: dict, once: bool) -> int:
     observed: dict[str, str] = {}
-    backend_ready = False
+    last_plan_sig = ""
     while True:
         try:
             api_base = check_api_base(cfg)
-            if not backend_ready:
-                options = check_backend(cfg)
-                backend_ready = True
-                account = next(a for a in options.get("accounts", []) if a.get("id") == cfg["account_id"])
-                log(f"千帆后端就绪：{api_base}，账号 {account.get('name')}(id={account.get('id')})，"
-                    f"声明「{cfg['declaration']}」，模式：{'演练' if cfg['dry_run'] else '正式发布'}", cfg)
+            _, online = check_backend(cfg)
+            acc_domains, domain_to_accounts = assign_domains_to_accounts(online, cfg)
+            plan_sig = format_domain_assignment(online, acc_domains)
+            if plan_sig != last_plan_sig:
+                log(
+                    f"千帆后端就绪：{api_base}，在线账号({len(online)})：{plan_sig}，"
+                    f"策略「{cfg['dispatch_mode']}」，声明「{cfg['declaration']}」，"
+                    f"模式：{'演练' if cfg['dry_run'] else '正式发布'}",
+                    cfg,
+                )
+                last_plan_sig = plan_sig
 
             table = read_table(cfg["table_path"])
             index = build_table_index(table)
@@ -887,7 +1061,10 @@ def cmd_run(cfg: dict, once: bool) -> int:
             ready = scan_outputs(cfg, index, state_map, ledger, observed, continuous=not once)
             limit = max(1, int(cfg.get("max_per_cycle", 1)))
             for cand in ready[:limit]:
-                ok = process_candidate(cfg, cand, ledger)
+                account, reason = select_account_for_row(
+                    cand["row"], online, domain_to_accounts, cfg, ledger["rr_last_id"], advance=True
+                )
+                ok = process_candidate(cfg, cand, ledger, account, reason)
                 if not ok:
                     break
             if once:
