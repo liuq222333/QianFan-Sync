@@ -766,7 +766,10 @@ class TaobaoGuanghePlatform(BasePlatform):
         log_dir = Path(BASE_DIR / "logs")
         log_dir.mkdir(parents=True, exist_ok=True)
 
-        browser = await self.create_browser(headless=False)
+        # 光合发布表单位于跨域 iframe 且 context 使用 no_viewport=True，
+        # CloakBrowser humanize 补丁在该场景下会报 Viewport size not available / failed attached check，
+        # 导致标题/描述填不进、发布按钮被迫走 JS click 触发滑块，因此此处显式关闭 humanize。
+        browser = await self.create_browser(headless=False, humanize=False)
         try:
             context = await self.create_context(browser, storage_state=account_file)
             upload_success = False
@@ -860,6 +863,7 @@ class TaobaoGuanghePlatform(BasePlatform):
                             )
                         except Exception:
                             pass
+                        upload_success = True
                     else:
                         logger.info("[上传视频] ✗ 发布失败")
                         try:
@@ -869,8 +873,7 @@ class TaobaoGuanghePlatform(BasePlatform):
                             )
                         except Exception:
                             pass
-
-                upload_success = True
+                        raise RuntimeError("淘宝光合单发提交失败（页面未跳转到成功页或被验证/表单校验拦截）")
             finally:
                 if upload_success:
                     try:
