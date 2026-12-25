@@ -13,7 +13,7 @@ from impl.base_platform import BasePlatform
 
 
 @pytest.mark.parametrize("options, expected", [
-    ({}, True),
+    ({}, False),
     ({"humanize": False}, False),
     ({"humanize": True}, True),
 ])

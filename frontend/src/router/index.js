@@ -15,6 +15,7 @@ const routes = [
   { path: '/publish-center', name: 'PublishCenter', component: PublishCenter, meta: { icon: 'Upload', title: '视频发布' } },
   { path: '/guanghe-batch', name: 'GuangheBatch', component: () => import('../views/GuangheBatch.vue'), meta: { icon: 'Promotion', title: '光合批量发布' } },
   { path: '/image-publish', name: 'ImagePublish', component: () => import('../views/ImagePublish.vue'), meta: { icon: 'Picture', title: '图集发布' } },
+  { path: '/tencent-image-batch', name: 'TencentImageBatch', component: () => import('../views/TencentImageBatch.vue'), meta: { icon: 'Files', title: '批量图文发布' } },
   { path: '/article-publish', name: 'ArticlePublish', component: () => import('../views/ArticlePublish.vue'), meta: { icon: 'EditPen', title: '文章发布' } },
   { path: '/publish-history', name: 'PublishHistory', component: PublishHistory, meta: { icon: 'Clock', title: '发布历史' } },
   { path: '/publish-calendar', name: 'PublishCalendar', component: () => import('../views/PublishCalendar.vue'), meta: { icon: 'Calendar', title: '发布日历' } },

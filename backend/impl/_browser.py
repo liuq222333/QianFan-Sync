@@ -15,7 +15,9 @@ from util._logger import get_channel_logger
 
 logger = get_channel_logger("browser")
 
-DEFAULT_HUMANIZE = True
+# cloakbrowser==0.3.32 的 humanize 滚动补丁依赖 page.viewport_size，
+# 与 no_viewport=True 冲突会抛出 "Viewport size not available"，因此默认关闭。
+DEFAULT_HUMANIZE = False
 
 
 def _download_binary():
@@ -50,7 +52,7 @@ async def create_browser(
     流程立即终止并返回失败。而发布成功后平台代码主动 browser.close()
     的正常收尾不会误触发（内部已 disarm）。
 
-    默认启用拟人化点击、输入和滚动，单次调用可传 humanize=False 关闭。
+    默认关闭拟人化点击、输入和滚动，单次调用可传 humanize=True 启用。
     human_preset: 'default'(正常人速度) 或 'careful'(更慢更谨慎)。
     """
     if headless is None:

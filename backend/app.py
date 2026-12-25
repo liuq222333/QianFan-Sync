@@ -198,6 +198,10 @@ from blueprints.jd_bp import bp as jd_bp  # noqa: E402
 app.register_blueprint(jd_bp)
 logger.info("[Startup] jd_picker registered OK")
 
+from blueprints.tencent_image_batch import tencent_batch_bp  # noqa: E402
+app.register_blueprint(tencent_batch_bp)
+logger.info("[Startup] tencent_batch_bp registered OK")
+
 FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
 logger.info(f"[Startup] Frontend dir: {FRONTEND_DIR} (exists={FRONTEND_DIR.exists()})")
 

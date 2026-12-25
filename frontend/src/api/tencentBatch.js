@@ -1,0 +1,37 @@
+import { http } from '@/utils/request'
+
+export const tencentBatchApi = {
+  getConfig() {
+    return http.get('/api/tencent-batch/config')
+  },
+  loadSheet(sheetUrl) {
+    return http.post('/api/tencent-batch/sheet/load', { sheet_url: sheetUrl })
+  },
+  preview(payload) {
+    return http.post('/api/tencent-batch/preview', payload)
+  },
+  startRun(payload) {
+    return http.post('/api/tencent-batch/runs', payload)
+  },
+  listRuns() {
+    return http.get('/api/tencent-batch/runs')
+  },
+  getRunDetail(runId) {
+    return http.get(`/api/tencent-batch/runs/${runId}`)
+  },
+  cancelRun(runId) {
+    return http.post(`/api/tencent-batch/runs/${runId}/cancel`)
+  },
+  retryRun(runId) {
+    return http.post(`/api/tencent-batch/runs/${runId}/retry`)
+  },
+  checkAuth(sheetUrl) {
+    return http.get('/api/tencent-batch/auth/status', { sheet_url: sheetUrl })
+  },
+  openLogin(sheetUrl) {
+    return http.post('/api/tencent-batch/auth/login', { sheet_url: sheetUrl })
+  },
+  writeback(payload) {
+    return http.post('/api/tencent-batch/writeback', payload)
+  }
+}

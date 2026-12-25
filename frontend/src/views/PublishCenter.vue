@@ -3199,7 +3199,6 @@ const _DECLARATION_PLATFORMS = {
 const _ERROR_HINTS = {
   '作品声明': '该平台发布时必须选择作品声明，请在右侧「发布设置」中选择，或用顶部「批量设置」一键填写',
   '标题': '请填写视频标题后再发布',
-  '封面': '请上传封面图（横版或竖版至少一张）',
   '转载来源(B站)': '创作声明选了「内容为转载」，B站要求必须填写转载来源',
   '转载来源(支付宝)': '作者声明选了「内容为转载」，支付宝要求必须填写转载来源地址',
   '原文链接(大鱼号)': '信息来源选了「转载」，大鱼号要求必须填写原文链接',
@@ -3231,21 +3230,12 @@ function collectVideoErrors(state) {
     return [{ type: '视频文件', hint: _ERROR_HINTS['视频文件'], accounts: [] }]
   }
 
-  // 2. 至少一张封面（扫 3 个源）
-  const hasAnyCover = !!(cc.coverLandscape || cc.coverPortrait)
-    || Object.values(aOvs).some(ov => ov && (ov.coverLandscape || ov.coverPortrait))
-    || Object.values(pOvs).some(ov => ov && (ov.coverLandscape || ov.coverPortrait))
-  if (!hasAnyCover) {
-    errors.push({ type: '封面', accounts: ['所有账号都缺封面，请上传至少一张'] })
-  }
-
-  // 3. 逐账号校验（声明/标题/封面/时长/字数/平台专属）
+  // 2. 逐账号校验（声明/标题/时长/字数/平台专属）
   const accountsWithoutDeclaration = []
   const accountsWithoutRepostSource = []
   const accountsWithoutReprintUrl = []
   const accountsWithoutDayuRepostUrl = []
   const accountsWithoutTitle = []
-  const accountsWithoutCover = []
   const accountsVideoInvalid = []
 
   for (const group of accountGroups.value) {
@@ -3296,11 +3286,6 @@ function collectVideoErrors(state) {
       if (!merged.title || !merged.title.trim()) {
         accountsWithoutTitle.push(`${account.name}(${group.name})`)
       }
-
-      // 3c. 封面 per-account(横竖任一即可)
-      if (!merged.coverLandscape && !merged.coverPortrait) {
-        accountsWithoutCover.push(`${account.name}(${group.name})`)
-      }
     }
   }
 
@@ -3309,7 +3294,6 @@ function collectVideoErrors(state) {
   if (accountsWithoutReprintUrl.length > 0) errors.push({ type: '转载来源(支付宝)', accounts: accountsWithoutReprintUrl })
   if (accountsWithoutDayuRepostUrl.length > 0) errors.push({ type: '原文链接(大鱼号)', accounts: accountsWithoutDayuRepostUrl })
   if (accountsWithoutTitle.length > 0) errors.push({ type: '标题', accounts: accountsWithoutTitle })
-  if (accountsWithoutCover.length > 0) errors.push({ type: '封面', accounts: accountsWithoutCover })
 
   // 4. 视频时长/大小 + 标题/简介长度校验
   for (const group of accountGroups.value) {

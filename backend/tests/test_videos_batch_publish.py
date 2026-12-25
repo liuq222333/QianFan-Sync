@@ -170,7 +170,7 @@ def test_batch_publish_2videos_2accounts(tmp_path, monkeypatch):
 
 
 def test_batch_publish_invalid_video_reports_failure(tmp_path, monkeypatch):
-    """缺封面视频 → 该视频 failed，不入队。"""
+    """缺视频文件 → 该视频 failed，不入队。"""
     db_path = tmp_path / "test.db"
     _setup_db(db_path)
     with sqlite3.connect(str(db_path)) as conn:
@@ -183,7 +183,7 @@ def test_batch_publish_invalid_video_reports_failure(tmp_path, monkeypatch):
     _patch_common(monkeypatch, db_path)
 
     bad = _video_data()
-    bad['commonConfig']['coverLandscape'] = None   # 去掉封面 → 校验失败
+    bad['commonConfig']['videoLandscape'] = None   # 去掉视频 → 校验失败
 
     from app import app
     client = app.test_client()
@@ -196,7 +196,37 @@ def test_batch_publish_invalid_video_reports_failure(tmp_path, monkeypatch):
     assert len(data['task_ids']) == 1
     assert len(data['failed']) == 1
     assert data['failed'][0]['video'] == 0
-    assert '封面' in data['failed'][0]['reason']
+    assert '视频' in data['failed'][0]['reason']
+    assert len(added_tasks) == 1
+
+
+def test_batch_publish_allows_missing_cover(tmp_path, monkeypatch):
+    """未上传封面时也允许正常提交入队。"""
+    db_path = tmp_path / "test.db"
+    _setup_db(db_path)
+    with sqlite3.connect(str(db_path)) as conn:
+        _insert_user(conn, 1, 'xiaohongshu', '/cookies/x1')
+
+    added_tasks = []
+    from ext_api import task_queue as tq
+    monkeypatch.setattr(tq, 'get_task_queue',
+                        lambda: MagicMock(add_task=added_tasks.append))
+    _patch_common(monkeypatch, db_path)
+
+    no_cover = _video_data('nocover.mp4')
+    no_cover['commonConfig']['coverLandscape'] = None
+    no_cover['commonConfig']['coverPortrait'] = None
+
+    from app import app
+    client = app.test_client()
+    resp = client.post('/api/v2/videos/batch-publish',
+                       json={'videos': [no_cover]})
+
+    assert resp.status_code == 200
+    body = resp.get_json()
+    data = body.get('data', body)
+    assert data['failed'] == []
+    assert len(data['task_ids']) == 1
     assert len(added_tasks) == 1
 
 

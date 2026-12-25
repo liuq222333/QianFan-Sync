@@ -69,7 +69,7 @@ class BasePlatform(ABC):
     ):
         """Create a stealth Chromium browser via CloakBrowser.
 
-        默认启用拟人化操作，单次调用可传 humanize=False 关闭。
+        默认关闭拟人化操作，单次调用可传 humanize=True 启用。
         """
         return await _create_browser(
             headless=headless,

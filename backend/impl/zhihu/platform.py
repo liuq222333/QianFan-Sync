@@ -607,9 +607,9 @@ class ZhihuPlatform(BasePlatform):
                 await self._wait_upload_complete(page)
                 await asyncio.sleep(2)
 
-                # 3. 设置封面（spec 第 28-34 行；任何异常 Escape 关弹窗，不阻塞）
+                # 3. 封面：直接使用知乎自动选择的封面，跳过手动设置封面
                 if thumbnail_path:
-                    await self._set_thumbnail(page, thumbnail_path)
+                    logger.info("[设置封面] 已跳过手动设置封面，使用知乎自动选择的封面")
 
                 # 4. 填写标题（≤50 字符）
                 await self._fill_title(page, title)

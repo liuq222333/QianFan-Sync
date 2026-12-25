@@ -377,6 +377,67 @@ def migrate_database():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_pws_detail ON publish_work_stats(detail_id, captured_at DESC)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_pws_batch ON publish_work_stats(batch_id)")
 
+    # 腾讯文档批量图文发布：内嵌图缓存、批次运行记录、任务与回写账本
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS tencent_image_assets (
+        url TEXT PRIMARY KEY,
+        material_id TEXT NOT NULL,
+        stored_path TEXT NOT NULL,
+        width INTEGER DEFAULT 0,
+        height INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT ''
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS tencent_batch_runs (
+        id TEXT PRIMARY KEY,
+        sheet_url TEXT NOT NULL,
+        sheet_title TEXT DEFAULT '',
+        strategy TEXT NOT NULL DEFAULT 'broadcast',
+        html_layout TEXT NOT NULL DEFAULT 'interleave',
+        dry_run INTEGER NOT NULL DEFAULT 1,
+        auto_writeback INTEGER NOT NULL DEFAULT 1,
+        interval_seconds INTEGER NOT NULL DEFAULT 5,
+        status TEXT NOT NULL DEFAULT 'queued',
+        total_tasks INTEGER NOT NULL DEFAULT 0,
+        success_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        message TEXT DEFAULT '',
+        created_at TEXT DEFAULT '',
+        finished_at TEXT DEFAULT ''
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS tencent_batch_tasks (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        sheet_url TEXT NOT NULL,
+        row_code TEXT NOT NULL,
+        content_hash TEXT DEFAULT '',
+        title TEXT DEFAULT '',
+        content TEXT DEFAULT '',
+        topics_raw TEXT DEFAULT '',
+        images_json TEXT DEFAULT '[]',
+        platform TEXT NOT NULL,
+        account_id INTEGER NOT NULL,
+        account_name TEXT NOT NULL DEFAULT '',
+        account_file TEXT NOT NULL DEFAULT '',
+        batch_id TEXT DEFAULT '',
+        detail_id TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        error_message TEXT DEFAULT '',
+        publish_url TEXT DEFAULT '',
+        writeback_status TEXT NOT NULL DEFAULT 'none',
+        writeback_error TEXT DEFAULT '',
+        created_at TEXT DEFAULT '',
+        started_at TEXT DEFAULT '',
+        finished_at TEXT DEFAULT ''
+    )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_tbt_run ON tencent_batch_tasks(run_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_tbt_code_platform ON tencent_batch_tasks(row_code, platform, account_id)")
+
     conn.commit()
     conn.close()
 

@@ -212,22 +212,7 @@ def validate_draft_for_publish(draft):
     if not (common.get('videoLandscape') or common.get('videoPortrait')):
         errors.append('缺少视频文件')
 
-    # 2. 至少 1 张封面（来自 3 个源）
-    has_cover = bool(common.get('coverLandscape') or common.get('coverPortrait'))
-    if not has_cover:
-        for ov in account_overrides.values():
-            if ov and (ov.get('coverLandscape') or ov.get('coverPortrait')):
-                has_cover = True
-                break
-    if not has_cover:
-        for ov in platform_overrides.values():
-            if ov and (ov.get('coverLandscape') or ov.get('coverPortrait')):
-                has_cover = True
-                break
-    if not has_cover:
-        errors.append('缺少封面')
-
-    # 3. publishAccountIds 非空
+    # 2. publishAccountIds 非空
     if not publish_account_ids:
         errors.append('草稿未选择发布账号（publishAccountIds 为空）')
         return errors   # 后续检查依赖账号
