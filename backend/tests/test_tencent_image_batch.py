@@ -826,6 +826,68 @@ def test_expanded_11_platforms_csdn_tags_and_optional_writeback_cols(tmp_path, m
         assert t["writeback_error"] == ""
 
 
+def test_weibo_image_work_text_normalization_and_desc_matching():
+    """验证微博图集 <br/> 换行与长文 ...展开 截断后能被 work_stats_sync 准确匹配。"""
+    from impl.weibo.platform import WeiboPlatform
+    from services.work_stats_sync import _match_work
+
+    detail_desc = (
+        "淘宝商品详情页里有个「种草」板块，很多商家没当回事——它其实能提升转化率。\n"
+        "但现实是：很多商家要么不会做，要么做了展示不出来。\n"
+        "今天一条说清楚问题出在哪，该怎么做。"
+    )
+
+    # 场景 1：仅返回 HTML text（含 <br /> 与 <span class="expand">展开</span>）
+    mblog_html_only = {
+        "mblogid": "Q1a2B3c4D",
+        "pic_ids": ["pic001"],
+        "created_at": "Sat Dec 26 13:52:00 +0800 2026",
+        "text": (
+            "淘宝商品详情页里有个「种草」板块，很多商家没当回事——它其实能提升转化率。"
+            "<br />但现实是：很多商家要么不会做，要么做了展示不出来。..."
+            '<span class="expand">展开</span>'
+        ),
+        "attitudes_count": 3,
+        "comments_count": 1,
+        "reposts_count": 0,
+    }
+    w1 = WeiboPlatform._wb_mblog_to_image_work(mblog_html_only, "8367504526")
+    assert w1 is not None
+    assert w1["url"] == "https://weibo.com/8367504526/Q1a2B3c4D"
+    assert "提升转化率。 但现实是" in w1["title"]
+    assert not w1["title"].endswith("...")
+
+    matched = _match_work(
+        detail_title="淘宝种草板块，很多商家做了也没用",
+        works=[w1],
+        work_type="image",
+        finished_at="2026-12-26T13:52:10",
+        detail_desc=detail_desc,
+    )
+    assert matched is not None
+    assert matched["work_id"] == "Q1a2B3c4D"
+
+    # 场景 2：接口返回 text_raw（含真实 \n 换行）
+    mblog_raw = {
+        "mblogid": "R9x8Y7z6W",
+        "pic_infos": {"p1": {}},
+        "created_at": "Sat Dec 26 13:52:00 +0800 2026",
+        "text_raw": "淘宝商品详情页里有个「种草」板块，很多商家没当回事——它其实能提升转化率。\n但现实是：很多商家要么不会做...",
+        "text": "broken<br/>html",
+    }
+    w2 = WeiboPlatform._wb_mblog_to_image_work(mblog_raw, "8367504526")
+    assert w2 is not None
+    matched2 = _match_work(
+        detail_title="淘宝种草板块，很多商家做了也没用",
+        works=[w2],
+        work_type="image",
+        finished_at="2026-12-26T13:52:10",
+        detail_desc=detail_desc,
+    )
+    assert matched2 is not None
+    assert matched2["work_id"] == "R9x8Y7z6W"
+
+
 
 def test_autopilot_pick_next_round_daily_limit_and_rotation(tmp_path, monkeypatch):
     """验证连续自动托管：

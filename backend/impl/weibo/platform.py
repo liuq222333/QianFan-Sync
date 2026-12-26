@@ -1,6 +1,7 @@
 """Weibo platform implementation — CloakBrowser."""
 
 import asyncio
+import html
 import os
 import re
 import threading
@@ -4577,14 +4578,41 @@ class WeiboPlatform(BasePlatform):
                 return cls._wb_parse_count(it.get("number"))
         return None
 
-    @classmethod
+    @staticmethod
+    def _wb_clean_mblog_text(item: dict, max_len: int = 200) -> str:
+        """从微博 mblog 对象提取可读纯文本，确保与 work_stats_sync 描述归一化一致。
+
+        修复：
+        1. 优先读取接口原样纯文本 text_raw（保留真实换行、无 HTML 标签）；
+        2. 回退 HTML text 时将 <br> 替换为空格再剥除标签（避免多行正文粘连导致前缀匹配失败）；
+        3. 去除微博长文列表末尾的「...展开 / …展开 / ... / … / 全文」截断后缀。
+        """
+        raw = item.get("text_raw")
+        if isinstance(raw, str) and raw.strip():
+            text = raw
+        else:
+            raw_html = str(item.get("text") or "")
+            raw_html = re.sub(
+                r"<span[^>]*class=[\"'][^\"']*expand[^\"']*[\"'][^>]*>.*?</span>",
+                "",
+                raw_html,
+                flags=re.I | re.S,
+            )
+            raw_html = re.sub(r"<br\s*/?>", " ", raw_html, flags=re.I)
+            text = html.unescape(re.sub(r"<[^>]+>", "", raw_html))
+
+        text = text.replace("\u200b", "").replace("\ufeff", "")
+        text = re.sub(r"\s+", " ", text).strip()
+        text = re.sub(r"(?:\s*(?:\.\.\.|…)\s*(?:展开|全文)?|\s*展开|\s*全文)+$", "", text).strip()
+        return text[:max_len]
+
     @classmethod
     def _wb_mblog_to_image_work(cls, item, uid):
         """单条 mblog JSON → 契约 dict(图集/图文稿件)。无图稿件返回 None。
 
         图集(微博图片 album)与多图图文都是带 pic_infos/pics 的普通 mblog:
         - work_id = mblogid; url = https://weibo.com/<uid>/<mblogid>
-        - 标题 = 正文去 HTML(发布图集无标题概念, 文本即描述)
+        - 标题 = 正文纯文本(发布图集无标题概念, 文本即描述)
         - 发布时间/赞/评/转 与视频稿件同字段; 无播放量与收藏
         """
         if not isinstance(item, dict):
@@ -4597,8 +4625,7 @@ class WeiboPlatform(BasePlatform):
         if not pic_infos and not pics:
             return None
 
-        text = re.sub(r"<[^>]+>", "", item.get("text") or "")
-        title = re.sub(r"\s+", " ", text).strip()[:120]
+        title = cls._wb_clean_mblog_text(item, max_len=200)
 
         created_at = item.get("created_at") or ""
         publish_time = created_at
@@ -4655,11 +4682,10 @@ class WeiboPlatform(BasePlatform):
         if not is_video:
             return None
 
-        # 标题: 优先视频标题, 兜底正文去 HTML 标签
+        # 标题: 优先视频标题, 兜底正文纯文本
         title = (page_info.get("title") or "").strip()
         if not title:
-            text = re.sub(r"<[^>]+>", "", item.get("text") or "")
-            title = re.sub(r"\s+", " ", text).strip()[:80]
+            title = cls._wb_clean_mblog_text(item, max_len=120)
 
         # 发布时间: ajax 返回 "Wed Oct 26 21:00:00 +0800 2026", 转为可读文本
         created_at = item.get("created_at") or ""
@@ -4772,7 +4798,8 @@ class WeiboPlatform(BasePlatform):
                 logger.info("[weibo list_works] 已登录但未取到 uid")
                 return []
 
-            # 3. 响应拦截: 捕获个人主页 /ajax/ JSON(视频 tab 的列表接口)
+            # 3. 响应拦截: 仅捕获包含微博列表(list/statuses)的 /ajax/ JSON，
+            #    避免 profile/info、unread 等无关接口占坑导致跳过兜底 fetch
             captured = []
 
             async def _capture(resp):
@@ -4784,7 +4811,12 @@ class WeiboPlatform(BasePlatform):
                     body = await resp.json()
                 except Exception:
                     return
-                if isinstance(body, dict) and body.get("ok") == 1:
+                if not isinstance(body, dict) or body.get("ok") != 1:
+                    return
+                data = body.get("data")
+                if isinstance(data, dict) and isinstance(
+                    data.get("list") or data.get("statuses"), list
+                ):
                     captured.append(body)
 
             def on_response(resp):
@@ -4858,8 +4890,16 @@ class WeiboPlatform(BasePlatform):
                         works.append(work)
             works = works[: max(1, min(int(limit or 20), 50))]
             logger.info(
-                "[weibo list_works] 抓到 %d 条%s作品",
-                len(works), "图文/图集" if is_image_mode else "视频",
+                "[weibo list_works] uid=%s 捕获 %d 个列表包, 抓到 %d 条%s作品%s",
+                uid,
+                len(captured),
+                len(works),
+                "图文/图集" if is_image_mode else "视频",
+                (
+                    f" (首条: {works[0]['work_id']} / {works[0]['title'][:30]})"
+                    if works
+                    else ""
+                ),
             )
             return works
         except Exception as e:
