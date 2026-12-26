@@ -969,4 +969,127 @@ def test_autopilot_pick_next_round_daily_limit_and_rotation(tmp_path, monkeypatc
         assert p4["owner_name"] == "张晓宁"
 
 
+def test_toutiao_dismiss_modal_and_block_error(monkeypatch):
+    import asyncio
+    from impl.toutiao.platform import ToutiaoPlatform
+
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr("impl.toutiao.platform.asyncio.sleep", _fast_sleep)
+
+    # 1) 可关闭弹窗：先识别并点击关闭图标，第二轮弹窗消失 -> 正常完成
+    class _ClosableModalPage:
+        def __init__(self):
+            self.closed = False
+
+        async def evaluate(self, script):
+            if "closeTexts" in script:
+                if not self.closed:
+                    self.closed = True
+                    return {"action": "modal_icon", "label": "close_icon", "summary": "新手创作引导"}
+                return None
+            return "" if self.closed else "新手创作引导"
+
+    p1 = _ClosableModalPage()
+    asyncio.run(ToutiaoPlatform._dismiss_article_guides(p1))
+    assert p1.closed is True
+
+    # 2) 不可关闭弹窗：_fill_article_title 应立即抛出带弹窗文案的明确错误，不再卡 30s
+    class _FakeBox:
+        async def wait_for(self, **kwargs):
+            return None
+
+        async def click(self):
+            raise AssertionError("遮罩存在时不应强行 click 导致 30s 超时")
+
+    class _FakeLocator:
+        first = _FakeBox()
+
+    class _BlockedModalPage:
+        def locator(self, _sel):
+            return _FakeLocator()
+
+        async def evaluate(self, script):
+            if "closeTexts" in script:
+                return {"action": "modal_esc", "label": "Escape", "summary": "请先完成实名认证"}
+            return "请先完成实名认证"
+
+        class keyboard:
+            @staticmethod
+            async def press(_key):
+                return None
+
+        async def screenshot(self, **kwargs):
+            return None
+
+    with pytest.raises(RuntimeError, match="请先完成实名认证"):
+        asyncio.run(ToutiaoPlatform._fill_article_title(_BlockedModalPage(), "测试标题"))
+
+
+def test_zhihu_publish_secondary_confirm_dialog_and_response(monkeypatch):
+    import asyncio
+    from impl.zhihu.platform import ZhihuPlatform
+
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr("impl.zhihu.platform.asyncio.sleep", _fast_sleep)
+
+    fake_clock = {"t": 0.0}
+
+    class _FakeLoop:
+        def time(self):
+            fake_clock["t"] += 2.0
+            return fake_clock["t"]
+
+    monkeypatch.setattr("impl.zhihu.platform.asyncio.get_event_loop", lambda: _FakeLoop())
+
+    class _FakeReq:
+        method = "POST"
+
+    class _FakeResp:
+        url = "https://zhuanlan.zhihu.com/api/v4/content/publish"
+        request = _FakeReq()
+        status = 200
+
+        async def json(self):
+            return {"code": 0}
+
+    class _FakePage:
+        def __init__(self):
+            self.url = "https://zhuanlan.zhihu.com/p/999/edit"
+            self._cb = None
+            self.confirm_clicked = False
+
+        def on(self, event, cb):
+            if event == "response":
+                self._cb = cb
+
+        def remove_listener(self, event, cb):
+            self._cb = None
+
+        async def evaluate(self, script, _arg=None):
+            if "window.scrollTo" in script:
+                return None
+            if "disabled: matched[0].disabled" in script:
+                return {"found": True, "disabled": False}
+            if "dispatchEvent(new PointerEvent" in script:
+                return "发布"
+            if "Notification-textSection" in script:
+                return "确认发布这篇文章？"
+            if "确认发布" in script:
+                self.confirm_clicked = True
+                self.url = "https://zhuanlan.zhihu.com/p/999"
+                if self._cb:
+                    self._cb(_FakeResp())
+                return "确认发布"
+            return None
+
+    p = _FakePage()
+    asyncio.run(ZhihuPlatform._click_zhihu_publish(p, is_scheduled=False))
+    assert p.confirm_clicked is True
+
+
+
 

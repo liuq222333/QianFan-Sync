@@ -1790,22 +1790,85 @@ class ToutiaoPlatform(BasePlatform):
         )
 
     @staticmethod
+    async def _inspect_blocking_modal(page) -> str:
+        """检测页面是否存在可见的 ByteDesign/通用模态弹窗，返回弹窗文本摘要（无则返回空串）。"""
+        try:
+            text = await page.evaluate(
+                """() => {
+                  const vis = (el) => {
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+                      return false;
+                    }
+                    const r = el.getBoundingClientRect();
+                    return r.width > 40 && r.height > 40;
+                  };
+                  const modals = [...document.querySelectorAll(
+                    '.byte-modal-wrapper, .byte-modal, [role="dialog"]'
+                  )].filter(vis);
+                  if (!modals.length) return '';
+                  const texts = modals
+                    .map((m) => (m.innerText || '').replace(/\\s+/g, ' ').trim())
+                    .filter(Boolean);
+                  return (texts[0] || '未知弹窗').slice(0, 180);
+                }"""
+            )
+            return str(text or "").strip()
+        except Exception:
+            return ""
+
+    @staticmethod
     async def _dismiss_article_guides(page):
-        """关闭页面引导气泡(「我知道了」等),避免遮挡底部设置区。"""
-        for _ in range(3):
+        """关闭页面引导气泡与全屏模态提示弹窗（.byte-modal-wrapper / [role="dialog"] 等）。"""
+        for _ in range(5):
             try:
-                clicked = await page.evaluate(
+                res = await page.evaluate(
                     """() => {
                       const vis = (el) => {
+                        const st = window.getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+                          return false;
+                        }
                         const r = el.getBoundingClientRect();
                         return r.width > 0 && r.height > 0;
                       };
-                      for (const b of [...document.querySelectorAll(
-                          'button, [role="button"]')].filter(vis)) {
+                      const closeTexts = new Set([
+                        '我知道了', '知道了', '暂不', '跳过', '取消', '关闭',
+                        '稍后再说', '以后再说', '继续创作', '好的', '不再提示',
+                      ]);
+                      // 1) 优先处理可见模态弹窗（避免拦截标题框点击）
+                      const modals = [...document.querySelectorAll(
+                        '.byte-modal-wrapper, .byte-modal, [role="dialog"]'
+                      )].filter((el) => {
+                        const r = el.getBoundingClientRect();
+                        return vis(el) && r.width > 40 && r.height > 40;
+                      });
+                      for (const modal of modals) {
+                        const summary = (modal.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+                        // 先找弹窗内可安全关闭的文字按钮
+                        for (const b of [...modal.querySelectorAll('button, [role="button"], a')].filter(vis)) {
+                          const t = (b.innerText || '').trim();
+                          if (closeTexts.has(t)) {
+                            b.click();
+                            return { action: 'modal_btn', label: t, summary };
+                          }
+                        }
+                        // 再找弹窗右上角关闭图标
+                        const closeIcon = [...modal.querySelectorAll(
+                          '.byte-modal-close-icon, [aria-label="Close"], [aria-label="关闭"], [class*="close-icon"], [class*="closeIcon"], button[class*="close"]'
+                        )].find(vis);
+                        if (closeIcon) {
+                          closeIcon.click();
+                          return { action: 'modal_icon', label: 'close_icon', summary };
+                        }
+                        return { action: 'modal_esc', label: 'Escape', summary };
+                      }
+                      // 2) 常规气泡引导按钮
+                      for (const b of [...document.querySelectorAll('button, [role="button"]')].filter(vis)) {
                         const t = (b.innerText || '').trim();
                         if (t === '我知道了' || t === '知道了') {
                           b.click();
-                          return t;
+                          return { action: 'guide_btn', label: t, summary: '' };
                         }
                       }
                       return null;
@@ -1813,10 +1876,26 @@ class ToutiaoPlatform(BasePlatform):
                 )
             except Exception:
                 return
-            if not clicked:
+            if not res:
                 return
-            logger.info("[文章][头条] 已关闭页面引导: %s", clicked)
-            await asyncio.sleep(1)
+            action = res.get("action")
+            logger.info(
+                "[文章][头条] 关闭弹窗/引导 action=%s label=%s summary=%s",
+                action,
+                res.get("label"),
+                res.get("summary") or "",
+            )
+            if action == "modal_esc":
+                try:
+                    await page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                await asyncio.sleep(0.8)
+                # 若 Escape 后弹窗仍在则不再死循环
+                if await ToutiaoPlatform._inspect_blocking_modal(page):
+                    return
+            else:
+                await asyncio.sleep(0.8)
 
     @staticmethod
     async def _fill_article_title(page, title: str):
@@ -1825,6 +1904,26 @@ class ToutiaoPlatform(BasePlatform):
             'textarea[placeholder*="请输入文章标题"]'
         ).first
         await box.wait_for(state="visible", timeout=20000)
+
+        # 若页面存在遮罩弹窗，先尝试清理；仍无法关闭时截图并给出明确弹窗文案
+        modal_text = await ToutiaoPlatform._inspect_blocking_modal(page)
+        if modal_text:
+            await ToutiaoPlatform._dismiss_article_guides(page)
+            modal_text = await ToutiaoPlatform._inspect_blocking_modal(page)
+            if modal_text:
+                log_dir = Path(BASE_DIR / "logs")
+                try:
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    await page.screenshot(
+                        path=str(log_dir / "toutiao_article_modal_block.png"),
+                        full_page=True,
+                    )
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"[文章][头条] 编辑页存在未关闭弹窗遮挡标题输入（截图见 data/logs/toutiao_article_modal_block.png）：{modal_text}"
+                )
+
         await box.click()
         await page.keyboard.press("Control+a")
         await page.keyboard.press("Delete")

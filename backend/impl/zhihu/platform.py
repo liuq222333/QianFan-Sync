@@ -2055,19 +2055,32 @@ class ZhihuPlatform(BasePlatform):
         名一致的选项 → chip 进入行内。输入框不存在时先点「添加话题」。
         联想浮层点完不关会挡输入,每轮补 Escape。
         """
+        # 先滚到底部发布设置区，避免「添加话题」按钮位于视口外被误判为不可见
+        try:
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            await asyncio.sleep(0.5)
+        except Exception:
+            pass
+
+        added_count = 0
         for topic in topics:
             tinput = page.locator('input[aria-label="搜索话题"]').first
             if not await tinput.is_visible():
                 add_btn = page.locator(
                     'button:has-text("添加话题")'
                 ).first
-                # 平台上限联动(2026-10-23 实测): 加满 3 个后「添加话题」消失
                 if not await add_btn.is_visible():
-                    logger.warning(
-                        "[文章][知乎] 文章话题已达平台上限(最多 %d 个), "
-                        "剩余话题跳过: %s",
-                        _ARTICLE_TOPIC_MAX, topic,
-                    )
+                    if added_count >= _ARTICLE_TOPIC_MAX:
+                        logger.warning(
+                            "[文章][知乎] 文章话题已达平台上限(最多 %d 个), "
+                            "剩余话题跳过: %s",
+                            _ARTICLE_TOPIC_MAX, topic,
+                        )
+                    else:
+                        logger.info(
+                            "[文章][知乎] 页面未出现「添加话题」按钮(已添加 %d 个), 跳过剩余话题: %s",
+                            added_count, topic,
+                        )
                     break
                 await add_btn.scroll_into_view_if_needed(timeout=10000)
                 await add_btn.click(timeout=8000)
@@ -2140,13 +2153,14 @@ class ZhihuPlatform(BasePlatform):
             )
             if not ok:
                 raise RuntimeError(f"话题 chip 未出现: {topic}")
+            added_count += 1
             # 关掉可能仍开的联想浮层
             try:
                 await page.keyboard.press("Escape")
                 await asyncio.sleep(0.8)
             except Exception:
                 pass
-        logger.info("[文章][知乎] 文章话题已全部设置(%d 个)", len(topics))
+        logger.info("[文章][知乎] 文章话题已设置(%d/%d 个)", added_count, len(topics))
 
     @staticmethod
     async def _set_zhihu_target_question(page, keyword: str):
@@ -2823,16 +2837,63 @@ class ZhihuPlatform(BasePlatform):
             logger.info("[文章][知乎] 封面已设置")
 
     @staticmethod
+    async def _collect_zhihu_page_hints(page) -> str:
+        """收集知乎页面上可见的弹窗、Toast 或验证提示文案，便于精准诊断发布阻塞原因。"""
+        try:
+            text = await page.evaluate(
+                """() => {
+                  const vis = (el) => {
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+                      return false;
+                    }
+                    const r = el.getBoundingClientRect();
+                    return r.width > 10 && r.height > 10;
+                  };
+                  const sels = [
+                    '[role="dialog"]',
+                    '.Modal-content',
+                    '.Modal-inner',
+                    '.Notification-textSection',
+                    '.Toast',
+                    '.SignFlow',
+                    '[class*="Verify"]',
+                    '[class*="Captcha"]',
+                  ];
+                  const chunks = [];
+                  for (const sel of sels) {
+                    for (const el of document.querySelectorAll(sel)) {
+                      if (!vis(el)) continue;
+                      const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                      if (t && !chunks.includes(t)) chunks.push(t.slice(0, 160));
+                    }
+                  }
+                  return chunks.join(' | ').slice(0, 260);
+                }"""
+            )
+            return str(text or "").strip()
+        except Exception:
+            return ""
+
+    @staticmethod
     async def _click_zhihu_publish(page, is_scheduled: bool = False):
         """点击「发布」并监听 publish API 响应判定结果。
 
-        成功判定(唯一依据): ``POST /api/v4/content/publish`` 响应
-        ``code == 0``。不能用 URL 判定——编辑页 URL 本身就是
-        ``/p/<id>/edit``,含 "/p/"。
-        失败: code != 0 → raise toast_message
-        (如 2015 = 账号触发风控,需安全验证)。
+        成功判定: ``POST /api/v4/content/publish`` 响应 ``code == 0``，
+        或 HTTP 200 且页面已离开 ``/edit`` 跳转至 ``/p/<id>`` 文章页。
+        兼容：
+        - 优先滚动并点击页面最下方可见的「发布」提交按钮（避免误点顶部浮层触发按钮）
+        - 点击后若弹出二次确认框（「确认发布 / 确定发布 / 继续发布」），自动点击确认
+        - 失败或超时自动保存现场截图并采集弹窗/Toast 文案
         """
         candidates = ["定时发布", "发布"] if is_scheduled else ["发布"]
+
+        # 先滚到底部让发布栏入视口，避免被上方工具栏或视口遮挡
+        try:
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            await asyncio.sleep(0.5)
+        except Exception:
+            pass
 
         # 等发布按钮可用(标题/正文同步完成后才 enable)
         deadline = asyncio.get_event_loop().time() + 10
@@ -2841,11 +2902,15 @@ class ZhihuPlatform(BasePlatform):
             state = await page.evaluate(
                 """(candidates) => {
                   for (const want of candidates) {
-                    for (const b of document.querySelectorAll('button')) {
-                      if (b.getBoundingClientRect().width <= 0) continue;
-                      if ((b.innerText || '').trim() === want) {
-                        return {found: true, disabled: b.disabled};
-                      }
+                    const matched = [...document.querySelectorAll('button')]
+                      .filter((b) => {
+                        const r = b.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && (b.innerText || '').trim() === want;
+                      });
+                    if (matched.length) {
+                      // 多个同名按钮时优先取页面更靠下的发布栏提交按钮
+                      matched.sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
+                      return {found: true, disabled: matched[0].disabled};
                     }
                   }
                   return {found: false, disabled: null};
@@ -2861,52 +2926,176 @@ class ZhihuPlatform(BasePlatform):
                 "[文章][知乎] 「发布」按钮不可用(标题/正文未就绪)"
             )
 
-        # 点击 + 监听 publish API(点击在 expect_response 上下文内)
-        try:
-            async with page.expect_response(
-                lambda r: "/api/v4/content/publish" in r.url
-                          and r.request.method == "POST",
-                timeout=60000,
-            ) as resp_info:
-                clicked = await page.evaluate(
-                    """(candidates) => {
-                        for (const want of candidates) {
-                          for (const b of document.querySelectorAll(
-                              'button')) {
-                            if (b.getBoundingClientRect().width <= 0) {
-                              continue;
-                            }
-                            if ((b.innerText || '').trim() === want) {
-                              const opts = {
-                                  bubbles: true, cancelable: true,
-                                  view: window,
-                              };
-                              b.dispatchEvent(new PointerEvent(
-                                  'pointerdown', opts));
-                              b.dispatchEvent(new MouseEvent(
-                                  'mousedown', opts));
-                              b.dispatchEvent(new PointerEvent(
-                                  'pointerup', opts));
-                              b.dispatchEvent(new MouseEvent(
-                                  'mouseup', opts));
-                              b.dispatchEvent(new MouseEvent(
-                                  'click', opts));
-                              return want;
-                            }
-                          }
-                        }
-                        return null;
-                    }""",
-                    candidates,
-                )
-            response = await resp_info.value
-        except Exception as exc:
-            logger.info(f"[文章][知乎] 等待发布 API 响应超时: {exc}")
-            raise RuntimeError(
-                f"[文章][知乎] 点击「发布」失败或无 API 响应: {exc}"
+        # 异步监听 publish API，同时允许等待期间处理二次确认弹窗与页面跳转检测
+        captured_responses: list = []
+
+        def _on_resp(r):
+            try:
+                if "/api/v4/content/publish" in (r.url or "") and r.request.method == "POST":
+                    captured_responses.append(r)
+            except Exception:
+                pass
+
+        has_on_listener = hasattr(page, "on")
+        if has_on_listener:
+            page.on("response", _on_resp)
+
+        async def _trigger_publish_click():
+            # 优先使用 Playwright 真实点击（取页面最靠下的同名可见按钮），失败回退 JS 派发
+            try:
+                for want in candidates:
+                    loc = page.locator(f'button:text-is("{want}")')
+                    cnt = await loc.count()
+                    if cnt > 0:
+                        best_idx = -1
+                        best_top = -1e9
+                        for i in range(cnt):
+                            el = loc.nth(i)
+                            if not await el.is_visible():
+                                continue
+                            box = await el.bounding_box()
+                            if box and box["y"] >= best_top:
+                                best_top = box["y"]
+                                best_idx = i
+                        if best_idx >= 0:
+                            target = loc.nth(best_idx)
+                            await target.scroll_into_view_if_needed(timeout=5000)
+                            await target.click(timeout=8000)
+                            return want
+            except Exception as click_exc:
+                logger.info("[文章][知乎] Playwright 真实点击回退 JS 点击: %s", click_exc)
+
+            return await page.evaluate(
+                """(candidates) => {
+                    for (const want of candidates) {
+                      const matched = [...document.querySelectorAll('button')]
+                        .filter((b) => {
+                          const r = b.getBoundingClientRect();
+                          return r.width > 0 && r.height > 0 && (b.innerText || '').trim() === want;
+                        });
+                      if (!matched.length) continue;
+                      matched.sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
+                      const b = matched[0];
+                      b.scrollIntoView({block: 'center'});
+                      const opts = { bubbles: true, cancelable: true, view: window };
+                      b.dispatchEvent(new PointerEvent('pointerdown', opts));
+                      b.dispatchEvent(new MouseEvent('mousedown', opts));
+                      b.dispatchEvent(new PointerEvent('pointerup', opts));
+                      b.dispatchEvent(new MouseEvent('mouseup', opts));
+                      b.dispatchEvent(new MouseEvent('click', opts));
+                      return want;
+                    }
+                    return null;
+                }""",
+                candidates,
             )
-        if not clicked:
-            raise RuntimeError("[文章][知乎] 「发布」按钮未找到")
+
+        response = None
+        try:
+            if not has_on_listener and hasattr(page, "expect_response"):
+                # 兼容精简 mock page（无 page.on）
+                async with page.expect_response(
+                    lambda r: "/api/v4/content/publish" in r.url
+                              and r.request.method == "POST",
+                    timeout=60000,
+                ) as resp_info:
+                    clicked = await _trigger_publish_click()
+                if not clicked:
+                    raise RuntimeError("[文章][知乎] 「发布」按钮未找到")
+                response = await resp_info.value
+            else:
+                clicked = await _trigger_publish_click()
+                if not clicked:
+                    raise RuntimeError("[文章][知乎] 「发布」按钮未找到")
+                logger.info("[文章][知乎] 已点击「%s」按钮，等待发布响应...", clicked)
+
+                loop = asyncio.get_event_loop()
+                wait_deadline = loop.time() + 60
+                confirm_clicked = False
+                verify_logged = False
+                started = loop.time()
+
+                while loop.time() < wait_deadline:
+                    if captured_responses:
+                        response = captured_responses[-1]
+                        break
+                    cur_url = page.url or ""
+                    if "/p/" in cur_url and "/edit" not in cur_url:
+                        logger.info(
+                            "[文章][知乎] ✓ 页面已直接跳转至文章页，确认发表成功: %s",
+                            cur_url,
+                        )
+                        return
+
+                    elapsed = loop.time() - started
+                    # 点击 3 秒后仍无响应：检查是否弹出二次确认框或人工验证提示
+                    if elapsed >= 3:
+                        hints = await ZhihuPlatform._collect_zhihu_page_hints(page)
+                        is_verify_hint = any(
+                            k in hints for k in ("安全验证", "手机号", "实名", "绑定手机", "扫码", "验证码", "滑块")
+                        )
+                        if is_verify_hint and not verify_logged:
+                            verify_logged = True
+                            logger.warning(
+                                "[文章][知乎] 检测到知乎验证/前置提示弹窗（等待最多 60s 供人工处理）: %s",
+                                hints,
+                            )
+                        elif not confirm_clicked and not is_verify_hint:
+                            sub_clicked = await page.evaluate(
+                                """() => {
+                                  const vis = (el) => {
+                                    const r = el.getBoundingClientRect();
+                                    return r.width > 0 && r.height > 0;
+                                  };
+                                  const dialogs = [...document.querySelectorAll(
+                                    '[role="dialog"], .Modal-content, .Modal-inner, .Popover-content'
+                                  )].filter(vis);
+                                  const wants = ['确认发布', '确定发布', '继续发布', '下一步', '确定', '发布'];
+                                  for (const dlg of dialogs) {
+                                    for (const w of wants) {
+                                      const btn = [...dlg.querySelectorAll('button')].find(
+                                        (b) => vis(b) && !b.disabled && (b.innerText || '').trim() === w
+                                      );
+                                      if (btn) {
+                                        btn.click();
+                                        return w;
+                                      }
+                                    }
+                                  }
+                                  return null;
+                                }"""
+                            )
+                            if sub_clicked:
+                                confirm_clicked = True
+                                logger.info("[文章][知乎] 已点击二次确认弹窗按钮: 「%s」", sub_clicked)
+                    await asyncio.sleep(1)
+
+                if response is None:
+                    hints = await ZhihuPlatform._collect_zhihu_page_hints(page)
+                    log_dir = Path(BASE_DIR / "logs")
+                    try:
+                        log_dir.mkdir(parents=True, exist_ok=True)
+                        await page.screenshot(
+                            path=str(log_dir / "zhihu_article_publish_fail.png"),
+                            full_page=True,
+                        )
+                    except Exception:
+                        pass
+                    detail = f"（页面提示: {hints}）" if hints else ""
+                    logger.info(
+                        "[文章][知乎] 等待发布 API 响应超时(60s) url=%s hints=%s",
+                        page.url,
+                        hints,
+                    )
+                    raise RuntimeError(
+                        f"[文章][知乎] 点击「发布」60s 无 API 响应{detail}，现场截图见 data/logs/zhihu_article_publish_fail.png"
+                    )
+        finally:
+            if has_on_listener and hasattr(page, "remove_listener"):
+                try:
+                    page.remove_listener("response", _on_resp)
+                except Exception:
+                    pass
 
         resp_status = getattr(response, "status", 0)
         try:
