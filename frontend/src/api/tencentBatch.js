@@ -33,5 +33,20 @@ export const tencentBatchApi = {
   },
   writeback(payload) {
     return http.post('/api/tencent-batch/writeback', payload)
+  },
+  getAutopilotStatus() {
+    return http.get('/api/tencent-batch/autopilot/status')
+  },
+  saveAutopilotConfig(payload) {
+    return http.put('/api/tencent-batch/autopilot/config', payload)
+  },
+  startAutopilot(payload) {
+    return http.post('/api/tencent-batch/autopilot/start', payload)
+  },
+  stopAutopilot(payload = {}) {
+    return http.post('/api/tencent-batch/autopilot/stop', payload)
+  },
+  triggerAutopilotNow() {
+    return http.post('/api/tencent-batch/autopilot/trigger-now')
   }
 }

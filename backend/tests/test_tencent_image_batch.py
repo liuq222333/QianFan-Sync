@@ -584,3 +584,251 @@ def test_perform_writeback_includes_sales_date_account_and_url(tmp_path, monkeyp
         assert t["publish_url"] == "https://www.douyin.com/note/123"
 
 
+def test_douyin_verify_modal_wait_pass_and_timeout(monkeypatch):
+    import asyncio
+    from impl.douyin.platform import DouyinPlatform
+
+    # 加速 sleep，纯测状态机逻辑
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr("impl.douyin.platform.asyncio.sleep", _fast_sleep)
+
+    # 场景 1：出现短信验证码弹窗，在等待时间内完成验证跳转到 content/manage -> 成功
+    class _PassPage:
+        def __init__(self):
+            self.step = 0
+            self.url = "https://creator.douyin.com/creator-micro/content/post/image"
+
+        def is_closed(self):
+            return False
+
+        async def evaluate(self, _script):
+            self.step += 1
+            if self.step == 1:
+                return "接收短信验证码"
+            if self.step >= 3:
+                self.url = "https://creator.douyin.com/creator-micro/content/manage"
+                return ""
+            return "接收短信验证码"
+
+    ok, err = asyncio.run(
+        DouyinPlatform._wait_image_publish_result(
+            _PassPage(), normal_wait_seconds=2, verify_wait_seconds=5
+        )
+    )
+    assert ok is True
+    assert err == ""
+
+    # 场景 2：出现验证码弹窗且超时后仍在弹窗 -> 返回 False + 明确报错
+    class _TimeoutPage:
+        url = "https://creator.douyin.com/creator-micro/content/post/image"
+
+        def is_closed(self):
+            return False
+
+        async def evaluate(self, _script):
+            return "接收短信验证码"
+
+    fake_clock = {"t": 0.0}
+
+    class _FakeLoop:
+        def time(self):
+            fake_clock["t"] += 2.0
+            return fake_clock["t"]
+
+    monkeypatch.setattr("impl.douyin.platform.asyncio.get_event_loop", lambda: _FakeLoop())
+    ok2, err2 = asyncio.run(
+        DouyinPlatform._wait_image_publish_result(
+            _TimeoutPage(), normal_wait_seconds=60, verify_wait_seconds=60
+        )
+    )
+    assert ok2 is False
+    assert "身份验证" in err2 and "接收短信验证码" in err2 and "60s" in err2
+
+
+def test_zhihu_publish_response_body_evicted_but_redirected_succeeds():
+    import asyncio
+    from impl.zhihu.platform import ZhihuPlatform
+
+    class _FakeResponse:
+        status = 200
+
+        async def json(self):
+            raise RuntimeError("Response.json: Protocol error (Network.getResponseBody): No resource with given identifier found")
+
+    class _FakeExpect:
+        def __init__(self, resp):
+            self._resp = resp
+
+        async def __aenter__(self):
+            fut = asyncio.get_event_loop().create_future()
+            fut.set_result(self._resp)
+            self.value = fut
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakePage:
+        def __init__(self):
+            self.url = "https://zhuanlan.zhihu.com/p/2120100748700676725/edit"
+
+        def expect_response(self, _pred, timeout=60000):
+            return _FakeExpect(_FakeResponse())
+
+        async def evaluate(self, script, _arg=None):
+            if "disabled" in script:
+                return {"found": True, "disabled": False}
+            # 模拟点击发布后页面瞬间跳转到正式文章页
+            self.url = "https://zhuanlan.zhihu.com/p/2120100748700676725"
+            return "发布"
+
+    # 不应抛异常，应通过跳转到 /p/<id> 确认发布成功
+    asyncio.run(ZhihuPlatform._click_zhihu_publish(_FakePage(), is_scheduled=False))
+
+
+
+def test_autopilot_pick_next_round_daily_limit_and_rotation(tmp_path, monkeypatch):
+    """验证连续自动托管：
+    1. 每次只领 1 条内容给 1 个归属人发遍其可用平台
+    2. 某账号达到每日上限（1 条/天）后自动跳过此人、轮给下一位
+    3. 全员满配额时返回 reason='quota_full'
+    4. 重启后默认 running=False（不自动启动）
+    """
+    db_file = tmp_path / "test_ap.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE user_info (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type INTEGER NOT NULL,
+                filePath TEXT NOT NULL,
+                userName TEXT NOT NULL,
+                status INTEGER DEFAULT 0,
+                avatar TEXT DEFAULT ''
+            );
+            CREATE TABLE account_owners (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                owner_type TEXT NOT NULL DEFAULT 'personal',
+                remark TEXT DEFAULT '',
+                color TEXT DEFAULT '#6366f1',
+                sort_order INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE account_owner_bindings (
+                account_id INTEGER PRIMARY KEY,
+                owner_id INTEGER NOT NULL,
+                bound_at TEXT DEFAULT ''
+            );
+            """
+        )
+        conn.executemany(
+            "INSERT INTO account_owners (id, name, owner_type, sort_order) VALUES (?, ?, ?, ?)",
+            [
+                (1, "张晓宁", "personal", 1),
+                (2, "李四", "personal", 2),
+            ],
+        )
+        for aid, ptype, fp, uname, oid in [
+            (11, 3, "a1.json", "张抖音", 1),
+            (12, 14, "a2.json", "张知乎", 1),
+            (21, 3, "b1.json", "李抖音", 2),
+            (22, 14, "b2.json", "李知乎", 2),
+        ]:
+            conn.execute(
+                "INSERT INTO user_info (id, type, filePath, userName, status) VALUES (?, ?, ?, ?, 1)",
+                (aid, ptype, fp, uname),
+            )
+            conn.execute(
+                "INSERT INTO account_owner_bindings (account_id, owner_id) VALUES (?, ?)",
+                (aid, oid),
+            )
+        conn.commit()
+
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    today = "2026-12-26"
+    img = [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}]
+    rows = [
+        {"code": "LYTW001", "title": "T1", "content": "C1", "topics_raw": "#t", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+        {"code": "LYTW002", "title": "T2", "content": "C2", "topics_raw": "#t", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+        {"code": "LYTW003", "title": "T3", "content": "C3", "topics_raw": "#t", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+    ]
+    cfg = {
+        "sheet_url": sheet_url,
+        "platforms": ["douyin", "zhihu"],
+        "daily_limit": 1,
+        "same_owner_interval_min": 1,
+        "between_owners_interval_min": 60,
+    }
+
+    with tb._connect() as conn:
+        # 第 1 轮：领 LYTW001 给 张晓宁（抖音+知乎 2 条）
+        p1 = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str=today)
+        assert p1["found"] is True
+        assert p1["row_code"] == "LYTW001"
+        assert p1["owner_name"] == "张晓宁"
+        assert len(p1["items"]) == 2
+        # 模拟第 1 轮正式发布成功并落库 + 推进队列
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('r1', ?, 0, 'done')",
+            (sheet_url,),
+        )
+        for idx, it in enumerate(p1["items"]):
+            conn.execute(
+                """
+                INSERT INTO tencent_batch_tasks
+                    (id, run_id, sheet_url, row_code, platform, account_id, account_name,
+                     account_file, owner_id, owner_name, status, finished_at)
+                VALUES (?, 'r1', ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?)
+                """,
+                (f"t1-{idx}", sheet_url, it["row_code"], it["platform"], it["account_id"], it["account_name"], it["account_file"], it["owner_id"], it["owner_name"], f"{today}T09:05:00"),
+            )
+        tb._save_fifo_queues(conn, p1["next_queue_ids"])
+        conn.commit()
+
+        # 第 2 轮：LYTW001 已发完，领 LYTW002 给 李四
+        p2 = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str=today)
+        assert p2["found"] is True
+        assert p2["row_code"] == "LYTW002"
+        assert p2["owner_name"] == "李四"
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('r2', ?, 0, 'done')",
+            (sheet_url,),
+        )
+        for idx, it in enumerate(p2["items"]):
+            conn.execute(
+                """
+                INSERT INTO tencent_batch_tasks
+                    (id, run_id, sheet_url, row_code, platform, account_id, account_name,
+                     account_file, owner_id, owner_name, status, finished_at)
+                VALUES (?, 'r2', ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?)
+                """,
+                (f"t2-{idx}", sheet_url, it["row_code"], it["platform"], it["account_id"], it["account_name"], it["account_file"], it["owner_id"], it["owner_name"], f"{today}T10:05:00"),
+            )
+        tb._save_fifo_queues(conn, p2["next_queue_ids"])
+        conn.commit()
+
+        # 第 3 轮：LYTW003 待发，但张晓宁和李四今日上限(1/天)均已满 -> 返回 quota_full
+        p3 = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str=today)
+        assert p3["found"] is False
+        assert p3["reason"] == "quota_full"
+
+        # 次日配额自动刷新 -> LYTW003 轮回张晓宁
+        p4 = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str="2026-12-27")
+        assert p4["found"] is True
+        assert p4["row_code"] == "LYTW003"
+        assert p4["owner_name"] == "张晓宁"
+
+
+

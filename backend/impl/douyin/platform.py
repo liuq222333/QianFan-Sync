@@ -1436,25 +1436,15 @@ class DouyinPlatform(BasePlatform):
                         await publish_btn.click()
                         logger.info("[发布] 发布按钮已点击, 等待页面跳转...")
 
-                        # 等待页面跳转 - 跳转到 manage 页面才是发布成功
-                        try:
-                            await page.wait_for_url(
-                                "https://creator.douyin.com/creator-micro/content/manage*",
-                                timeout=60000
-                            )
-                            logger.info("[发布] 图集发布成功! 已跳转到管理页面")
-                            result = True
-                        except Exception:
-                            # 检查当前URL
-                            current_url = page.url
-                            if "content/manage" in current_url:
-                                logger.info("[发布] 图集发布成功! 已在管理页面")
-                                result = True
-                            else:
-                                logger.warning("[发布] 图集发布可能失败 - 当前URL: %s", current_url)
-                                result = False
+                        # 等待跳转到管理页；如弹出短信/扫码验证弹窗，额外给足 60s 供人工输入验证码或原设备扫码
+                        result, fail_reason = await self._wait_image_publish_result(
+                            page,
+                            normal_wait_seconds=60,
+                            verify_wait_seconds=60,
+                        )
                     if manual_review_enabled():
                         result = True
+                        fail_reason = ""
 
                     # Post-submit screenshot
                     try:
@@ -1467,9 +1457,15 @@ class DouyinPlatform(BasePlatform):
                             "[表单截图] douyin_image_after_submit.png 保存失败(非致命): %s", exc
                         )
 
-                    # Save cookie state
-                    await context.storage_state(path=account_file)
-                    logger.info("[发布] Cookie状态已更新")
+                    # Save cookie state (即使验证通过或更新了设备态也及时保存)
+                    try:
+                        await context.storage_state(path=account_file)
+                        logger.info("[发布] Cookie状态已更新")
+                    except Exception as exc:
+                        logger.warning("[发布] 更新 Cookie 状态失败(非致命): %s", exc)
+
+                    if not result:
+                        raise RuntimeError(fail_reason or "抖音图集发布失败：未跳转到作品管理页")
                 else:
                     # Dry run mode - simulate publish
                     raise RuntimeError('演练模式未实际发布，不计为发布成功')
@@ -1478,6 +1474,94 @@ class DouyinPlatform(BasePlatform):
                 await context.close()
         finally:
             await self.close_browser(browser, is_close_by_code=True)
+
+    @staticmethod
+    async def _detect_douyin_verify_modal(page) -> str:
+        """检测抖音发布页是否弹出短信验证码/原设备扫码/身份验证弹窗，返回命中的提示文本。"""
+        try:
+            hit = await page.evaluate(
+                """() => {
+                  const keywords = [
+                    '接收短信验证码',
+                    '请输入验证码',
+                    '获取验证码',
+                    '使用原设备扫码',
+                    '安全验证',
+                    '身份验证',
+                    '手机号验证',
+                  ];
+                  const bodyText = (document.body && document.body.innerText) || '';
+                  for (const kw of keywords) {
+                    if (bodyText.includes(kw)) return kw;
+                  }
+                  return '';
+                }"""
+            )
+            return str(hit or "").strip()
+        except Exception:
+            return ""
+
+    @classmethod
+    async def _wait_image_publish_result(
+        cls,
+        page,
+        normal_wait_seconds: int = 60,
+        verify_wait_seconds: int = 60,
+    ) -> tuple[bool, str]:
+        """等待抖音图集发布跳转至管理页；若触发验证码/扫码弹窗则从检测到起等待 verify_wait_seconds 秒。
+
+        返回: (success, fail_reason)
+        """
+        loop = asyncio.get_event_loop()
+        normal_deadline = loop.time() + max(1, int(normal_wait_seconds))
+        verify_detected = False
+        verify_keyword = ""
+        verify_deadline = 0.0
+
+        while True:
+            if hasattr(page, "is_closed") and page.is_closed():
+                msg = "抖音发布浏览器窗口已关闭，未完成发布"
+                logger.error("[发布] %s", msg)
+                return False, msg
+
+            current_url = page.url or ""
+            if "content/manage" in current_url:
+                if verify_detected:
+                    logger.info("[发布] 验证码/扫码验证已通过，图集发布成功并跳转到管理页面!")
+                else:
+                    logger.info("[发布] 图集发布成功! 已跳转到管理页面")
+                return True, ""
+
+            hit = await cls._detect_douyin_verify_modal(page)
+            now = loop.time()
+            if hit and not verify_detected:
+                verify_detected = True
+                verify_keyword = hit
+                verify_deadline = now + max(1, int(verify_wait_seconds))
+                logger.warning(
+                    "[发布] 检测到抖音身份验证弹窗（%s），等待 %ds 供人工输入短信验证码或原设备扫码...",
+                    hit,
+                    verify_wait_seconds,
+                )
+
+            if verify_detected:
+                if now >= verify_deadline:
+                    still_hit = await cls._detect_douyin_verify_modal(page)
+                    if still_hit:
+                        msg = (
+                            f"抖音触发身份验证（{still_hit}），等待 {verify_wait_seconds}s 后仍未完成验证，发布失败"
+                        )
+                    else:
+                        msg = (
+                            f"抖音触发身份验证（{verify_keyword}），等待 {verify_wait_seconds}s 后仍未跳转到管理页"
+                        )
+                    logger.error("[发布] %s - 当前URL: %s", msg, current_url)
+                    return False, msg
+            elif now >= normal_deadline:
+                logger.warning("[发布] 图集发布失败(超时未跳转) - 当前URL: %s", current_url)
+                return False, f"抖音图集发布超时({normal_wait_seconds}s)未跳转到作品管理页"
+
+            await asyncio.sleep(1)
 
     # ------------------------------------------------------------------
     # Helper: set image cover
@@ -2084,7 +2168,7 @@ class DouyinPlatform(BasePlatform):
                         }
                         return {items};
                     }""",
-                    [self._WORK_LIST_PATH, max(int(limit or 20), 1)],
+                    [self._WORK_LIST_PATH, max(int(limit or 20), 20)],
                 )
                 if not isinstance(raw, dict) or raw.get("error"):
                     logger.info("[抖音作品列表] 接口返回异常: %s", raw)

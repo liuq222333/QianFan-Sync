@@ -49,6 +49,114 @@
         </div>
       </section>
 
+      <!-- 连续自动托管控制台（不限时间、重启默认暂停，点击后持续自动领稿+发布+自动回写） -->
+      <section class="tb-card tb-autopilot-card" :class="{ running: autopilotState.running }">
+        <div class="tb-bar">
+          <div class="tb-ap-title-row">
+            <h2>连续自动托管</h2>
+            <el-tag :type="autopilotTagType" effect="dark" size="small">
+              {{ autopilotPhaseLabel }}
+            </el-tag>
+            <el-tag type="success" effect="plain" size="small">
+              自动回写链接：后台每 90 秒自动补写（无需手动点击）
+            </el-tag>
+          </div>
+          <div class="tb-bar-right">
+            <el-button size="small" :loading="autopilotLoading" @click="handleSaveAutopilotConfig">
+              保存托管参数
+            </el-button>
+            <el-button
+              v-if="autopilotState.running"
+              size="small"
+              type="primary"
+              plain
+              :disabled="autopilotState.phase === 'running_round'"
+              @click="handleTriggerAutopilotNow"
+            >
+              跳过冷却立即发一轮
+            </el-button>
+            <el-button
+              v-if="autopilotState.running"
+              size="small"
+              type="danger"
+              :loading="autopilotLoading"
+              @click="handleStopAutopilot"
+            >
+              停止托管
+            </el-button>
+            <el-button
+              v-else
+              size="small"
+              type="success"
+              :loading="autopilotLoading"
+              @click="handleStartAutopilot"
+            >
+              开启连续自动托管
+            </el-button>
+          </div>
+        </div>
+
+        <div class="tb-ap-params">
+          <div class="tb-ap-field">
+            <label>单账号上限/天</label>
+            <el-input-number v-model="autopilotConfig.daily_limit" :min="1" :max="50" size="small" />
+          </div>
+          <div class="tb-ap-field">
+            <label>同人各平台间隔(分)</label>
+            <el-input-number v-model="autopilotConfig.same_owner_interval_min" :min="0" :max="120" size="small" />
+          </div>
+          <div class="tb-ap-field">
+            <label>不同人/每轮间隔(分)</label>
+            <el-input-number v-model="autopilotConfig.between_owners_interval_min" :min="1" :max="1440" size="small" />
+          </div>
+          <div class="tb-ap-field">
+            <label>空表巡检间隔(分)</label>
+            <el-input-number v-model="autopilotConfig.idle_poll_interval_min" :min="1" :max="240" size="small" />
+          </div>
+          <div class="tb-ap-field">
+            <el-switch
+              v-model="autopilotConfig.dry_run"
+              size="small"
+              active-text="演练"
+              inactive-text="正式发布"
+            />
+          </div>
+        </div>
+
+        <div class="tb-ap-status-line">
+          <span>{{ autopilotState.message }}</span>
+          <span v-if="autopilotState.next_run_at" class="tb-ap-next">
+            下次预计：{{ formatTime(autopilotState.next_run_at) }}
+          </span>
+          <el-button
+            v-if="autopilotState.last_run_id"
+            link
+            type="primary"
+            size="small"
+            @click="jumpToRun(autopilotState.last_run_id)"
+          >
+            查看最近一轮详情
+          </el-button>
+        </div>
+
+        <div v-if="todayQuota.length" class="tb-quota-bar">
+          <span class="tb-quota-label">今日配额：</span>
+          <div v-for="o in todayQuota" :key="o.owner_id" class="tb-quota-owner">
+            <el-tag size="small" :type="o.owner_type === 'enterprise' ? 'warning' : 'success'" effect="light">
+              {{ o.owner_type === 'enterprise' ? '企' : '个' }}·{{ o.owner_name }}
+            </el-tag>
+            <span
+              v-for="a in o.accounts"
+              :key="a.account_id"
+              class="tb-quota-acc"
+              :class="{ full: a.remaining === 0, invalid: !a.valid }"
+            >
+              {{ a.platform_name }} {{ a.used }}/{{ a.limit }}
+            </span>
+          </div>
+        </div>
+      </section>
+
       <!-- 2. 平台与人员队列 + 发布选项 -->
       <div class="tb-grid">
         <section class="tb-card">
@@ -449,7 +557,7 @@
           <el-table-column label="文档" prop="sheet_title" min-width="150" show-overflow-tooltip />
           <el-table-column label="策略 / 模式" width="165">
             <template #default="{ row }">
-              {{ row.strategy === 'auto_fifo' ? '自动FIFO' : (row.strategy === 'broadcast' ? '全量广播' : '轮询') }} ·
+              {{ row.strategy === 'autopilot' ? '连续托管' : (row.strategy === 'auto_fifo' ? '自动FIFO' : (row.strategy === 'broadcast' ? '全量广播' : '轮询')) }} ·
               <el-tag size="small" :type="row.dry_run ? 'warning' : 'success'">
                 {{ row.dry_run ? '演练' : '正式' }}
               </el-tag>
@@ -498,14 +606,18 @@
             <el-button
               size="small"
               type="success"
+              plain
               :loading="writebackLoading"
               @click="handleWriteback(true)"
             >
-              同步链接并回写腾讯文档
+              立即手动补写（兜底）
             </el-button>
             <el-button size="small" @click="selectRun(currentRun.id)">刷新详情</el-button>
           </div>
         </div>
+        <p class="tb-hint" style="margin-top: -6px">
+          正式发布结束后系统会<strong>自动回写</strong>对接销售、发布日期与平台账号，并在平台抓回作品链接后由后台每 90 秒<strong>自动补写</strong>链接，通常无需手动点击。
+        </p>
 
         <el-progress
           :percentage="runProgress"
@@ -614,6 +726,48 @@ const runs = ref([])
 const currentRun = ref(null)
 const currentTasks = ref([])
 let pollTimer = null
+
+// 连续自动托管状态
+const autopilotLoading = ref(false)
+const autopilotConfig = ref({
+  daily_limit: 2,
+  same_owner_interval_min: 1,
+  between_owners_interval_min: 60,
+  idle_poll_interval_min: 10,
+  dry_run: false
+})
+const autopilotState = ref({
+  running: false,
+  phase: 'stopped',
+  next_run_at: '',
+  last_run_id: '',
+  message: '已停止（重启软件后默认停止，点击「开启连续自动托管」后启动）'
+})
+const todayQuota = ref([])
+let autopilotTimer = null
+
+const autopilotPhaseLabel = computed(() => {
+  return (
+    {
+      stopped: '已停止',
+      idle: '巡检中',
+      running_round: '正在发布本轮',
+      cooling: '轮次冷却中',
+      quota_full: '今日配额已满',
+      no_content: '暂无待发图文',
+      waiting_manual: '等待手动任务',
+      error: '异常待重试'
+    }[autopilotState.value.phase] || autopilotState.value.phase
+  )
+})
+
+const autopilotTagType = computed(() => {
+  if (!autopilotState.value.running) return 'info'
+  if (autopilotState.value.phase === 'running_round') return 'primary'
+  if (autopilotState.value.phase === 'error') return 'danger'
+  if (autopilotState.value.phase === 'quota_full') return 'warning'
+  return 'success'
+})
 
 const authText = computed(() => {
   if (authState.value.logged_in) return '已登录'
@@ -1050,12 +1204,129 @@ function wbTag(s) {
   return { none: 'info', pending_account: 'warning', pending_url: 'warning', done: 'success', failed: 'danger' }[s] || 'info'
 }
 
+async function loadAutopilotStatus(applyConfig = false) {
+  try {
+    const res = await tencentBatchApi.getAutopilotStatus()
+    const d = res.data || {}
+    if (d.state) autopilotState.value = d.state
+    if (d.today_quota) todayQuota.value = d.today_quota
+    if (d.auto_writeback_daemon) autoWritebackDaemon.value = d.auto_writeback_daemon
+    if (applyConfig && d.config) {
+      autopilotConfig.value = {
+        daily_limit: d.config.daily_limit ?? 2,
+        same_owner_interval_min: d.config.same_owner_interval_min ?? 1,
+        between_owners_interval_min: d.config.between_owners_interval_min ?? 60,
+        idle_poll_interval_min: d.config.idle_poll_interval_min ?? 10,
+        dry_run: Boolean(d.config.dry_run)
+      }
+    }
+    scheduleAutopilotPolling()
+  } catch {
+    // 忽略静默轮询异常
+  }
+}
+
+function scheduleAutopilotPolling() {
+  if (autopilotTimer) {
+    clearInterval(autopilotTimer)
+    autopilotTimer = null
+  }
+  if (autopilotState.value.running) {
+    autopilotTimer = setInterval(() => {
+      loadAutopilotStatus(false)
+    }, 5000)
+  }
+}
+
+function buildAutopilotPayload() {
+  return {
+    sheet_url: sheetUrl.value.trim(),
+    platforms: selectedPlatforms.value.length ? selectedPlatforms.value : platforms.value.map((p) => p.key),
+    daily_limit: autopilotConfig.value.daily_limit,
+    same_owner_interval_min: autopilotConfig.value.same_owner_interval_min,
+    between_owners_interval_min: autopilotConfig.value.between_owners_interval_min,
+    idle_poll_interval_min: autopilotConfig.value.idle_poll_interval_min,
+    html_layout: htmlLayout.value,
+    dry_run: autopilotConfig.value.dry_run,
+    auto_writeback: true
+  }
+}
+
+async function handleSaveAutopilotConfig() {
+  autopilotLoading.value = true
+  try {
+    const res = await tencentBatchApi.saveAutopilotConfig(buildAutopilotPayload())
+    if (res.data?.state) autopilotState.value = res.data.state
+    if (res.data?.today_quota) todayQuota.value = res.data.today_quota
+    ElMessage.success(res.msg || '托管参数已保存')
+  } finally {
+    autopilotLoading.value = false
+  }
+}
+
+async function handleStartAutopilot() {
+  if (!sheetUrl.value.trim()) {
+    ElMessage.warning('请先填写腾讯文档链接')
+    return
+  }
+  if (!autopilotConfig.value.dry_run) {
+    try {
+      await ElMessageBox.confirm(
+        `将开启连续自动托管（正式发布）：每账号上限 ${autopilotConfig.value.daily_limit} 条/天，同人平台间隔 ${autopilotConfig.value.same_owner_interval_min} 分钟，不同人间隔 ${autopilotConfig.value.between_owners_interval_min} 分钟，发布后自动回写腾讯文档。确认开启？`,
+        '确认开启连续自动托管',
+        { type: 'warning', confirmButtonText: '开启托管', cancelButtonText: '取消' }
+      )
+    } catch {
+      return
+    }
+  }
+  autopilotLoading.value = true
+  try {
+    const res = await tencentBatchApi.startAutopilot(buildAutopilotPayload())
+    if (res.data?.state) autopilotState.value = res.data.state
+    if (res.data?.today_quota) todayQuota.value = res.data.today_quota
+    scheduleAutopilotPolling()
+    ElMessage.success(res.msg || '连续自动托管已开启')
+  } finally {
+    autopilotLoading.value = false
+  }
+}
+
+async function handleStopAutopilot() {
+  autopilotLoading.value = true
+  try {
+    const res = await tencentBatchApi.stopAutopilot()
+    if (res.data?.state) autopilotState.value = res.data.state
+    scheduleAutopilotPolling()
+    ElMessage.info(res.msg || '已停止连续自动托管')
+  } finally {
+    autopilotLoading.value = false
+  }
+}
+
+async function handleTriggerAutopilotNow() {
+  const res = await tencentBatchApi.triggerAutopilotNow()
+  if (res.data?.state) autopilotState.value = res.data.state
+  ElMessage.success(res.msg || '已立即触发下一轮')
+}
+
+async function jumpToRun(runId) {
+  activeTab.value = 'runs'
+  await loadRuns()
+  await selectRun(runId)
+}
+
 onMounted(async () => {
   await refreshConfig()
+  await loadAutopilotStatus(true)
 })
 
 onUnmounted(() => {
   stopPolling()
+  if (autopilotTimer) {
+    clearInterval(autopilotTimer)
+    autopilotTimer = null
+  }
 })
 </script>
 
@@ -1394,5 +1665,88 @@ onUnmounted(() => {
   padding-left: 18px;
   max-height: 140px;
   overflow-y: auto;
+}
+
+.tb-autopilot-card.running {
+  border-color: var(--el-color-success-light-3);
+  box-shadow: 0 0 0 1px var(--el-color-success-light-7);
+}
+
+.tb-ap-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tb-ap-params {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 10px;
+}
+
+.tb-ap-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+}
+
+.tb-ap-status-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-lighter);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.tb-ap-next {
+  color: var(--el-color-primary);
+  font-weight: 500;
+}
+
+.tb-quota-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.tb-quota-label {
+  color: var(--el-text-color-secondary);
+  font-weight: 500;
+}
+
+.tb-quota-owner {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  background: var(--el-fill-color-light);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+
+.tb-quota-acc {
+  color: var(--el-text-color-regular);
+}
+
+.tb-quota-acc.full {
+  color: var(--el-color-warning);
+  font-weight: 600;
+}
+
+.tb-quota-acc.invalid {
+  color: var(--el-color-danger);
+  text-decoration: line-through;
 }
 </style>

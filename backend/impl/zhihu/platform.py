@@ -2115,10 +2115,10 @@ class ZhihuPlatform(BasePlatform):
             )
             await asyncio.sleep(2)
 
-            # 校验 chip 进入行内(label 的父容器文本含话题名)
+            # 校验 chip 进入行内(label 的父容器文本含话题名或实际点中的联想词)
             # 只搜 <label>: 正文可能含「文章话题」字样,全元素搜索会误匹配
             ok = await page.evaluate(
-                """(topic) => {
+                """([topic, clicked]) => {
                   const vis = (el) => {
                     const r = el.getBoundingClientRect();
                     return r.width > 0 && r.height > 0;
@@ -2131,10 +2131,12 @@ class ZhihuPlatform(BasePlatform):
                       && clean(e.innerText).trim().length <= 6);
                   if (!label) return false;
                   const holder = label.parentElement;
-                  return !!holder
-                    && clean(holder.innerText).includes(topic);
+                  if (!holder) return false;
+                  const txt = clean(holder.innerText);
+                  return (!!topic && txt.includes(topic))
+                    || (!!clicked && txt.includes(clicked));
                 }""",
-                topic,
+                [topic, clicked],
             )
             if not ok:
                 raise RuntimeError(f"话题 chip 未出现: {topic}")
@@ -2906,11 +2908,30 @@ class ZhihuPlatform(BasePlatform):
         if not clicked:
             raise RuntimeError("[文章][知乎] 「发布」按钮未找到")
 
+        resp_status = getattr(response, "status", 0)
         try:
             data = await response.json()
         except Exception as exc:
-            logger.info(f"[文章][知乎] 发布响应解析失败: {exc}")
-            raise RuntimeError("[文章][知乎] 发布响应解析失败")
+            logger.info(
+                "[文章][知乎] 发布响应解析失败(status=%s): %s", resp_status, exc
+            )
+            # 知乎点击发布成功后，前端常在毫秒内跳转离开 /edit 到 /p/<id>，
+            # 导致旧页面响应体被浏览器释放(No resource with given identifier found)。
+            # 若 HTTP 为 200 且页面已离开 /edit 到达文章页，则确认发布成功。
+            if resp_status == 200:
+                deadline = asyncio.get_event_loop().time() + 15
+                while asyncio.get_event_loop().time() < deadline:
+                    cur_url = page.url or ""
+                    if "/p/" in cur_url and "/edit" not in cur_url:
+                        logger.info(
+                            "[文章][知乎] ✓ 响应体因页面跳转已释放，已通过目标文章页确认发表成功: %s",
+                            cur_url,
+                        )
+                        return
+                    await asyncio.sleep(1)
+            raise RuntimeError(
+                f"[文章][知乎] 发布响应解析失败(HTTP {resp_status}): {exc}"
+            )
 
         code = data.get("code")
         msg = (

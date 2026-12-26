@@ -1771,6 +1771,13 @@ if __name__ == "__main__":
     except Exception as _e:
         logger.warning("[Startup] 作品数据同步任务启动失败（不影响主服务）: %s", _e)
 
+    # 启动腾讯文档批量图文后台自动补写线程（抓回发布链接后自动补写，不等页面打开）
+    try:
+        from blueprints.tencent_image_batch import start_tencent_auto_writeback
+        start_tencent_auto_writeback()
+    except Exception as _e:
+        logger.warning("[Startup] 腾讯文档自动补写线程启动失败（不影响主服务）: %s", _e)
+
     # 账号登录状态检查机制:如果设置为「启动时检测」,后台异步检测所有账号 cookie
     try:
         _check_mode = "pre-publish"
