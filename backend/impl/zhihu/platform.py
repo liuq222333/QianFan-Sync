@@ -2837,6 +2837,34 @@ class ZhihuPlatform(BasePlatform):
             logger.info("[文章][知乎] 封面已设置")
 
     @staticmethod
+    async def _detect_zhihu_bind_or_verify_modal(page) -> str:
+        """检测知乎发布页是否弹出「设置手机号/绑定手机号/安全验证」等需人工处理的弹窗。"""
+        try:
+            hit = await page.evaluate(
+                """() => {
+                  const keywords = [
+                    '设置手机号',
+                    '绑定手机号后',
+                    '绑定手机号',
+                    '输入 6 位验证码',
+                    '输入6位验证码',
+                    '发送验证码',
+                    '验证手机号',
+                    '安全验证',
+                    '实名认证',
+                  ];
+                  const bodyText = (document.body && document.body.innerText) || '';
+                  for (const kw of keywords) {
+                    if (bodyText.includes(kw)) return kw;
+                  }
+                  return '';
+                }"""
+            )
+            return str(hit or "").strip()
+        except Exception:
+            return ""
+
+    @staticmethod
     async def _collect_zhihu_page_hints(page) -> str:
         """收集知乎页面上可见的弹窗、Toast 或验证提示文案，便于精准诊断发布阻塞原因。"""
         try:
@@ -2852,6 +2880,7 @@ class ZhihuPlatform(BasePlatform):
                   };
                   const sels = [
                     '[role="dialog"]',
+                    '.Modal-wrapper',
                     '.Modal-content',
                     '.Modal-inner',
                     '.Notification-textSection',
@@ -2876,14 +2905,20 @@ class ZhihuPlatform(BasePlatform):
             return ""
 
     @staticmethod
-    async def _click_zhihu_publish(page, is_scheduled: bool = False):
+    async def _click_zhihu_publish(
+        page,
+        is_scheduled: bool = False,
+        verify_wait_seconds: int = 60,
+    ):
         """点击「发布」并监听 publish API 响应判定结果。
 
         成功判定: ``POST /api/v4/content/publish`` 响应 ``code == 0``，
         或 HTTP 200 且页面已离开 ``/edit`` 跳转至 ``/p/<id>`` 文章页。
         兼容：
         - 优先滚动并点击页面最下方可见的「发布」提交按钮（避免误点顶部浮层触发按钮）
-        - 点击后若弹出二次确认框（「确认发布 / 确定发布 / 继续发布」），自动点击确认
+        - 检测到「设置手机号 / 绑定手机号 / 安全验证」弹窗时，从检测到起等待 60s 供人工完成绑定或验证；
+          若 60s 内完成且弹窗消失，自动补点「发布」继续流程；若 60s 后仍在弹窗则报错
+        - 点击后若弹出常规二次确认框（「确认发布 / 确定发布 / 继续发布」），自动点击确认
         - 失败或超时自动保存现场截图并采集弹窗/Toast 文案
         """
         candidates = ["定时发布", "发布"] if is_scheduled else ["发布"]
@@ -2926,7 +2961,7 @@ class ZhihuPlatform(BasePlatform):
                 "[文章][知乎] 「发布」按钮不可用(标题/正文未就绪)"
             )
 
-        # 异步监听 publish API，同时允许等待期间处理二次确认弹窗与页面跳转检测
+        # 异步监听 publish API，同时允许等待期间处理手机绑定/验证弹窗、二次确认框与页面跳转检测
         captured_responses: list = []
 
         def _on_resp(r):
@@ -2990,6 +3025,17 @@ class ZhihuPlatform(BasePlatform):
                 candidates,
             )
 
+        async def _save_fail_screenshot():
+            log_dir = Path(BASE_DIR / "logs")
+            try:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                await page.screenshot(
+                    path=str(log_dir / "zhihu_article_publish_fail.png"),
+                    full_page=True,
+                )
+            except Exception:
+                pass
+
         response = None
         try:
             if not has_on_listener and hasattr(page, "expect_response"):
@@ -3010,15 +3056,22 @@ class ZhihuPlatform(BasePlatform):
                 logger.info("[文章][知乎] 已点击「%s」按钮，等待发布响应...", clicked)
 
                 loop = asyncio.get_event_loop()
-                wait_deadline = loop.time() + 60
-                confirm_clicked = False
-                verify_logged = False
                 started = loop.time()
+                wait_deadline = started + 60
+                confirm_clicked = False
+                verify_detected = False
+                verify_keyword = ""
+                verify_deadline = 0.0
+                retried_after_verify = False
 
-                while loop.time() < wait_deadline:
+                while True:
+                    if hasattr(page, "is_closed") and page.is_closed():
+                        raise RuntimeError("[文章][知乎] 浏览器窗口已关闭，未完成发布")
+
                     if captured_responses:
                         response = captured_responses[-1]
                         break
+
                     cur_url = page.url or ""
                     if "/p/" in cur_url and "/edit" not in cur_url:
                         logger.info(
@@ -3027,20 +3080,72 @@ class ZhihuPlatform(BasePlatform):
                         )
                         return
 
-                    elapsed = loop.time() - started
-                    # 点击 3 秒后仍无响应：检查是否弹出二次确认框或人工验证提示
-                    if elapsed >= 3:
+                    now = loop.time()
+                    modal_hit = await ZhihuPlatform._detect_zhihu_bind_or_verify_modal(page)
+
+                    # 1) 首次检测到「设置手机号 / 绑定手机号 / 安全验证」弹窗 -> 给予完整 60s 等待人工处理
+                    if modal_hit and not verify_detected:
+                        verify_detected = True
+                        verify_keyword = modal_hit
+                        verify_deadline = now + max(1, int(verify_wait_seconds))
+                        logger.warning(
+                            "[文章][知乎] 检测到「%s」弹窗，等待 %ds 供人工绑定手机号或完成验证...",
+                            modal_hit,
+                            verify_wait_seconds,
+                        )
+
+                    # 2) 正在等待人工绑定/验证期间的状态流转
+                    if verify_detected:
+                        if not modal_hit:
+                            logger.info(
+                                "[文章][知乎] 「%s」弹窗已关闭，检查是否自动提交或补点「发布」...",
+                                verify_keyword,
+                            )
+                            await asyncio.sleep(2)
+                            if captured_responses:
+                                response = captured_responses[-1]
+                                break
+                            cur_url = page.url or ""
+                            if "/p/" in cur_url and "/edit" not in cur_url:
+                                logger.info(
+                                    "[文章][知乎] ✓ 绑定/验证后已跳转文章页，确认发表成功: %s",
+                                    cur_url,
+                                )
+                                return
+                            # 绑定手机号完成后知乎通常回到编辑页不会自动再提交 -> 自动补点一次「发布」
+                            verify_detected = False
+                            if not retried_after_verify:
+                                retried_after_verify = True
+                                re_clicked = await _trigger_publish_click()
+                                logger.info(
+                                    "[文章][知乎] 绑定/验证完成后已重新点击「%s」按钮继续发布",
+                                    re_clicked or "发布",
+                                )
+                                started = loop.time()
+                                wait_deadline = started + 60
+                            continue
+                        if now >= verify_deadline:
+                            await _save_fail_screenshot()
+                            msg = (
+                                f"[文章][知乎] 触发「{modal_hit}」弹窗，等待 {verify_wait_seconds}s 后仍未完成绑定/验证，"
+                                "发布失败（现场截图见 data/logs/zhihu_article_publish_fail.png）"
+                            )
+                            logger.error(msg)
+                            raise RuntimeError(msg)
+                        await asyncio.sleep(1)
+                        continue
+
+                    # 3) 常规等待超时判定
+                    if now >= wait_deadline:
+                        break
+
+                    # 4) 点击 3 秒后仍无响应且非验证弹窗 -> 检查常规二次确认框
+                    if (now - started) >= 3 and not confirm_clicked:
                         hints = await ZhihuPlatform._collect_zhihu_page_hints(page)
                         is_verify_hint = any(
                             k in hints for k in ("安全验证", "手机号", "实名", "绑定手机", "扫码", "验证码", "滑块")
                         )
-                        if is_verify_hint and not verify_logged:
-                            verify_logged = True
-                            logger.warning(
-                                "[文章][知乎] 检测到知乎验证/前置提示弹窗（等待最多 60s 供人工处理）: %s",
-                                hints,
-                            )
-                        elif not confirm_clicked and not is_verify_hint:
+                        if not is_verify_hint:
                             sub_clicked = await page.evaluate(
                                 """() => {
                                   const vis = (el) => {
@@ -3072,15 +3177,7 @@ class ZhihuPlatform(BasePlatform):
 
                 if response is None:
                     hints = await ZhihuPlatform._collect_zhihu_page_hints(page)
-                    log_dir = Path(BASE_DIR / "logs")
-                    try:
-                        log_dir.mkdir(parents=True, exist_ok=True)
-                        await page.screenshot(
-                            path=str(log_dir / "zhihu_article_publish_fail.png"),
-                            full_page=True,
-                        )
-                    except Exception:
-                        pass
+                    await _save_fail_screenshot()
                     detail = f"（页面提示: {hints}）" if hints else ""
                     logger.info(
                         "[文章][知乎] 等待发布 API 响应超时(60s) url=%s hints=%s",

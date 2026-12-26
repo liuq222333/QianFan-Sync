@@ -486,7 +486,10 @@
             </template>
           </el-table-column>
         </el-table>
-        <el-empty v-else description="请先点击上方「拉取表格内容」读取腾讯文档数据" />
+        <el-empty
+          v-else
+          :description="loadingSheet ? '正在自动拉取腾讯文档内容...' : '请先点击上方「拉取表格内容」读取腾讯文档数据'"
+        />
       </section>
 
       <!-- 分配预览弹窗 -->
@@ -666,7 +669,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { tencentBatchApi } from '@/api/tencentBatch'
 
@@ -717,10 +720,10 @@ const selectedOwnerFilter = ref('all')
 const selectedPlatforms = ref([])
 const selectedAccountIds = ref([])
 
-// 默认策略 B（全量广播）、正文段落穿插配图、演练模式开启防误发、仅补未发布平台默认开启
+// 默认策略 B（全量广播）、正文段落穿插配图、正式发布、仅补未发布平台默认开启
 const strategy = ref('broadcast')
 const htmlLayout = ref('interleave')
-const dryRun = ref(true)
+const dryRun = ref(false)
 const intervalSeconds = ref(5)
 const skipPublished = ref(true)
 const autoWriteback = ref(true)
@@ -992,9 +995,12 @@ async function refreshConfig() {
   }
 }
 
-async function handleLoadSheet() {
+async function handleLoadSheet(opts = {}) {
+  const silent = opts?.silent === true
   if (!sheetUrl.value.trim()) {
-    ElMessage.warning('请先输入腾讯文档链接')
+    if (!silent) {
+      ElMessage.warning('请先输入腾讯文档链接')
+    }
     return
   }
   loadingSheet.value = true
@@ -1006,12 +1012,35 @@ async function handleLoadSheet() {
     skippedEmpty.value = data.skipped_empty || 0
     await nextTick()
     // 默认勾选全部有效行，方便直接开测（也可点「仅选第 1 条测试」）
-    selectAllRows()
-    ElMessage.success(`成功读取 ${sheetRows.value.length} 条有效图文内容`)
+    if (rowsTableRef.value) {
+      selectAllRows()
+    } else {
+      selectedRows.value = [...sheetRows.value]
+    }
+    if (!silent) {
+      ElMessage.success(`成功读取 ${sheetRows.value.length} 条有效图文内容`)
+    }
+  } catch {
+    // 响应拦截器已统一提示错误，自动拉取失败不阻塞页面初始化
   } finally {
     loadingSheet.value = false
   }
 }
+
+watch(activeTab, async (tab) => {
+  if (tab === 'plan' && sheetRows.value.length && selectedRows.value.length) {
+    await nextTick()
+    if (rowsTableRef.value) {
+      const selectedCodes = new Set(selectedRows.value.map((r) => r.code))
+      rowsTableRef.value.clearSelection()
+      sheetRows.value.forEach((row) => {
+        if (selectedCodes.has(row.code)) {
+          rowsTableRef.value.toggleRowSelection(row, true)
+        }
+      })
+    }
+  }
+})
 
 function buildPayload() {
   return {
@@ -1339,7 +1368,10 @@ async function jumpToRun(runId) {
 
 onMounted(async () => {
   await refreshConfig()
-  await loadAutopilotStatus(true)
+  await Promise.all([
+    loadAutopilotStatus(true),
+    sheetUrl.value.trim() ? handleLoadSheet({ silent: true }) : Promise.resolve()
+  ])
 })
 
 onUnmounted(() => {

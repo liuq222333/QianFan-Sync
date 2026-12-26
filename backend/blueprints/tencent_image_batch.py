@@ -225,7 +225,7 @@ def ensure_tables() -> None:
                 sheet_title TEXT DEFAULT '',
                 strategy TEXT NOT NULL DEFAULT 'broadcast',
                 html_layout TEXT NOT NULL DEFAULT 'interleave',
-                dry_run INTEGER NOT NULL DEFAULT 1,
+                dry_run INTEGER NOT NULL DEFAULT 0,
                 auto_writeback INTEGER NOT NULL DEFAULT 1,
                 interval_seconds INTEGER NOT NULL DEFAULT 5,
                 status TEXT NOT NULL DEFAULT 'queued',
@@ -2414,7 +2414,7 @@ def start_run():
         html_layout = data.get("html_layout") or "interleave"
         if html_layout not in ("interleave", "bottom"):
             html_layout = "interleave"
-        dry_run = bool(data.get("dry_run", True))
+        dry_run = bool(data.get("dry_run", False))
         auto_writeback = bool(data.get("auto_writeback", True))
         interval_seconds = max(0, min(600, int(data.get("interval_seconds", 5))))
         default_skip = dispatch_mode == "auto_fifo"

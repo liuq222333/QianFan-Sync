@@ -1153,5 +1153,107 @@ def test_zhihu_publish_secondary_confirm_dialog_and_response(monkeypatch):
     assert p.confirm_clicked is True
 
 
+def test_zhihu_phone_bind_modal_wait_and_retry_or_timeout(monkeypatch):
+    import asyncio
+    from impl.zhihu.platform import ZhihuPlatform
+
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr("impl.zhihu.platform.asyncio.sleep", _fast_sleep)
+
+    class _FakeReq:
+        method = "POST"
+
+    class _FakeResp:
+        url = "https://zhuanlan.zhihu.com/api/v4/content/publish"
+        request = _FakeReq()
+        status = 200
+
+        async def json(self):
+            return {"code": 0}
+
+    # 场景 1：点击发布后弹出「设置手机号」，等待期间用户绑定完成弹窗消失 -> 自动补点「发布」成功
+    class _BindThenSuccessPage:
+        def __init__(self):
+            self.url = "https://zhuanlan.zhihu.com/p/888/edit"
+            self._cb = None
+            self.publish_clicks = 0
+            self.detect_calls = 0
+
+        def is_closed(self):
+            return False
+
+        def on(self, event, cb):
+            if event == "response":
+                self._cb = cb
+
+        def remove_listener(self, event, cb):
+            self._cb = None
+
+        async def evaluate(self, script, _arg=None):
+            if "window.scrollTo" in script:
+                return None
+            if "disabled: matched[0].disabled" in script:
+                return {"found": True, "disabled": False}
+            if "dispatchEvent(new PointerEvent" in script:
+                self.publish_clicks += 1
+                if self.publish_clicks >= 2:
+                    self.url = "https://zhuanlan.zhihu.com/p/888"
+                    if self._cb:
+                        self._cb(_FakeResp())
+                return "发布"
+            if "设置手机号" in script:
+                self.detect_calls += 1
+                return "设置手机号" if self.detect_calls <= 2 else ""
+            return ""
+
+    p1 = _BindThenSuccessPage()
+    asyncio.run(ZhihuPlatform._click_zhihu_publish(p1, is_scheduled=False, verify_wait_seconds=60))
+    assert p1.publish_clicks == 2
+
+    # 场景 2：点击发布后一直停在「设置手机号」弹窗超过 60s -> 明确报错失败
+    fake_clock = {"t": 0.0}
+
+    class _FakeLoop:
+        def time(self):
+            fake_clock["t"] += 5.0
+            return fake_clock["t"]
+
+    monkeypatch.setattr("impl.zhihu.platform.asyncio.get_event_loop", lambda: _FakeLoop())
+
+    class _BindTimeoutPage:
+        url = "https://zhuanlan.zhihu.com/p/888/edit"
+
+        def is_closed(self):
+            return False
+
+        def on(self, event, cb):
+            return None
+
+        def remove_listener(self, event, cb):
+            return None
+
+        async def screenshot(self, **kwargs):
+            return None
+
+        async def evaluate(self, script, _arg=None):
+            if "window.scrollTo" in script:
+                return None
+            if "disabled: matched[0].disabled" in script:
+                return {"found": True, "disabled": False}
+            if "dispatchEvent(new PointerEvent" in script:
+                return "发布"
+            if "设置手机号" in script:
+                return "设置手机号"
+            return ""
+
+    with pytest.raises(RuntimeError, match="设置手机号.*60s"):
+        asyncio.run(
+            ZhihuPlatform._click_zhihu_publish(_BindTimeoutPage(), is_scheduled=False, verify_wait_seconds=60)
+        )
+
+
+
 
 
