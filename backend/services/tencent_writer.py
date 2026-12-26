@@ -226,6 +226,7 @@ def write_cells_by_code(
         for upd in updates:
             row_code = str(upd.get("row_code") or "").strip()
             col_header = str(upd.get("col_header") or "").strip()
+            col_aliases = upd.get("col_aliases") or ()
             new_val = str(upd.get("value") or "").strip()
             append_nl = bool(upd.get("append_newline", True))
             preserve_if_exists = bool(upd.get("preserve_if_exists", False))
@@ -235,7 +236,18 @@ def write_cells_by_code(
             if row_code not in code_to_row:
                 failed_results.append({**upd, "ok": False, "error": f"表中未找到编号 {row_code}"})
                 continue
-            if col_header not in header_to_col:
+
+            # 支持列名别名（按优先顺序命中表格中实际存在的列）
+            matched_header = ""
+            if col_header in header_to_col:
+                matched_header = col_header
+            else:
+                for alias in col_aliases:
+                    if alias in header_to_col:
+                        matched_header = alias
+                        break
+
+            if not matched_header:
                 if upd.get("optional_col"):
                     # 腾讯文档尚未新增该平台列时温和跳过，不阻断对接销售/发布日期及已有列的回写
                     failed_results.append({**upd, "ok": True, "skipped_missing_col": True, "error": ""})
@@ -244,7 +256,7 @@ def write_cells_by_code(
                 continue
 
             r_idx = code_to_row[row_code]
-            c_idx = header_to_col[col_header]
+            c_idx = header_to_col[matched_header]
             key = (r_idx, c_idx)
             if key not in cell_state:
                 cur = snap.cells.get(r_idx, {}).get(c_idx)

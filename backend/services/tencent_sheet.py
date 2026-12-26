@@ -48,20 +48,39 @@ DEFAULT_HEADERS = {
     ),
 }
 
-PLATFORM_SHEET_COLUMNS: dict[str, tuple[str, str]] = {
-    "douyin": ("抖音发布账号", "抖音发布链接"),
-    "xiaohongshu": ("小红书发布账号", "小红书发布链接"),
-    "zhihu": ("知乎发布账号", "知乎发布链接"),
-    "baijiahao": ("百家号发布账号", "百家号发布链接"),
-    "kuaishou": ("快手发布账号", "快手发布链接"),
-    "weibo": ("微博发布账号", "微博发布链接"),
-    "weixin_gzh": ("微信公众号发布账号", "微信公众号发布链接"),
-    "toutiao": ("今日头条发布账号", "今日头条发布链接"),
-    "csdn": ("CSDN发布账号", "CSDN发布链接"),
-    "dayu": ("大鱼号发布账号", "大鱼号发布链接"),
-    "alipay": ("支付宝发布账号", "支付宝发布链接"),
-    "channels": ("视频号发布账号", "视频号发布链接"),
+# 各平台对应的腾讯文档回写表头（每项支持多个别名，按优先级匹配已有列）
+PLATFORM_SHEET_COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "douyin": (("抖音发布账号",), ("抖音发布链接",)),
+    "xiaohongshu": (("小红书发布账号",), ("小红书发布链接",)),
+    "zhihu": (("知乎发布账号",), ("知乎发布链接",)),
+    "baijiahao": (("百家号发布账号",), ("百家号发布链接",)),
+    "kuaishou": (("快手发布账号",), ("快手发布链接",)),
+    "toutiao": (("今日头条发布账号", "头条发布账号"), ("今日头条发布链接", "头条发布链接")),
+    "weibo": (("新浪微博发布账号", "微博发布账号"), ("新浪微博发布链接", "微博发布链接")),
+    "dayu": (("大鱼号发布账号",), ("大鱼号发布链接",)),
+    "csdn": (("CSDN发布账号",), ("CSDN发布链接",)),
+    "weixin_gzh": (("微信公众号发布账号", "公众号发布账号"), ("微信公众号发布链接", "公众号发布链接")),
+    "alipay": (("支付宝发布账号",), ("支付宝发布链接",)),
+    "channels": (("视频号发布账号",), ("视频号发布链接",)),
+    "bilibili": (("B站发布账号",), ("B站发布链接",)),
 }
+
+
+def resolve_platform_sheet_headers(
+    platform_key: str,
+    sheet_headers: dict[int, str] | None = None,
+) -> tuple[str, str]:
+    """根据腾讯文档实际表头解析某平台的 (账号列名, 链接列名)，兼容多个别名。"""
+    pair = PLATFORM_SHEET_COLUMNS.get(platform_key)
+    if not pair:
+        return "", ""
+    acc_aliases, url_aliases = pair
+    if not sheet_headers:
+        return acc_aliases[0], url_aliases[0]
+    existing = {h.strip() for h in sheet_headers.values() if h and h.strip()}
+    acc_col = next((a for a in acc_aliases if a in existing), acc_aliases[0])
+    url_col = next((u for u in url_aliases if u in existing), url_aliases[0])
+    return acc_col, url_col
 
 _FORMAT_TO_EXT_MIME = {
     "JPEG": (".jpg", "image/jpeg"),
@@ -216,7 +235,8 @@ def _decode_numeric_pool_entry(entry: bytes) -> str:
 def _decode_cell(val_buf: bytes, table1: list[bytes], table2: list[bytes], table3: list[bytes]) -> tuple[str, list[dict[str, Any]]]:
     kind = pb_get_one(val_buf, 1, 0)
     f2 = pb_get_one(val_buf, 2)
-    idx = pb_get_one(f2, 1) if isinstance(f2, bytes) else None
+    # Proto3 中索引为 0 时 field 1 会被省略（表现为 f2 == b""），必须默认回退为 0
+    idx = pb_get_one(f2, 1, 0) if isinstance(f2, bytes) else (0 if kind in (2, 4, 6) else None)
     text = ""
     images: list[dict[str, Any]] = []
 
@@ -506,12 +526,12 @@ def parse_content_rows(snapshot: SheetSnapshot) -> dict[str, Any]:
     image_cols_with_num.sort(key=lambda x: (x[0], x[1]))
     image_cols = [col_idx for _, col_idx in image_cols_with_num]
 
-    # 平台回填列映射
+    # 平台回填列映射（兼容表头别名，如「新浪微博发布账号」/「微博发布账号」）
     platform_cols: dict[str, dict[str, int | None]] = {}
-    for pkey, (acc_name, url_name) in PLATFORM_SHEET_COLUMNS.items():
+    for pkey, (acc_aliases, url_aliases) in PLATFORM_SHEET_COLUMNS.items():
         platform_cols[pkey] = {
-            "account_col": _find_col(headers, (acc_name,)),
-            "url_col": _find_col(headers, (url_name,)),
+            "account_col": _find_col(headers, acc_aliases),
+            "url_col": _find_col(headers, url_aliases),
         }
 
     rows: list[dict[str, Any]] = []

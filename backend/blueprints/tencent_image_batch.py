@@ -1047,17 +1047,18 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
             }
         )
 
-        # 3) 平台发布账号 & 发布链接（表格尚未建新平台列时 optional_col=True 温和跳过不报错）
+        # 3) 平台发布账号 & 发布链接（支持表头别名，表格尚未建新平台列时 optional_col=True 温和跳过不报错）
         col_pair = PLATFORM_SHEET_COLUMNS.get(r["platform"])
         if col_pair:
-            acc_col, url_col = col_pair
+            acc_aliases, url_aliases = col_pair
             if r["account_name"]:
                 updates.append(
                     {
                         "task_id": r["id"],
                         "field": "account",
                         "row_code": r["row_code"],
-                        "col_header": acc_col,
+                        "col_header": acc_aliases[0],
+                        "col_aliases": acc_aliases,
                         "value": r["account_name"],
                         "append_newline": True,
                         "optional_col": True,
@@ -1069,7 +1070,8 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
                         "task_id": r["id"],
                         "field": "url",
                         "row_code": r["row_code"],
-                        "col_header": url_col,
+                        "col_header": url_aliases[0],
+                        "col_aliases": url_aliases,
                         "value": r["publish_url"],
                         "append_newline": True,
                         "optional_col": True,
