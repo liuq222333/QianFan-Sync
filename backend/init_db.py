@@ -393,6 +393,7 @@ def migrate_database():
         id TEXT PRIMARY KEY,
         sheet_url TEXT NOT NULL,
         sheet_title TEXT DEFAULT '',
+        dispatch_mode TEXT NOT NULL DEFAULT 'auto_fifo',
         strategy TEXT NOT NULL DEFAULT 'broadcast',
         html_layout TEXT NOT NULL DEFAULT 'interleave',
         dry_run INTEGER NOT NULL DEFAULT 1,
@@ -423,6 +424,11 @@ def migrate_database():
         account_id INTEGER NOT NULL,
         account_name TEXT NOT NULL DEFAULT '',
         account_file TEXT NOT NULL DEFAULT '',
+        owner_id INTEGER,
+        owner_name TEXT DEFAULT '',
+        owner_type TEXT DEFAULT '',
+        content_category TEXT DEFAULT '',
+        assign_source TEXT DEFAULT '',
         batch_id TEXT DEFAULT '',
         detail_id TEXT DEFAULT '',
         status TEXT NOT NULL DEFAULT 'pending',
@@ -437,12 +443,25 @@ def migrate_database():
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_tbt_run ON tencent_batch_tasks(run_id)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_tbt_code_platform ON tencent_batch_tasks(row_code, platform, account_id)")
+    for tbl, col_sql in (
+        ("tencent_batch_runs", "dispatch_mode TEXT NOT NULL DEFAULT 'auto_fifo'"),
+        ("tencent_batch_tasks", "owner_id INTEGER"),
+        ("tencent_batch_tasks", "owner_name TEXT DEFAULT ''"),
+        ("tencent_batch_tasks", "owner_type TEXT DEFAULT ''"),
+        ("tencent_batch_tasks", "content_category TEXT DEFAULT ''"),
+        ("tencent_batch_tasks", "assign_source TEXT DEFAULT ''"),
+    ):
+        try:
+            cursor.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_sql}")
+        except sqlite3.OperationalError:
+            pass
 
     # 账号拥有者（人员）与归属绑定表（不改动 user_info 列，严格一对多：一个账号最多绑定一人）
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS account_owners (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL UNIQUE,
+        owner_type TEXT NOT NULL DEFAULT 'personal',
         remark TEXT DEFAULT '',
         color TEXT DEFAULT '#6366f1',
         sort_order INTEGER DEFAULT 0,
@@ -450,6 +469,11 @@ def migrate_database():
         updated_at TEXT DEFAULT ''
     )
     """)
+    try:
+        cursor.execute("ALTER TABLE account_owners ADD COLUMN owner_type TEXT NOT NULL DEFAULT 'personal'")
+        logger.info("已添加 account_owners.owner_type 列")
+    except sqlite3.OperationalError:
+        pass  # 列已存在
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS account_owner_bindings (
         account_id INTEGER PRIMARY KEY,

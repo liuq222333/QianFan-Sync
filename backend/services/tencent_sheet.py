@@ -482,7 +482,10 @@ def parse_content_rows(snapshot: SheetSnapshot) -> dict[str, Any]:
     content_col = _find_col(headers, ("改写后文案", "文案", "正文"))
     topics_col = _find_col(headers, ("发布的话题文案", "话题文案", "话题", "标签"))
     author_col = _find_col(headers, ("登记人", "填写人", "作者"))
-    direction_col = _find_col(headers, ("写作方向", "分类", "方向"))
+    direction_col = _find_col(headers, ("写作方向", "方向"))
+    category_col = _find_col(headers, ("内容分类", "广告类型", "分类"))
+    sales_col = _find_col(headers, ("对接销售", "归属人", "销售"))
+    publish_date_col = _find_col(headers, ("发布日期",))
 
     if content_col is None:
         raise TencentSheetError("表格中未找到「改写后文案」或「文案」列")
@@ -524,6 +527,9 @@ def parse_content_rows(snapshot: SheetSnapshot) -> dict[str, Any]:
         topics_raw = cell_text(topics_col)
         author = cell_text(author_col)
         direction = cell_text(direction_col)
+        content_category = cell_text(category_col)
+        sales_owner = cell_text(sales_col)
+        publish_date = cell_text(publish_date_col)
 
         images: list[dict[str, Any]] = []
         for col in image_cols:
@@ -568,6 +574,9 @@ def parse_content_rows(snapshot: SheetSnapshot) -> dict[str, Any]:
                 "tags": tags,
                 "author": author,
                 "direction": direction,
+                "content_category": content_category,
+                "sales_owner": sales_owner,
+                "publish_date": publish_date,
                 "images": images,
                 "image_count": len(images),
                 "content_hash": compute_content_hash(title, content, topics_raw, img_urls),

@@ -172,3 +172,415 @@ def test_build_plan_broadcast_and_round_robin(tmp_path, monkeypatch):
         assert plan_a["task_count"] == 4
         dy_accounts = [it["account_name"] for it in plan_a["items"] if it["platform"] == "douyin"]
         assert dy_accounts == ["抖音号1", "抖音号2"]
+
+
+def test_dry_run_sentinel_handling_and_skip_published_isolation(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_dry.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE user_info (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type INTEGER NOT NULL,
+                filePath TEXT NOT NULL,
+                userName TEXT NOT NULL,
+                status INTEGER DEFAULT 0,
+                avatar TEXT DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE publish_batches (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                image_material_ids TEXT DEFAULT '[]',
+                landscape_cover_material_id TEXT DEFAULT '',
+                portrait_cover_material_id TEXT DEFAULT '',
+                account_count INTEGER NOT NULL DEFAULT 0,
+                success_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT DEFAULT '',
+                finished_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT '',
+                source TEXT DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE publish_details (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                account_id INTEGER,
+                account_name TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL DEFAULT '',
+                account_configs TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                error_message TEXT NOT NULL DEFAULT '',
+                publish_url TEXT NOT NULL DEFAULT '',
+                created_at TEXT DEFAULT '',
+                finished_at TEXT DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO user_info (type, filePath, userName, status) VALUES (1, 'xhs.json', '小红书测试号', 1)"
+        )
+        conn.commit()
+
+    tb.ensure_tables()
+
+    # Mock 下载图片和平台实现
+    monkeypatch.setattr(
+        tb,
+        "_ensure_docimg_material",
+        lambda conn, url, code, idx: {
+            "material_id": f"m-{idx}",
+            "stored_path": f"materials/{idx}.jpg",
+            "local_path": str(tmp_path / f"{idx}.jpg"),
+            "url_path": f"/api/materials/file/materials/{idx}.jpg",
+        },
+    )
+
+    class _FakeXhsDryRun:
+        async def publish_image(self, **kwargs):
+            raise RuntimeError("演练模式未实际发布，不计为发布成功")
+
+    class _FakeXhsRealError:
+        async def publish_image(self, **kwargs):
+            raise RuntimeError("小红书图片上传失败，请检查账号登录态或图片格式")
+
+    task = {
+        "run_id": "run-dry-1",
+        "row_code": "LYTW001",
+        "title": "测试标题",
+        "content": "测试正文",
+        "topics_raw": "#电商",
+        "images_json": json.dumps(["https://docimg1.docs.qq.com/image/1.jpeg"]),
+        "platform": "xiaohongshu",
+        "account_id": 1,
+        "account_name": "小红书测试号",
+        "account_file": "xhs.json",
+    }
+
+    # 1) 演练模式下捕获演练保护异常 -> 任务返回 success=True，且 publish_details 保持 failed 防误抓链
+    monkeypatch.setattr(tb, "get_platform", lambda pid: _FakeXhsDryRun())
+    ok, msg, _, detail_id = tb._execute_single_task(task, dry_run=True, html_layout="interleave")
+    assert ok is True
+    assert "演练通过" in msg
+    with tb._connect() as conn:
+        det = conn.execute("SELECT status FROM publish_details WHERE id = ?", (detail_id,)).fetchone()
+        assert det["status"] == "failed"
+
+    # 2) 真报错时精准透传异常原因
+    monkeypatch.setattr(tb, "get_platform", lambda pid: _FakeXhsRealError())
+    ok2, msg2, _, _ = tb._execute_single_task(task, dry_run=False, html_layout="interleave")
+    assert ok2 is False
+    assert "小红书图片上传失败" in msg2
+
+    # 3) 演练通过记录不应被 skip_published=True 当作“已正式发布”跳过
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    with tb._connect() as conn:
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('run-dry-1', ?, 1, 'done')",
+            (sheet_url,),
+        )
+        conn.execute(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, platform, account_id, account_name, account_file, status)
+            VALUES ('t1', 'run-dry-1', ?, 'LYTW001', 'xiaohongshu', 1, '小红书测试号', 'xhs.json', 'success')
+            """,
+            (sheet_url,),
+        )
+        conn.commit()
+        plan = tb._build_plan_items(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=[
+                {
+                    "code": "LYTW001",
+                    "title": "标题1",
+                    "content": "正文1",
+                    "topics_raw": "#电商",
+                    "images": [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}],
+                }
+            ],
+            selected_platforms=["xiaohongshu"],
+            selected_account_ids=[],
+            strategy="broadcast",
+            skip_published=True,
+        )
+        assert plan["task_count"] == 1
+
+
+def test_auto_fifo_dual_queues_promote_and_missing_platforms_only(tmp_path, monkeypatch):
+    """验证：
+    1. 软广仅走个人 FIFO 队列，硬广仅走企业 FIFO 队列
+    2. 表格已填对接销售时强行提队首，完成后移队尾
+    3. 分类与人员属性冲突时严格跳过
+    4. 只补发未发布平台，全部已发时不推进队列
+    """
+    db_file = tmp_path / "test_fifo.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE user_info (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type INTEGER NOT NULL,
+                filePath TEXT NOT NULL,
+                userName TEXT NOT NULL,
+                status INTEGER DEFAULT 0,
+                avatar TEXT DEFAULT ''
+            );
+            CREATE TABLE account_owners (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                owner_type TEXT NOT NULL DEFAULT 'personal',
+                remark TEXT DEFAULT '',
+                color TEXT DEFAULT '#6366f1',
+                sort_order INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE account_owner_bindings (
+                account_id INTEGER PRIMARY KEY,
+                owner_id INTEGER NOT NULL,
+                bound_at TEXT DEFAULT ''
+            );
+            """
+        )
+        # 3 个个人归属人 + 2 个企业归属人
+        conn.executemany(
+            "INSERT INTO account_owners (id, name, owner_type, sort_order) VALUES (?, ?, ?, ?)",
+            [
+                (1, "张晓宁", "personal", 1),
+                (2, "李四", "personal", 2),
+                (3, "王五", "personal", 3),
+                (10, "企业A", "enterprise", 1),
+                (11, "企业B", "enterprise", 2),
+            ],
+        )
+        # 每人绑定抖音(3) + 知乎(14) 有效账号
+        accs = [
+            (101, 3, "p1_dy.json", "张晓宁抖音", 1, 1),
+            (102, 14, "p1_zh.json", "张晓宁知乎", 1, 1),
+            (201, 3, "p2_dy.json", "李四抖音", 1, 2),
+            (202, 14, "p2_zh.json", "李四知乎", 1, 2),
+            (301, 3, "p3_dy.json", "王五抖音", 1, 3),
+            (302, 14, "p3_zh.json", "王五知乎", 1, 3),
+            (401, 3, "e1_dy.json", "企业A抖音", 1, 10),
+            (402, 14, "e1_zh.json", "企业A知乎", 1, 10),
+            (501, 3, "e2_dy.json", "企业B抖音", 1, 11),
+            (502, 14, "e2_zh.json", "企业B知乎", 1, 11),
+        ]
+        for aid, ptype, fp, uname, st, oid in accs:
+            conn.execute(
+                "INSERT INTO user_info (id, type, filePath, userName, status) VALUES (?, ?, ?, ?, ?)",
+                (aid, ptype, fp, uname, st),
+            )
+            conn.execute(
+                "INSERT INTO account_owner_bindings (account_id, owner_id) VALUES (?, ?)",
+                (aid, oid),
+            )
+        conn.commit()
+
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    img = [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}]
+
+    rows = [
+        # 1) 软广且指定「李四」 -> 强行提队首执行，完成后移队尾 -> 个人队列变为 [张晓宁, 王五, 李四]
+        #    同时抖音已在表格有链接 -> 只补发知乎！
+        {
+            "code": "LYTW001",
+            "title": "T1",
+            "content": "C1",
+            "topics_raw": "#t",
+            "content_category": "软广",
+            "sales_owner": "李四",
+            "images": img,
+            "sheet_published": {"douyin": {"account": "李四抖音", "url": "https://dy/1"}, "zhihu": {"account": "", "url": ""}},
+        },
+        # 2) 软广未填销售 -> 轮给队首「张晓宁」，完成后队列变为 [王五, 李四, 张晓宁]
+        {
+            "code": "LYTW002",
+            "title": "T2",
+            "content": "C2",
+            "topics_raw": "#t",
+            "content_category": "软广",
+            "sales_owner": "",
+            "images": img,
+            "sheet_published": {},
+        },
+        # 3) 软广全部平台已发 -> 跳过且不推进队列（队首仍是「王五」）
+        {
+            "code": "LYTW003",
+            "title": "T3",
+            "content": "C3",
+            "topics_raw": "#t",
+            "content_category": "软广",
+            "sales_owner": "",
+            "images": img,
+            "sheet_published": {"douyin": {"url": "https://dy/3"}, "zhihu": {"url": "https://zh/3"}},
+        },
+        # 4) 软广未填销售 -> 应轮给「王五」
+        {
+            "code": "LYTW004",
+            "title": "T4",
+            "content": "C4",
+            "topics_raw": "#t",
+            "content_category": "软广",
+            "sales_owner": "",
+            "images": img,
+            "sheet_published": {},
+        },
+        # 5) 硬广未填销售 -> 走企业队列队首「企业A」
+        {
+            "code": "LYTW005",
+            "title": "T5",
+            "content": "C5",
+            "topics_raw": "#t",
+            "content_category": "硬广",
+            "sales_owner": "",
+            "images": img,
+            "sheet_published": {},
+        },
+        # 6) 硬广却指定了个人「张晓宁」 -> 冲突拦截跳过
+        {
+            "code": "LYTW006",
+            "title": "T6",
+            "content": "C6",
+            "topics_raw": "#t",
+            "content_category": "硬广",
+            "sales_owner": "张晓宁",
+            "images": img,
+            "sheet_published": {},
+        },
+        # 7) 硬广未填销售 -> 走企业队列下一个「企业B」
+        {
+            "code": "LYTW007",
+            "title": "T7",
+            "content": "C7",
+            "topics_raw": "#t",
+            "content_category": "硬广",
+            "sales_owner": "",
+            "images": img,
+            "sheet_published": {},
+        },
+    ]
+
+    with tb._connect() as conn:
+        plan = tb._build_plan_items(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            selected_platforms=["douyin", "zhihu"],
+            selected_account_ids=[],
+            skip_published=True,
+            dispatch_mode="auto_fifo",
+        )
+
+    by_code: dict[str, list[dict]] = {}
+    for it in plan["items"]:
+        by_code.setdefault(it["row_code"], []).append(it)
+
+    # LYTW001 只补知乎，且归属李四
+    assert [(it["platform"], it["owner_name"], it["assign_source"]) for it in by_code["LYTW001"]] == [
+        ("zhihu", "李四", "sheet_owner")
+    ]
+    # LYTW002 归属张晓宁（双平台）
+    assert {(it["platform"], it["owner_name"], it["assign_source"]) for it in by_code["LYTW002"]} == {
+        ("douyin", "张晓宁", "fifo_personal"),
+        ("zhihu", "张晓宁", "fifo_personal"),
+    }
+    # LYTW003 全部已发，不在待发中
+    assert "LYTW003" not in by_code
+    # LYTW004 轮给王五（证明 LYTW003 没推进队列，且李四已移队尾）
+    assert {it["owner_name"] for it in by_code["LYTW004"]} == {"王五"}
+    # LYTW005 走企业A，LYTW006 冲突跳过，LYTW007 走企业B
+    assert {it["owner_name"] for it in by_code["LYTW005"]} == {"企业A"}
+    assert "LYTW006" not in by_code
+    assert {it["owner_name"] for it in by_code["LYTW007"]} == {"企业B"}
+
+    # 校验结束后的双队列顺序：
+    # 个人队列: [李四, 张晓宁, 王五]
+    # 企业队列: [企业A, 企业B]（A->尾变成[B,A]，B->尾回到[A,B]）
+    assert plan["_next_queue_ids"]["personal"] == [2, 1, 3]
+    assert plan["_next_queue_ids"]["enterprise"] == [10, 11]
+
+
+def test_perform_writeback_includes_sales_date_account_and_url(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_wb.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE publish_details (
+                id TEXT PRIMARY KEY,
+                publish_url TEXT DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO publish_details (id, publish_url) VALUES ('det-1', 'https://www.douyin.com/note/123')"
+        )
+        conn.commit()
+
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    with tb._connect() as conn:
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, auto_writeback, status) VALUES ('r1', ?, 0, 1, 'done')",
+            (sheet_url,),
+        )
+        conn.execute(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, platform, account_id, account_name,
+                 account_file, owner_id, owner_name, detail_id, status, writeback_status, finished_at)
+            VALUES ('t1', 'r1', ?, 'LYTW001', 'douyin', 4, '抖音号：78033803623',
+                    'dy.json', 1, '张晓宁', 'det-1', 'success', 'pending_account', '2026-12-26T10:15:00')
+            """,
+            (sheet_url,),
+        )
+        conn.commit()
+
+    captured = {}
+
+    def _fake_write(url, updates):
+        captured["url"] = url
+        captured["updates"] = updates
+        return {"written": len(updates), "results": [{**u, "ok": True, "error": ""} for u in updates]}
+
+    monkeypatch.setattr(tb, "write_cells_by_code", _fake_write)
+    res = tb._perform_writeback(sheet_url, run_id="r1")
+    assert res["written"] == 4
+
+    by_header = {u["col_header"]: u for u in captured["updates"]}
+    assert by_header["对接销售"]["value"] == "张晓宁"
+    assert by_header["发布日期"]["value"] == "2026-12-26"
+    assert by_header["发布日期"]["preserve_if_exists"] is True
+    assert by_header["抖音发布账号"]["value"] == "抖音号：78033803623"
+    assert by_header["抖音发布链接"]["value"] == "https://www.douyin.com/note/123"
+
+    with tb._connect() as conn:
+        t = conn.execute("SELECT writeback_status, publish_url FROM tencent_batch_tasks WHERE id = 't1'").fetchone()
+        assert t["writeback_status"] == "done"
+        assert t["publish_url"] == "https://www.douyin.com/note/123"
+
+

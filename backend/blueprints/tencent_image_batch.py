@@ -49,7 +49,11 @@ tencent_batch_bp = Blueprint("tencent_batch", __name__, url_prefix="/api/tencent
 
 DB_PATH = BASE_DIR / "db" / "database.db"
 SETTING_SHEET_URL_KEY = "tencent_batch_sheet_url"
+SETTING_FIFO_PERSONAL_KEY = "tencent_batch_fifo_personal"
+SETTING_FIFO_ENTERPRISE_KEY = "tencent_batch_fifo_enterprise"
 DEFAULT_SHEET_URL = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+_DRY_RUN_SENTINEL = "演练模式未实际发布"
+_AUTO_WRITEBACK_POLL_SECONDS = 90
 
 # 本次首批打通的 4 个图文/文章平台
 SUPPORTED_PLATFORMS: dict[str, dict[str, Any]] = {
@@ -92,6 +96,9 @@ _PLATFORM_ID_TO_KEY = {cfg["id"]: key for key, cfg in SUPPORTED_PLATFORMS.items(
 _state_lock = threading.Lock()
 _initialized = False
 _cancel_events: dict[str, threading.Event] = {}
+_auto_wb_started = False
+_auto_wb_paused_auth = False
+_auto_wb_last_msg = ""
 
 
 def _connect() -> sqlite3.Connection:
@@ -172,6 +179,19 @@ def ensure_tables() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tbt_code_platform ON tencent_batch_tasks(row_code, platform, account_id)"
         )
+        # 存量库平滑迁移
+        for tbl, col_sql in (
+            ("tencent_batch_runs", "dispatch_mode TEXT NOT NULL DEFAULT 'auto_fifo'"),
+            ("tencent_batch_tasks", "owner_id INTEGER"),
+            ("tencent_batch_tasks", "owner_name TEXT DEFAULT ''"),
+            ("tencent_batch_tasks", "owner_type TEXT DEFAULT ''"),
+            ("tencent_batch_tasks", "content_category TEXT DEFAULT ''"),
+            ("tencent_batch_tasks", "assign_source TEXT DEFAULT ''"),
+        ):
+            try:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_sql}")
+            except sqlite3.OperationalError:
+                pass
         conn.commit()
 
 
@@ -207,6 +227,7 @@ def _init_once():
         if not _initialized:
             ensure_tables()
             _recover_interrupted_runs()
+            _start_auto_writeback_daemon()
             _initialized = True
 
 
@@ -236,6 +257,96 @@ def _save_sheet_url(conn: sqlite3.Connection, url: str) -> None:
     )
 
 
+def _read_setting_json(conn: sqlite3.Connection, key: str, default: Any) -> Any:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    if not row or not row["value"]:
+        return default
+    try:
+        return json.loads(row["value"])
+    except Exception:
+        return default
+
+
+def _write_setting_json(conn: sqlite3.Connection, key: str, value: Any) -> None:
+    conn.execute(
+        """
+        INSERT INTO settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (key, json.dumps(value, ensure_ascii=False), datetime.now().isoformat()),
+    )
+
+
+def _resolve_category_owner_type(content_category: str) -> str | None:
+    """内容分类 → 归属人属性：软广→personal，硬广→enterprise。"""
+    cat = (content_category or "").strip()
+    if "软广" in cat:
+        return "personal"
+    if "硬广" in cat:
+        return "enterprise"
+    return None
+
+
+def _load_fifo_queues(
+    conn: sqlite3.Connection,
+    owners: list[dict[str, Any]],
+) -> dict[str, list[int]]:
+    """加载个人(软广)与企业(硬广)双 FIFO 队列，并自动与当前人员列表对齐。"""
+    personal_ids = [o["id"] for o in owners if (o.get("owner_type") or "personal") == "personal"]
+    enterprise_ids = [o["id"] for o in owners if o.get("owner_type") == "enterprise"]
+
+    def _align(saved_raw: Any, current_ids: list[int]) -> list[int]:
+        cur_set = set(current_ids)
+        aligned: list[int] = []
+        if isinstance(saved_raw, list):
+            for x in saved_raw:
+                try:
+                    oid = int(x)
+                except (TypeError, ValueError):
+                    continue
+                if oid in cur_set and oid not in aligned:
+                    aligned.append(oid)
+        for oid in current_ids:
+            if oid not in aligned:
+                aligned.append(oid)
+        return aligned
+
+    saved_p = _read_setting_json(conn, SETTING_FIFO_PERSONAL_KEY, [])
+    saved_e = _read_setting_json(conn, SETTING_FIFO_ENTERPRISE_KEY, [])
+    return {
+        "personal": _align(saved_p, personal_ids),
+        "enterprise": _align(saved_e, enterprise_ids),
+    }
+
+
+def _save_fifo_queues(conn: sqlite3.Connection, queues: dict[str, list[int]]) -> None:
+    _write_setting_json(conn, SETTING_FIFO_PERSONAL_KEY, queues.get("personal") or [])
+    _write_setting_json(conn, SETTING_FIFO_ENTERPRISE_KEY, queues.get("enterprise") or [])
+
+
+def _format_queues_view(
+    queues: dict[str, list[int]],
+    owner_by_id: dict[int, dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {"personal": [], "enterprise": []}
+    for qtype in ("personal", "enterprise"):
+        for oid in queues.get(qtype) or []:
+            o = owner_by_id.get(oid)
+            if o:
+                out[qtype].append(
+                    {
+                        "id": o["id"],
+                        "name": o["name"],
+                        "owner_type": o.get("owner_type") or qtype,
+                        "valid_count": o.get("valid_count", 0),
+                        "account_count": o.get("account_count", 0),
+                        "color": o.get("color") or "#6366f1",
+                    }
+                )
+    return out
+
+
 def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
     """查询 4 个支持平台在 user_info 中的全部账号，按平台分组，并附带归属人员信息。"""
     grouped: dict[str, list[dict[str, Any]]] = {k: [] for k in SUPPORTED_PLATFORMS}
@@ -249,10 +360,20 @@ def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str
         ).fetchone()
     )
     if has_owner_tables:
+        owner_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(account_owners)").fetchall()
+        }
+        owner_type_expr = (
+            "COALESCE(NULLIF(o.owner_type, ''), 'personal')"
+            if "owner_type" in owner_cols
+            else "'personal'"
+        )
         rows = conn.execute(
             f"""
             SELECT u.id, u.type, u.filePath, u.userName, u.status, u.avatar,
-                   b.owner_id, o.name AS owner_name, o.color AS owner_color
+                   b.owner_id, o.name AS owner_name, {owner_type_expr} AS owner_type,
+                   o.color AS owner_color
             FROM user_info u
             LEFT JOIN account_owner_bindings b ON b.account_id = u.id
             LEFT JOIN account_owners o ON o.id = b.owner_id
@@ -265,7 +386,7 @@ def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str
         rows = conn.execute(
             f"""
             SELECT id, type, filePath, userName, status, avatar,
-                   NULL AS owner_id, NULL AS owner_name, NULL AS owner_color
+                   NULL AS owner_id, NULL AS owner_name, '' AS owner_type, NULL AS owner_color
             FROM user_info
             WHERE type IN ({placeholders})
             ORDER BY status DESC, id ASC
@@ -290,6 +411,7 @@ def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str
                 "avatar": r["avatar"] or "",
                 "owner_id": int(r["owner_id"]) if r["owner_id"] is not None else None,
                 "owner_name": r["owner_name"] or "",
+                "owner_type": r["owner_type"] or "",
                 "owner_color": r["owner_color"] or "",
             }
         )
@@ -308,8 +430,17 @@ def _list_owners_summary(conn: sqlite3.Connection, accounts_by_platform: dict[st
     if not has_table:
         return [], unbound_count
 
+    owner_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(account_owners)").fetchall()
+    }
+    owner_type_expr = (
+        "COALESCE(NULLIF(owner_type, ''), 'personal')"
+        if "owner_type" in owner_cols
+        else "'personal'"
+    )
     owner_rows = conn.execute(
-        "SELECT id, name, remark, color FROM account_owners ORDER BY sort_order ASC, id ASC"
+        f"SELECT id, name, {owner_type_expr} AS owner_type, remark, color FROM account_owners ORDER BY sort_order ASC, id ASC"
     ).fetchall()
     out: list[dict[str, Any]] = []
     for o in owner_rows:
@@ -319,6 +450,7 @@ def _list_owners_summary(conn: sqlite3.Connection, accounts_by_platform: dict[st
             {
                 "id": oid,
                 "name": o["name"],
+                "owner_type": o["owner_type"] or "personal",
                 "remark": o["remark"] or "",
                 "color": o["color"] or "#6366f1",
                 "account_count": len(owned),
@@ -604,6 +736,7 @@ def _execute_single_task(
 
     # 3) 调用平台底层发布实现
     success = False
+    dry_run_passed = False
     err_msg = ""
     try:
         if work_type == "image":
@@ -644,25 +777,48 @@ def _execute_single_task(
             else:
                 result = fn(**publish_kwargs)
             success = bool(result)
+            if success and dry_run:
+                dry_run_passed = True
+                err_msg = "演练通过（已自动存入平台草稿箱，未正式发布）"
         if not success and not err_msg:
             err_msg = f"{pcfg['name']} 发布返回失败"
     except (Exception, asyncio.CancelledError) as exc:
-        logger.error(
-            "[tencent_batch] 任务失败 run=%s code=%s platform=%s account=%s: %s",
-            task["run_id"],
-            task["row_code"],
-            pkey,
-            task["account_name"],
-            exc,
-            exc_info=True,
-        )
-        err_msg = str(exc)
-        success = False
+        raw_err = str(exc)
+        if dry_run and _DRY_RUN_SENTINEL in raw_err:
+            # 抖音/小红书在 dry_run=True 下已完整上传图片并填完表单、保存 before_submit 截图，
+            # 仅因演练保护跳过点击「发布」按钮，批量演练视图记为通过；publish_details 仍保留原保护状态避免触发回链同步。
+            logger.info(
+                "[tencent_batch] 演练通过(未提交) run=%s code=%s platform=%s account=%s",
+                task["run_id"],
+                task["row_code"],
+                pkey,
+                task["account_name"],
+            )
+            success = True
+            dry_run_passed = True
+            err_msg = f"演练通过（已填完表单并截图，未点击发布；截图见 data/logs/{pkey}_image_before_submit.png）"
+        else:
+            logger.error(
+                "[tencent_batch] 任务失败 run=%s code=%s platform=%s account=%s: %s",
+                task["run_id"],
+                task["row_code"],
+                pkey,
+                task["account_name"],
+                exc,
+                exc_info=True,
+            )
+            err_msg = raw_err
+            success = False
 
+    # 演练模式下图集未真实提交，publish_details 标记为 failed 防止 work_stats_sync 误抓未发作品；
+    # 文章模式已存草稿维持原有语义。
+    detail_status = (
+        "failed" if (dry_run_passed and work_type == "image") else ("success" if success else "failed")
+    )
     _update_publish_detail_and_batch(
         detail_id,
-        "success" if success else "failed",
-        error_message=err_msg,
+        detail_status,
+        error_message=err_msg if detail_status == "failed" else "",
     )
     return success, err_msg, batch_id, detail_id
 
@@ -696,13 +852,16 @@ def _refresh_run_counters(conn: sqlite3.Connection, run_id: str) -> dict[str, in
 
 
 def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, Any]:
-    """将待回写的发布账号与已抓到的发布链接批量回写到腾讯文档。"""
+    """将对接销售、发布日期、各平台发布账号与发布链接批量回写到腾讯文档。"""
+    global _auto_wb_paused_auth, _auto_wb_last_msg
+
     with _connect() as conn:
         _sync_publish_urls_from_details(conn, run_id=run_id)
         if run_id:
             rows = conn.execute(
                 """
-                SELECT id, row_code, platform, account_name, publish_url, writeback_status
+                SELECT id, row_code, platform, account_id, account_name,
+                       owner_name, publish_url, writeback_status, finished_at
                 FROM tencent_batch_tasks
                 WHERE run_id = ?
                   AND status = 'success'
@@ -714,54 +873,114 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
         else:
             rows = conn.execute(
                 """
-                SELECT id, row_code, platform, account_name, publish_url, writeback_status
-                FROM tencent_batch_tasks
-                WHERE sheet_url = ?
-                  AND status = 'success'
-                  AND writeback_status IN ('pending_account', 'pending_url', 'failed')
-                ORDER BY created_at ASC
+                SELECT t.id, t.row_code, t.platform, t.account_id, t.account_name,
+                       t.owner_name, t.publish_url, t.writeback_status, t.finished_at
+                FROM tencent_batch_tasks t
+                JOIN tencent_batch_runs r ON r.id = t.run_id
+                WHERE t.sheet_url = ?
+                  AND t.status = 'success'
+                  AND r.dry_run = 0
+                  AND t.writeback_status IN ('pending_account', 'pending_url', 'failed')
+                ORDER BY t.created_at ASC
                 """,
                 (sheet_url,),
             ).fetchall()
 
+        # 兜底：若存量旧任务 owner_name 为空，实时从 account_owner_bindings 补齐
+        acc_owner_map: dict[int, str] = {}
+        has_owner_tbl = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_owner_bindings'"
+            ).fetchone()
+        )
+        if has_owner_tbl:
+            for br in conn.execute(
+                """
+                SELECT b.account_id, o.name AS owner_name
+                FROM account_owner_bindings b
+                JOIN account_owners o ON o.id = b.owner_id
+                """
+            ).fetchall():
+                acc_owner_map[int(br["account_id"])] = br["owner_name"] or ""
+
     if not rows:
         return {"written": 0, "tasks": 0, "message": "暂无需要回写的任务"}
 
+    today_str = datetime.now().strftime("%Y-%m-%d")
     updates: list[dict[str, Any]] = []
     task_map: dict[str, sqlite3.Row] = {}
     for r in rows:
         task_map[r["id"]] = r
+        owner_name = (r["owner_name"] or acc_owner_map.get(int(r["account_id"]), "")).strip()
+        pub_date = (str(r["finished_at"] or "")[:10] or today_str)
+        if len(pub_date) != 10 or pub_date[4] != "-":
+            pub_date = today_str
+
+        # 1) 对接销售（归属人姓名；已有同名自动去重）
+        if owner_name:
+            updates.append(
+                {
+                    "task_id": r["id"],
+                    "field": "sales_owner",
+                    "row_code": r["row_code"],
+                    "col_header": "对接销售",
+                    "value": owner_name,
+                    "append_newline": True,
+                }
+            )
+
+        # 2) 发布日期（YYYY-MM-DD；该行已有日期保留不覆盖）
+        updates.append(
+            {
+                "task_id": r["id"],
+                "field": "publish_date",
+                "row_code": r["row_code"],
+                "col_header": "发布日期",
+                "value": pub_date,
+                "append_newline": False,
+                "preserve_if_exists": True,
+            }
+        )
+
+        # 3) 平台发布账号 & 发布链接
         col_pair = PLATFORM_SHEET_COLUMNS.get(r["platform"])
-        if not col_pair:
-            continue
-        acc_col, url_col = col_pair
-        if r["account_name"]:
-            updates.append(
-                {
-                    "task_id": r["id"],
-                    "field": "account",
-                    "row_code": r["row_code"],
-                    "col_header": acc_col,
-                    "value": r["account_name"],
-                    "append_newline": True,
-                }
-            )
-        if r["publish_url"]:
-            updates.append(
-                {
-                    "task_id": r["id"],
-                    "field": "url",
-                    "row_code": r["row_code"],
-                    "col_header": url_col,
-                    "value": r["publish_url"],
-                    "append_newline": True,
-                }
-            )
+        if col_pair:
+            acc_col, url_col = col_pair
+            if r["account_name"]:
+                updates.append(
+                    {
+                        "task_id": r["id"],
+                        "field": "account",
+                        "row_code": r["row_code"],
+                        "col_header": acc_col,
+                        "value": r["account_name"],
+                        "append_newline": True,
+                    }
+                )
+            if r["publish_url"]:
+                updates.append(
+                    {
+                        "task_id": r["id"],
+                        "field": "url",
+                        "row_code": r["row_code"],
+                        "col_header": url_col,
+                        "value": r["publish_url"],
+                        "append_newline": True,
+                    }
+                )
 
     if not updates:
-        return {"written": 0, "tasks": len(rows), "message": "无可写入的账号或链接字段"}
+        return {"written": 0, "tasks": len(rows), "message": "无可写入的字段"}
 
-    res = write_cells_by_code(sheet_url, updates)
+    try:
+        res = write_cells_by_code(sheet_url, updates)
+        _auto_wb_paused_auth = False
+    except TencentSheetError as exc:
+        msg = str(exc)
+        if "登录" in msg or "TOK" in msg:
+            _auto_wb_paused_auth = True
+            _auto_wb_last_msg = msg
+        raise
 
     # 聚合每个 task 的回写结果
     by_task: dict[str, list[dict[str, Any]]] = {}
@@ -780,7 +999,7 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
                     ("; ".join(errs), tid),
                 )
             else:
-                # 账号和链接都写了 -> done；仅写了账号还没拿到链接 -> pending_url
+                # 账号、对接销售、发布日期、链接都写了 -> done；仅写了前三项还没拿到链接 -> pending_url
                 has_url = bool((row["publish_url"] or "").strip())
                 new_status = "done" if has_url else "pending_url"
                 conn.execute(
@@ -789,12 +1008,73 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
                 )
         conn.commit()
 
+    msg = f"已完成回写确认 {res.get('written', 0)} 个单元格"
+    _auto_wb_last_msg = f"{datetime.now().strftime('%H:%M:%S')} {msg}"
     return {
         "written": res.get("written", 0),
         "tasks": len(by_task),
         "results": res.get("results", []),
-        "message": f"已完成回写确认 {res.get('written', 0)} 个单元格",
+        "message": msg,
     }
+
+
+def _auto_writeback_tick() -> None:
+    """单次自动补写巡检：将已抓到新链接或尚未完成首轮回写的正式任务补写进腾讯文档。"""
+    global _auto_wb_paused_auth, _auto_wb_last_msg
+    if _auto_wb_paused_auth:
+        return
+    with _connect() as conn:
+        _sync_publish_urls_from_details(conn)
+        # 找出需要立刻回写的 sheet_url：
+        # 1) writeback_status='pending_account'（首次账号/日期/销售还没写）
+        # 2) writeback_status='pending_url' 且 publish_url 已由 work_stats_sync 抓回
+        pending_sheets = [
+            r["sheet_url"]
+            for r in conn.execute(
+                """
+                SELECT DISTINCT t.sheet_url
+                FROM tencent_batch_tasks t
+                JOIN tencent_batch_runs r ON r.id = t.run_id
+                WHERE r.dry_run = 0
+                  AND r.auto_writeback = 1
+                  AND t.status = 'success'
+                  AND (
+                      t.writeback_status = 'pending_account'
+                      OR (t.writeback_status = 'pending_url' AND COALESCE(t.publish_url, '') != '')
+                  )
+                """
+            ).fetchall()
+        ]
+    for sheet_url in pending_sheets:
+        try:
+            res = _perform_writeback(sheet_url)
+            logger.info("[tencent_batch] 后台自动补写完成 sheet=%s res=%s", sheet_url, res.get("message"))
+        except TencentSheetError as exc:
+            logger.warning("[tencent_batch] 后台自动补写中止: %s", exc)
+            if "登录" in str(exc) or "TOK" in str(exc):
+                _auto_wb_paused_auth = True
+                _auto_wb_last_msg = str(exc)
+                break
+        except Exception as exc:
+            logger.warning("[tencent_batch] 后台自动补写异常: %s", exc)
+
+
+def _start_auto_writeback_daemon() -> None:
+    global _auto_wb_started
+    if _auto_wb_started:
+        return
+    _auto_wb_started = True
+
+    def _loop():
+        time.sleep(15)
+        while True:
+            try:
+                _auto_writeback_tick()
+            except Exception as exc:
+                logger.warning("[tencent_batch] 自动补写巡检异常: %s", exc)
+            time.sleep(_AUTO_WRITEBACK_POLL_SECONDS)
+
+    threading.Thread(target=_loop, daemon=True, name="tencent-auto-writeback").start()
 
 
 def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
@@ -920,6 +1200,251 @@ def _enqueue_run(run_id: str) -> None:
     publish_executor.submit(job)
 
 
+def _build_auto_fifo_plan(
+    conn: sqlite3.Connection,
+    sheet_url: str,
+    rows: list[dict[str, Any]],
+    valid_platforms: list[str],
+    all_accounts_by_plat: dict[str, list[dict[str, Any]]],
+    skip_published: bool = True,
+    max_rows: int = 0,
+    allowed_owner_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """按表格规则 + 双 FIFO 队列生成发布计划：
+
+    - 软广 → 仅分配给「个人(personal)」人员 FIFO 队列
+    - 硬广 → 仅分配给「企业(enterprise)」人员 FIFO 队列
+    - 表格已填「对接销售」→ 按姓名匹配系统人员（校验软广/硬广匹配），
+      将其从队列强行提到队首执行，完成后移到队尾
+    - 表格未填「对接销售」→ 从对应类型队列队首依次轮流取出首个在待发平台有有效账号的人员，
+      完成后移到队尾
+    - 支持只补发未发布平台（跳过腾讯文档已有链接或本地已正式成功的平台）
+    """
+    owners, _ = _list_owners_summary(conn, all_accounts_by_plat)
+    owner_by_id: dict[int, dict[str, Any]] = {o["id"]: o for o in owners}
+    owner_by_name: dict[str, dict[str, Any]] = {o["name"].strip(): o for o in owners if o.get("name")}
+
+    # 按 owner_id -> platform -> [valid accounts] 建索引
+    owner_plat_accs: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    for pkey in valid_platforms:
+        for acc in all_accounts_by_plat.get(pkey, []):
+            oid = acc.get("owner_id")
+            if oid is not None and acc.get("valid"):
+                owner_plat_accs.setdefault(int(oid), {}).setdefault(pkey, []).append(acc)
+
+    initial_queues = _load_fifo_queues(conn, owners)
+    work_queues: dict[str, list[int]] = {
+        "personal": list(initial_queues["personal"]),
+        "enterprise": list(initial_queues["enterprise"]),
+    }
+    allowed_set = {int(x) for x in allowed_owner_ids} if allowed_owner_ids else None
+
+    # 本地正式发布已成功记录（排除 dry_run=1 演练记录）
+    done_code_plat: set[tuple[str, str]] = set()
+    if skip_published:
+        for r in conn.execute(
+            """
+            SELECT t.row_code, t.platform
+            FROM tencent_batch_tasks t
+            JOIN tencent_batch_runs r ON r.id = t.run_id
+            WHERE t.sheet_url = ? AND t.status = 'success' AND r.dry_run = 0
+            """,
+            (sheet_url,),
+        ).fetchall():
+            done_code_plat.add((r["row_code"], r["platform"]))
+
+    target_rows = list(rows)
+    if max_rows and max_rows > 0:
+        target_rows = target_rows[: int(max_rows)]
+
+    items: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    def _promote_then_move_to_tail(qtype: str, oid: int) -> None:
+        q = work_queues.setdefault(qtype, [])
+        if oid in q:
+            q.remove(oid)
+        # 语义：先提到队首执行，执行完成后移动到队尾 -> 最终落位于队尾
+        q.append(oid)
+
+    for row in target_rows:
+        code = str(row.get("code") or "").strip()
+        title = str(row.get("title") or "").strip()
+        content = str(row.get("content") or "").strip()
+        topics_raw = str(row.get("topics_raw") or "").strip()
+        content_category = str(row.get("content_category") or "").strip()
+        sales_owner = str(row.get("sales_owner") or "").strip()
+        images = row.get("images") or []
+        img_urls = [
+            (img["url"] if isinstance(img, dict) else str(img))
+            for img in images
+            if (img.get("url") if isinstance(img, dict) else img)
+        ]
+
+        if not content and not img_urls:
+            skipped.append({"row_code": code, "reason": "文案和配图均为空"})
+            continue
+
+        sheet_pub = row.get("sheet_published") or {}
+
+        # 1) 过滤出本行真正需要补发的平台（只补未发布平台）
+        needed_platforms: list[str] = []
+        for pkey in valid_platforms:
+            pcfg = SUPPORTED_PLATFORMS[pkey]
+            if pcfg["mode"] == "image" and not img_urls:
+                skipped.append(
+                    {"row_code": code, "platform": pkey, "reason": f"{pcfg['name']} 图集发布缺少配图"}
+                )
+                continue
+            if skip_published and (
+                (code, pkey) in done_code_plat
+                or bool((sheet_pub.get(pkey) or {}).get("url"))
+            ):
+                skipped.append(
+                    {"row_code": code, "platform": pkey, "reason": f"{pcfg['name']} 已发布，仅补未发布平台"}
+                )
+                continue
+            needed_platforms.append(pkey)
+
+        if not needed_platforms:
+            # 全部选中平台均已发布或无图可发 -> 不推进 FIFO 队列
+            continue
+
+        req_type = _resolve_category_owner_type(content_category)
+        chosen_owner: dict[str, Any] | None = None
+        assign_source = ""
+
+        # 2) 按规则路由归属人
+        if sales_owner:
+            # 表格已指定对接销售 -> 系统按名查找并强行提队首、完成后移队尾
+            matched = owner_by_name.get(sales_owner)
+            if not matched:
+                skipped.append(
+                    {
+                        "row_code": code,
+                        "reason": f"表格指定的对接销售「{sales_owner}」未在系统中找到，请先在账号管理创建并绑定账号",
+                    }
+                )
+                continue
+            matched_type = matched.get("owner_type") or "personal"
+            if req_type and matched_type != req_type:
+                expect_label = "个人" if req_type == "personal" else "企业"
+                actual_label = "个人" if matched_type == "personal" else "企业"
+                skipped.append(
+                    {
+                        "row_code": code,
+                        "reason": f"内容分类为「{content_category}」（仅限{expect_label}人员），但对接销售「{sales_owner}」为{actual_label}属性，已跳过",
+                    }
+                )
+                continue
+            plat_map = owner_plat_accs.get(matched["id"], {})
+            if not any(plat_map.get(pk) for pk in needed_platforms):
+                skipped.append(
+                    {
+                        "row_code": code,
+                        "reason": f"对接销售「{sales_owner}」在待发平台无已登录有效账号",
+                    }
+                )
+                continue
+            chosen_owner = matched
+            assign_source = "sheet_owner"
+            _promote_then_move_to_tail(matched_type, matched["id"])
+        else:
+            # 表格未填对接销售 -> 按内容分类(软广->个人队列, 硬广->企业队列) FIFO 轮询
+            if not req_type:
+                skipped.append(
+                    {
+                        "row_code": code,
+                        "reason": f"未填写对接销售，且内容分类「{content_category or '空'}」不是软广或硬广，无法选择人员队列",
+                    }
+                )
+                continue
+
+            queue = work_queues.get(req_type) or []
+            for oid in list(queue):
+                if allowed_set is not None and oid not in allowed_set:
+                    continue
+                plat_map = owner_plat_accs.get(oid, {})
+                if any(plat_map.get(pk) for pk in needed_platforms):
+                    chosen_owner = owner_by_id.get(oid)
+                    break
+
+            if not chosen_owner:
+                type_label = "个人" if req_type == "personal" else "企业"
+                cat_label = "软广" if req_type == "personal" else "硬广"
+                skipped.append(
+                    {
+                        "row_code": code,
+                        "reason": f"{cat_label}对应的「{type_label}」人员队列在待发平台暂无可用有效账号",
+                    }
+                )
+                continue
+
+            assign_source = f"fifo_{req_type}"
+            _promote_then_move_to_tail(req_type, chosen_owner["id"])
+
+        # 3) 使用选定归属人在待发平台上的全部有效账号生成任务
+        plat_map = owner_plat_accs.get(chosen_owner["id"], {})
+        for pkey in needed_platforms:
+            pcfg = SUPPORTED_PLATFORMS[pkey]
+            accs = plat_map.get(pkey) or []
+            if not accs:
+                skipped.append(
+                    {
+                        "row_code": code,
+                        "platform": pkey,
+                        "reason": f"「{chosen_owner['name']}」暂无可用的{pcfg['name']}有效账号",
+                    }
+                )
+                continue
+            for acc in accs:
+                items.append(
+                    {
+                        "row_code": code,
+                        "content_hash": row.get("content_hash") or "",
+                        "title": title,
+                        "content": content,
+                        "topics_raw": topics_raw,
+                        "content_category": content_category,
+                        "tags": parse_topics(topics_raw),
+                        "images": img_urls,
+                        "image_count": len(img_urls),
+                        "platform": pkey,
+                        "platform_name": pcfg["name"],
+                        "publish_mode": pcfg["mode"],
+                        "account_id": acc["id"],
+                        "account_name": acc["name"],
+                        "account_file": acc["filePath"],
+                        "owner_id": chosen_owner["id"],
+                        "owner_name": chosen_owner["name"],
+                        "owner_type": chosen_owner.get("owner_type") or "personal",
+                        "assign_source": assign_source,
+                    }
+                )
+
+    account_counts: dict[str, int] = {}
+    seen_acc_per_plat: dict[str, set[int]] = {}
+    for it in items:
+        seen_acc_per_plat.setdefault(it["platform"], set()).add(it["account_id"])
+    for pkey in valid_platforms:
+        account_counts[pkey] = len(seen_acc_per_plat.get(pkey, set()))
+
+    return {
+        "dispatch_mode": "auto_fifo",
+        "strategy": "auto_fifo",
+        "selected_platforms": valid_platforms,
+        "account_counts": account_counts,
+        "row_count": len(target_rows),
+        "task_count": len(items),
+        "skipped_count": len(skipped),
+        "items": items,
+        "skipped": skipped,
+        "current_queues": _format_queues_view(initial_queues, owner_by_id),
+        "next_queues": _format_queues_view(work_queues, owner_by_id),
+        "_next_queue_ids": work_queues,
+    }
+
+
 def _build_plan_items(
     conn: sqlite3.Connection,
     sheet_url: str,
@@ -929,13 +1454,31 @@ def _build_plan_items(
     strategy: str = "broadcast",
     skip_published: bool = False,
     max_rows: int = 0,
+    dispatch_mode: str = "manual",
+    allowed_owner_ids: list[int] | None = None,
 ) -> dict[str, Any]:
-    """生成待发布任务矩阵（默认策略 B: broadcast 全量广播；可选策略 A: round_robin 轮询）。"""
+    """生成待发布任务矩阵：
+    - dispatch_mode='auto_fifo': 软广个人队列 / 硬广企业队列 + 指定对接销售提队首后移队尾 + 只补未发布平台
+    - dispatch_mode='manual': 手动勾选账号（策略 B 全量广播 / 策略 A 轮询均分）
+    """
     valid_platforms = [p for p in selected_platforms if p in SUPPORTED_PLATFORMS]
     if not valid_platforms:
         raise ValueError("请至少选择一个目标平台")
 
     all_accounts_by_plat = _list_platform_accounts(conn)
+
+    if dispatch_mode == "auto_fifo":
+        return _build_auto_fifo_plan(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            valid_platforms=valid_platforms,
+            all_accounts_by_plat=all_accounts_by_plat,
+            skip_published=skip_published,
+            max_rows=max_rows,
+            allowed_owner_ids=allowed_owner_ids,
+        )
+
     selected_id_set = {int(aid) for aid in (selected_account_ids or [])}
 
     platform_accounts: dict[str, list[dict[str, Any]]] = {}
@@ -952,15 +1495,16 @@ def _build_plan_items(
     if not platform_accounts:
         raise ValueError("所选平台没有可用的已登录账号，请先在账号管理中登录")
 
-    # 读取本地已成功记录用于防重
+    # 读取本地已「正式发布」成功记录用于防重（排除 dry_run=1 演练记录）
     done_pairs: set[tuple[str, str, int]] = set()
     done_code_plat: set[tuple[str, str]] = set()
     if skip_published:
         for r in conn.execute(
             """
-            SELECT row_code, platform, account_id
-            FROM tencent_batch_tasks
-            WHERE sheet_url = ? AND status = 'success'
+            SELECT t.row_code, t.platform, t.account_id
+            FROM tencent_batch_tasks t
+            JOIN tencent_batch_runs r ON r.id = t.run_id
+            WHERE t.sheet_url = ? AND t.status = 'success' AND r.dry_run = 0
             """,
             (sheet_url,),
         ).fetchall():
@@ -980,6 +1524,7 @@ def _build_plan_items(
         title = str(row.get("title") or "").strip()
         content = str(row.get("content") or "").strip()
         topics_raw = str(row.get("topics_raw") or "").strip()
+        content_category = str(row.get("content_category") or "").strip()
         images = row.get("images") or []
         img_urls = [
             (img["url"] if isinstance(img, dict) else str(img))
@@ -1019,13 +1564,16 @@ def _build_plan_items(
                 chosen_accs = accs
 
             for acc in chosen_accs:
-                if skip_published and (code, pkey, acc["id"]) in done_pairs:
+                if skip_published and (
+                    (code, pkey, acc["id"]) in done_pairs
+                    or bool((sheet_pub.get(pkey) or {}).get("url"))
+                ):
                     skipped.append(
                         {
                             "row_code": code,
                             "platform": pkey,
                             "account_name": acc["name"],
-                            "reason": "该账号已发布过此条内容",
+                            "reason": "该平台/账号已发布过此条内容",
                         }
                     )
                     continue
@@ -1036,6 +1584,7 @@ def _build_plan_items(
                         "title": title,
                         "content": content,
                         "topics_raw": topics_raw,
+                        "content_category": content_category,
                         "tags": parse_topics(topics_raw),
                         "images": img_urls,
                         "image_count": len(img_urls),
@@ -1045,10 +1594,15 @@ def _build_plan_items(
                         "account_id": acc["id"],
                         "account_name": acc["name"],
                         "account_file": acc["filePath"],
+                        "owner_id": acc.get("owner_id"),
+                        "owner_name": acc.get("owner_name") or "",
+                        "owner_type": acc.get("owner_type") or "",
+                        "assign_source": "manual",
                     }
                 )
 
     return {
+        "dispatch_mode": "manual",
         "strategy": strategy,
         "selected_platforms": list(platform_accounts.keys()),
         "account_counts": {k: len(v) for k, v in platform_accounts.items()},
@@ -1070,6 +1624,8 @@ def get_config():
         sheet_url = _get_saved_sheet_url(conn)
         accounts_by_platform = _list_platform_accounts(conn)
         owners, unbound_count = _list_owners_summary(conn, accounts_by_platform)
+        owner_by_id = {o["id"]: o for o in owners}
+        fifo_queues = _format_queues_view(_load_fifo_queues(conn, owners), owner_by_id)
         active = conn.execute(
             "SELECT id, status FROM tencent_batch_runs WHERE status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
@@ -1080,6 +1636,13 @@ def get_config():
             "accounts_by_platform": accounts_by_platform,
             "owners": owners,
             "unbound_count": unbound_count,
+            "fifo_queues": fifo_queues,
+            "auto_writeback_daemon": {
+                "enabled": True,
+                "interval_seconds": _AUTO_WRITEBACK_POLL_SECONDS,
+                "paused_auth": _auto_wb_paused_auth,
+                "last_message": _auto_wb_last_msg,
+            },
             "active_run_id": active["id"] if active else None,
         }
     )
@@ -1102,13 +1665,15 @@ def load_sheet():
     with _connect() as conn:
         _save_sheet_url(conn, clean_url)
         _sync_publish_urls_from_details(conn)
-        # 附加本地历史发布状态，方便界面标记哪些行已发过
+        # 附加本地历史「正式发布」成功状态（排除 dry_run=1 演练记录）
         hist_rows = conn.execute(
             """
-            SELECT row_code, platform, account_name, publish_url, writeback_status, finished_at
-            FROM tencent_batch_tasks
-            WHERE sheet_url = ? AND status = 'success'
-            ORDER BY finished_at DESC
+            SELECT t.row_code, t.platform, t.account_name, t.publish_url,
+                   t.writeback_status, t.finished_at
+            FROM tencent_batch_tasks t
+            JOIN tencent_batch_runs r ON r.id = t.run_id
+            WHERE t.sheet_url = ? AND t.status = 'success' AND r.dry_run = 0
+            ORDER BY t.finished_at DESC
             """,
             (clean_url,),
         ).fetchall()
@@ -1153,6 +1718,10 @@ def preview_plan():
         if not isinstance(rows, list) or not rows:
             snap = load_sheet_snapshot(clean_url)
             rows = parse_content_rows(snap)["rows"]
+        dispatch_mode = data.get("dispatch_mode") or "auto_fifo"
+        if dispatch_mode not in ("auto_fifo", "manual"):
+            dispatch_mode = "auto_fifo"
+        default_skip = dispatch_mode == "auto_fifo"
         with _connect() as conn:
             plan = _build_plan_items(
                 conn=conn,
@@ -1161,9 +1730,12 @@ def preview_plan():
                 selected_platforms=data.get("platforms") or [],
                 selected_account_ids=data.get("account_ids") or [],
                 strategy=data.get("strategy") or "broadcast",
-                skip_published=bool(data.get("skip_published", False)),
+                skip_published=bool(data.get("skip_published", default_skip)),
                 max_rows=int(data.get("max_rows") or 0),
+                dispatch_mode=dispatch_mode,
+                allowed_owner_ids=data.get("allowed_owner_ids") or None,
             )
+        plan.pop("_next_queue_ids", None)
         return _ok(plan)
     except (TencentSheetError, ValueError) as exc:
         return _err(str(exc), 400)
@@ -1182,6 +1754,9 @@ def start_run():
             rows = parsed["rows"]
             sheet_title = parsed["sheet"]["title"]
 
+        dispatch_mode = data.get("dispatch_mode") or "auto_fifo"
+        if dispatch_mode not in ("auto_fifo", "manual"):
+            dispatch_mode = "auto_fifo"
         strategy = data.get("strategy") or "broadcast"
         if strategy not in ("broadcast", "round_robin"):
             strategy = "broadcast"
@@ -1191,6 +1766,7 @@ def start_run():
         dry_run = bool(data.get("dry_run", True))
         auto_writeback = bool(data.get("auto_writeback", True))
         interval_seconds = max(0, min(600, int(data.get("interval_seconds", 5))))
+        default_skip = dispatch_mode == "auto_fifo"
 
         with _state_lock:
             with _connect() as conn:
@@ -1207,27 +1783,33 @@ def start_run():
                     selected_platforms=data.get("platforms") or [],
                     selected_account_ids=data.get("account_ids") or [],
                     strategy=strategy,
-                    skip_published=bool(data.get("skip_published", False)),
+                    skip_published=bool(data.get("skip_published", default_skip)),
                     max_rows=int(data.get("max_rows") or 0),
+                    dispatch_mode=dispatch_mode,
+                    allowed_owner_ids=data.get("allowed_owner_ids") or None,
                 )
                 if not plan["items"]:
-                    return _err("没有可执行的发布任务（可能已全部跳过或缺少配图）", 400)
+                    reason_hint = ""
+                    if plan.get("skipped"):
+                        reason_hint = f"（例如：{plan['skipped'][0].get('reason', '')}）"
+                    return _err(f"没有可执行的发布任务{reason_hint}", 400)
 
                 run_id = str(uuid.uuid4())
                 now = datetime.now().isoformat()
                 conn.execute(
                     """
                     INSERT INTO tencent_batch_runs
-                        (id, sheet_url, sheet_title, strategy, html_layout, dry_run,
+                        (id, sheet_url, sheet_title, dispatch_mode, strategy, html_layout, dry_run,
                          auto_writeback, interval_seconds, status, total_tasks,
                          skipped_count, message, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, '已入队等待执行', ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, '已入队等待执行', ?)
                     """,
                     (
                         run_id,
                         clean_url,
                         sheet_title,
-                        strategy,
+                        dispatch_mode,
+                        "auto_fifo" if dispatch_mode == "auto_fifo" else strategy,
                         html_layout,
                         1 if dry_run else 0,
                         1 if auto_writeback else 0,
@@ -1243,8 +1825,9 @@ def start_run():
                         INSERT INTO tencent_batch_tasks
                             (id, run_id, sheet_url, row_code, content_hash, title, content,
                              topics_raw, images_json, platform, account_id, account_name,
-                             account_file, status, writeback_status, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'none', ?)
+                             account_file, owner_id, owner_name, owner_type,
+                             content_category, assign_source, status, writeback_status, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'none', ?)
                         """,
                         (
                             str(uuid.uuid4()),
@@ -1260,9 +1843,17 @@ def start_run():
                             item["account_id"],
                             item["account_name"],
                             item["account_file"],
+                            item.get("owner_id"),
+                            item.get("owner_name") or "",
+                            item.get("owner_type") or "",
+                            item.get("content_category") or "",
+                            item.get("assign_source") or "",
                             now,
                         ),
                     )
+                # 仅正式发布模式下持久化推进 FIFO 队列顺序（演练模式不消耗队列位置）
+                if dispatch_mode == "auto_fifo" and not dry_run and plan.get("_next_queue_ids"):
+                    _save_fifo_queues(conn, plan["_next_queue_ids"])
                 _save_sheet_url(conn, clean_url)
                 conn.commit()
 
@@ -1375,12 +1966,15 @@ def retry_failed_tasks(run_id: str):
 
 @tencent_batch_bp.get("/auth/status")
 def auth_status():
+    global _auto_wb_paused_auth
     raw_url = request.args.get("sheet_url") or ""
     if not raw_url:
         with _connect() as conn:
             raw_url = _get_saved_sheet_url(conn)
     try:
         res = check_auth(raw_url)
+        if res.get("logged_in"):
+            _auto_wb_paused_auth = False
         return _ok(res)
     except TencentSheetError as exc:
         return _err(str(exc), 400)
@@ -1391,6 +1985,7 @@ def auth_status():
 
 @tencent_batch_bp.post("/auth/login")
 def auth_login():
+    global _auto_wb_paused_auth
     data = request.get_json(silent=True) or {}
     raw_url = data.get("sheet_url") or ""
     if not raw_url:
@@ -1402,8 +1997,11 @@ def auth_login():
         return _err(str(exc), 400)
 
     def _bg_login():
+        global _auto_wb_paused_auth
         try:
-            open_login_window(clean_url)
+            res = open_login_window(clean_url)
+            if res.get("logged_in"):
+                _auto_wb_paused_auth = False
         except Exception as exc:
             logger.warning("[tencent_batch] 登录窗口结束/异常: %s", exc)
 

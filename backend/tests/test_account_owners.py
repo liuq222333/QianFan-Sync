@@ -67,14 +67,28 @@ def test_owner_crud_and_exclusive_binding(tmp_path, monkeypatch):
     app, db_file = _make_test_app(tmp_path, monkeypatch)
     client = app.test_client()
 
-    # 1. 创建两位人员
-    r1 = client.post("/api/owners", json={"name": "张三", "remark": "华东运营"})
+    # 1. 创建两位人员（含个人/企业属性与非法属性校验）
+    r1 = client.post("/api/owners", json={"name": "张三", "owner_type": "personal", "remark": "华东运营"})
     assert r1.status_code == 200
+    assert r1.get_json()["data"]["owner_type"] == "personal"
     zhang_id = r1.get_json()["data"]["id"]
 
-    r2 = client.post("/api/owners", json={"name": "李四", "remark": "测试组"})
+    r2 = client.post("/api/owners", json={"name": "星辰传媒", "owner_type": "enterprise", "remark": "MCN企业主体"})
     assert r2.status_code == 200
+    assert r2.get_json()["data"]["owner_type"] == "enterprise"
     li_id = r2.get_json()["data"]["id"]
+
+    # 非法属性应拒绝
+    r_bad = client.post("/api/owners", json={"name": "非法", "owner_type": "unknown"})
+    assert r_bad.status_code == 400
+
+    # 修改人员属性（个人 -> 企业 -> 个人）
+    ru = client.put(f"/api/owners/{zhang_id}", json={"name": "张三", "owner_type": "enterprise", "remark": "华东运营"})
+    assert ru.status_code == 200
+    assert ru.get_json()["data"]["owner_type"] == "enterprise"
+    ru2 = client.put(f"/api/owners/{zhang_id}", json={"name": "张三", "owner_type": "personal", "remark": "华东运营"})
+    assert ru2.status_code == 200
+    assert ru2.get_json()["data"]["owner_type"] == "personal"
 
     # 重名应拒绝
     r_dup = client.post("/api/owners", json={"name": "张三"})
@@ -100,15 +114,17 @@ def test_owner_crud_and_exclusive_binding(tmp_path, monkeypatch):
     assert next(o for o in info2["owners"] if o["id"] == zhang_id)["account_count"] == 2
     assert next(o for o in info2["owners"] if o["id"] == li_id)["account_count"] == 1
 
-    # 4. 校验 /api/tencent-batch/config 联动返回 owner_id / owner_name 和 owners 统计
+    # 4. 校验 /api/tencent-batch/config 联动返回 owner_id / owner_name / owner_type 和 owners 统计
     cfg = client.get("/api/tencent-batch/config").get_json()["data"]
     assert cfg["unbound_count"] == 1
     dy_acc = cfg["accounts_by_platform"]["douyin"][0]
     assert dy_acc["owner_id"] == zhang_id
     assert dy_acc["owner_name"] == "张三"
+    assert dy_acc["owner_type"] == "personal"
     zh_acc = cfg["accounts_by_platform"]["zhihu"][0]
     assert zh_acc["owner_id"] == li_id
-    assert zh_acc["owner_name"] == "李四"
+    assert zh_acc["owner_name"] == "星辰传媒"
+    assert zh_acc["owner_type"] == "enterprise"
 
     # 5. 删除人员：仅解绑账号，不删除 user_info
     rd = client.delete(f"/api/owners/{zhang_id}")

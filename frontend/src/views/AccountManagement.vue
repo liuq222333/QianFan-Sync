@@ -95,6 +95,17 @@
             <span>人员列表 ({{ filteredOwners.length }})</span>
           </div>
 
+          <div class="owner-type-filter">
+            <button
+              v-for="opt in ownerTypeFilterOptions"
+              :key="opt.value"
+              :class="['owner-type-pill', { active: ownerTypeFilter === opt.value }]"
+              @click="ownerTypeFilter = opt.value"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+
           <div class="owner-list">
             <div
               v-for="owner in filteredOwners"
@@ -106,7 +117,12 @@
                 {{ (owner.name || '?').slice(0, 1) }}
               </span>
               <span class="owner-item-info">
-                <span class="owner-item-name" :title="owner.name">{{ owner.name }}</span>
+                <span class="owner-name-line">
+                  <span class="owner-item-name" :title="owner.name">{{ owner.name }}</span>
+                  <span :class="['owner-type-badge', owner.owner_type === 'enterprise' ? 'is-enterprise' : 'is-personal']">
+                    {{ ownerTypeLabel(owner.owner_type) }}
+                  </span>
+                </span>
                 <span v-if="owner.remark" class="owner-item-remark" :title="owner.remark">{{ owner.remark }}</span>
               </span>
               <span class="owner-item-meta">
@@ -146,6 +162,13 @@
             <div class="owner-context-text">
               <div class="owner-context-title">
                 <strong>{{ currentSelectedOwner.name }}</strong>
+                <el-tag
+                  size="small"
+                  :type="currentSelectedOwner.owner_type === 'enterprise' ? 'warning' : 'success'"
+                  effect="light"
+                >
+                  {{ ownerTypeLabel(currentSelectedOwner.owner_type) }}
+                </el-tag>
                 <el-tag size="small" effect="plain">
                   已绑定 {{ ownerScopedAccounts.length }} 个账号
                 </el-tag>
@@ -351,12 +374,15 @@
             <el-option
               v-for="o in accountStore.owners"
               :key="o.id"
-              :label="o.name"
+              :label="`${o.name}（${ownerTypeLabel(o.owner_type)}）`"
               :value="o.id"
             >
               <span class="owner-opt-row">
                 <span class="owner-dot" :style="{ background: o.color || '#6366f1' }"></span>
                 <span>{{ o.name }}</span>
+                <span :class="['owner-type-badge', o.owner_type === 'enterprise' ? 'is-enterprise' : 'is-personal']">
+                  {{ ownerTypeLabel(o.owner_type) }}
+                </span>
                 <span v-if="o.remark" class="owner-opt-remark">{{ o.remark }}</span>
               </span>
             </el-option>
@@ -509,11 +535,17 @@
         <el-form-item label="姓名/花名" required>
           <el-input
             v-model="ownerForm.name"
-            placeholder="例如：张三、运营二姐、测试IP1"
+            placeholder="例如：张三、运营二姐、测试公司"
             maxlength="40"
             show-word-limit
             @keyup.enter="submitOwnerForm"
           />
+        </el-form-item>
+        <el-form-item label="归属属性" required>
+          <el-radio-group v-model="ownerForm.owner_type">
+            <el-radio-button value="personal">个人</el-radio-button>
+            <el-radio-button value="enterprise">企业</el-radio-button>
+          </el-radio-group>
         </el-form-item>
         <el-form-item label="备注">
           <el-input
@@ -618,7 +650,7 @@
           <el-option
             v-for="o in accountStore.owners"
             :key="o.id"
-            :label="o.name"
+            :label="`[${ownerTypeLabel(o.owner_type)}] ${o.name}`"
             :value="o.id"
           />
         </el-select>
@@ -1031,6 +1063,13 @@ async function handleRemoveAccountTag(account, tag) {
 // ========== 账号拥有者（人员）侧边栏与绑定 ==========
 const ownerSidebarCollapsed = ref(false)
 const ownerSearchKeyword = ref('')
+const ownerTypeFilter = ref('all') // 'all' | 'personal' | 'enterprise'
+const ownerTypeFilterOptions = [
+  { label: '全部', value: 'all' },
+  { label: '个人', value: 'personal' },
+  { label: '企业', value: 'enterprise' }
+]
+const ownerTypeLabel = (t) => (t === 'enterprise' ? '企业' : '个人')
 // 'all' | 'unbound' | number(ownerId)
 const activeOwnerFilter = ref('all')
 const ownerColorPalette = ['#6366f1', '#06b6d4', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#ef4444', '#14b8a6']
@@ -1057,10 +1096,18 @@ const selectOwnerFilter = (val) => {
 
 const filteredOwners = computed(() => {
   const kw = ownerSearchKeyword.value.trim().toLowerCase()
-  if (!kw) return accountStore.owners
-  return accountStore.owners.filter(
-    (o) => (o.name || '').toLowerCase().includes(kw) || (o.remark || '').toLowerCase().includes(kw)
-  )
+  return accountStore.owners.filter((o) => {
+    const oType = o.owner_type || 'personal'
+    if (ownerTypeFilter.value !== 'all' && oType !== ownerTypeFilter.value) {
+      return false
+    }
+    if (!kw) return true
+    return (
+      (o.name || '').toLowerCase().includes(kw) ||
+      (o.remark || '').toLowerCase().includes(kw) ||
+      ownerTypeLabel(oType).includes(kw)
+    )
+  })
 })
 
 const currentSelectedOwner = computed(() => {
@@ -1099,12 +1146,13 @@ const ownerScopedAccounts = computed(() => {
 const ownerDialogVisible = ref(false)
 const ownerDialogMode = ref('create')
 const ownerSubmitting = ref(false)
-const ownerForm = reactive({ id: null, name: '', remark: '', color: '#6366f1' })
+const ownerForm = reactive({ id: null, name: '', owner_type: 'personal', remark: '', color: '#6366f1' })
 
 const openCreateOwnerDialog = () => {
   ownerDialogMode.value = 'create'
   ownerForm.id = null
   ownerForm.name = ''
+  ownerForm.owner_type = ownerTypeFilter.value === 'enterprise' ? 'enterprise' : 'personal'
   ownerForm.remark = ''
   ownerForm.color = ownerColorPalette[accountStore.owners.length % ownerColorPalette.length]
   ownerDialogVisible.value = true
@@ -1114,6 +1162,7 @@ const openEditOwnerDialog = (owner) => {
   ownerDialogMode.value = 'edit'
   ownerForm.id = owner.id
   ownerForm.name = owner.name || ''
+  ownerForm.owner_type = owner.owner_type || 'personal'
   ownerForm.remark = owner.remark || ''
   ownerForm.color = owner.color || '#6366f1'
   ownerDialogVisible.value = true
@@ -1130,6 +1179,7 @@ const submitOwnerForm = async () => {
     if (ownerDialogMode.value === 'create') {
       const res = await accountApi.createOwner({
         name,
+        owner_type: ownerForm.owner_type,
         remark: ownerForm.remark.trim(),
         color: ownerForm.color
       })
@@ -1138,10 +1188,11 @@ const submitOwnerForm = async () => {
       if (createdId) {
         activeOwnerFilter.value = createdId
       }
-      ElMessage.success(`已新建人员「${name}」`)
+      ElMessage.success(`已新建${ownerTypeLabel(ownerForm.owner_type)}归属人「${name}」`)
     } else {
       await accountApi.updateOwner(ownerForm.id, {
         name,
+        owner_type: ownerForm.owner_type,
         remark: ownerForm.remark.trim(),
         color: ownerForm.color
       })
@@ -3430,6 +3481,62 @@ const submitAccountForm = () => {
   font-size: 11px;
   color: $text-muted;
   letter-spacing: 0.3px;
+}
+
+.owner-type-filter {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.owner-type-pill {
+  border: 1px solid rgba($overlay-rgb, 0.12);
+  background: transparent;
+  color: $text-secondary;
+  border-radius: 6px;
+  padding: 3px 0;
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+
+  &:hover {
+    color: $text-primary;
+    background: rgba($overlay-rgb, 0.06);
+  }
+
+  &.active {
+    background: rgba($brand-start, 0.16);
+    border-color: rgba($brand-start, 0.4);
+    color: $brand-start;
+    font-weight: 600;
+  }
+}
+
+.owner-name-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.owner-type-badge {
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  font-weight: 500;
+
+  &.is-personal {
+    background: rgba(16, 185, 129, 0.14);
+    color: #059669;
+  }
+
+  &.is-enterprise {
+    background: rgba(245, 158, 11, 0.16);
+    color: #d97706;
+  }
 }
 
 .owner-item {

@@ -18,6 +18,14 @@
       </div>
     </header>
 
+    <el-alert
+      v-if="autoWritebackDaemon.paused_auth"
+      type="warning"
+      show-icon
+      :closable="false"
+      title="后台自动补写腾讯文档已暂停：腾讯文档登录态已过期，请点击右上角「登录腾讯文档」重新登录后自动恢复补写。"
+    />
+
     <!-- ========== Tab 1: 发布计划 ========== -->
     <template v-if="activeTab === 'plan'">
       <!-- 1. 腾讯文档链接区 -->
@@ -41,99 +49,183 @@
         </div>
       </section>
 
-      <!-- 2. 平台与账号自动联动 + 发布选项 -->
+      <!-- 2. 平台与人员队列 + 发布选项 -->
       <div class="tb-grid">
         <section class="tb-card">
           <div class="tb-bar">
-            <h2>2. 选择发布平台与账号 <small>已选 {{ selectedAccountIds.length }} 个账号</small></h2>
+            <h2>
+              2. 选择平台与归属调度
+              <small v-if="dispatchMode === 'manual'">已选 {{ selectedAccountIds.length }} 个账号</small>
+              <small v-else>已选 {{ selectedPlatforms.length }} 个平台</small>
+            </h2>
             <div class="tb-bar-right">
-              <el-button link type="primary" @click="refreshConfig">刷新账号</el-button>
-              <router-link class="tb-link" to="/account-management">去登录账号</router-link>
+              <el-radio-group v-model="dispatchMode" size="small" @change="onDispatchModeChange">
+                <el-radio-button value="auto_fifo">自动归属 + FIFO队列</el-radio-button>
+                <el-radio-button value="manual">手动选人 / 账号</el-radio-button>
+              </el-radio-group>
+              <el-button link type="primary" @click="refreshConfig">刷新</el-button>
+              <router-link class="tb-link" to="/account-management">管理账号</router-link>
             </div>
           </div>
-          <p class="tb-hint">可先按人员筛选，勾选平台后将自动选中当前人员在该平台下所有「已登录有效」的账号（也可逐个微调）。</p>
 
-          <!-- 按人员筛选联动栏 -->
-          <div class="tb-owner-filter" v-if="owners.length || unboundCount > 0">
-            <span class="tb-owner-filter-label">按人员筛选：</span>
-            <el-select
-              v-model="selectedOwnerFilter"
-              size="small"
-              style="width: 240px"
-              @change="onOwnerFilterChange"
-            >
-              <el-option label="全部人员" value="all" />
-              <el-option
-                v-for="o in owners"
-                :key="o.id"
-                :label="`${o.name}（有效 ${o.valid_count} / 共 ${o.account_count}）`"
-                :value="o.id"
-              />
-              <el-option
-                v-if="unboundCount > 0"
-                :label="`未绑定账号（${unboundCount}）`"
-                value="unbound"
-              />
-            </el-select>
-            <el-button
-              v-if="selectedOwnerFilter !== 'all'"
-              link
-              type="primary"
-              size="small"
-              @click="selectAllForCurrentOwner"
-            >
-              一键全选此人有效账号
-            </el-button>
-          </div>
+          <!-- 模式一：自动按表归属 + 双 FIFO 队列 -->
+          <template v-if="dispatchMode === 'auto_fifo'">
+            <p class="tb-hint">
+              规则：表格已填「对接销售」→ 系统按名查找此人并强行提队首，完成后移队尾；未填 → <strong>软广</strong>走个人 FIFO 队列、<strong>硬广</strong>走企业 FIFO 队列轮流发送。
+            </p>
 
-          <div class="tb-platform-list">
-            <div
-              v-for="plat in platforms"
-              :key="plat.key"
-              class="tb-platform-item"
-              :class="{ active: selectedPlatforms.includes(plat.key) }"
-            >
-              <div class="tb-platform-head">
-                <el-checkbox
-                  :model-value="selectedPlatforms.includes(plat.key)"
-                  @change="(checked) => togglePlatform(plat.key, checked)"
-                >
-                  <span class="tb-plat-name">
-                    <img v-if="platformLogos[plat.key]" :src="platformLogos[plat.key]" alt="" class="tb-plat-logo" />
-                    <strong>{{ plat.name }}</strong>
-                    <el-tag size="small" effect="plain">{{ plat.mode === 'image' ? '图集' : '文章HTML' }}</el-tag>
-                  </span>
-                </el-checkbox>
-                <span class="tb-acc-stat">
-                  有效 {{ validAccountsOf(plat.key).length }} / 共 {{ accountsOf(plat.key).length }}
-                </span>
-              </div>
-
-              <div v-if="accountsOf(plat.key).length" class="tb-acc-chips">
-                <el-checkbox-group v-model="selectedAccountIds" @change="onAccountCheckChange(plat.key)">
-                  <el-checkbox
-                    v-for="acc in accountsOf(plat.key)"
-                    :key="acc.id"
-                    :value="acc.id"
-                    :disabled="!acc.valid"
-                    border
+            <div class="tb-fifo-panel">
+              <div class="tb-fifo-box">
+                <div class="tb-fifo-title">
+                  <el-tag size="small" type="success">软广 → 个人 FIFO 队列</el-tag>
+                  <span>{{ fifoQueues.personal.length }} 人</span>
+                </div>
+                <div v-if="fifoQueues.personal.length" class="tb-fifo-items">
+                  <el-tag
+                    v-for="(o, idx) in fifoQueues.personal"
+                    :key="o.id"
                     size="small"
+                    :type="o.valid_count > 0 ? '' : 'info'"
+                    effect="plain"
                   >
-                    {{ acc.name }}
-                    <span
-                      v-if="acc.owner_name && selectedOwnerFilter === 'all'"
-                      class="tb-acc-owner"
-                      :style="{ color: acc.owner_color || '#6366f1' }"
-                    >[{{ acc.owner_name }}]</span>
-                    <span v-if="!acc.valid" class="tb-expired">(失效)</span>
-                  </el-checkbox>
-                </el-checkbox-group>
+                    {{ idx + 1 }}. {{ o.name }} ({{ o.valid_count }}有效)
+                  </el-tag>
+                </div>
+                <div v-else class="tb-no-acc">暂无个人归属人，请先在账号管理创建</div>
               </div>
-              <div v-else class="tb-no-acc">
-                {{ selectedOwnerFilter === 'all' ? '暂无已添加账号' : '当前筛选人员在此平台暂无账号' }}
+
+              <div class="tb-fifo-box">
+                <div class="tb-fifo-title">
+                  <el-tag size="small" type="warning">硬广 → 企业 FIFO 队列</el-tag>
+                  <span>{{ fifoQueues.enterprise.length }} 人</span>
+                </div>
+                <div v-if="fifoQueues.enterprise.length" class="tb-fifo-items">
+                  <el-tag
+                    v-for="(o, idx) in fifoQueues.enterprise"
+                    :key="o.id"
+                    size="small"
+                    :type="o.valid_count > 0 ? 'warning' : 'info'"
+                    effect="plain"
+                  >
+                    {{ idx + 1 }}. {{ o.name }} ({{ o.valid_count }}有效)
+                  </el-tag>
+                </div>
+                <div v-else class="tb-no-acc">暂无企业归属人，硬广行将被跳过</div>
               </div>
             </div>
-          </div>
+
+            <div class="tb-platform-list">
+              <div
+                v-for="plat in platforms"
+                :key="plat.key"
+                class="tb-platform-item"
+                :class="{ active: selectedPlatforms.includes(plat.key) }"
+              >
+                <div class="tb-platform-head" style="margin-bottom: 0">
+                  <el-checkbox
+                    :model-value="selectedPlatforms.includes(plat.key)"
+                    @change="(checked) => togglePlatformOnly(plat.key, checked)"
+                  >
+                    <span class="tb-plat-name">
+                      <img v-if="platformLogos[plat.key]" :src="platformLogos[plat.key]" alt="" class="tb-plat-logo" />
+                      <strong>{{ plat.name }}</strong>
+                      <el-tag size="small" effect="plain">{{ plat.mode === 'image' ? '图集' : '文章HTML' }}</el-tag>
+                    </span>
+                  </el-checkbox>
+                  <span class="tb-acc-stat">
+                    已绑定有效账号 {{ boundValidCountOf(plat.key) }} 个
+                  </span>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- 模式二：手动选人 / 账号（保留原有功能便于单人测试） -->
+          <template v-else>
+            <p class="tb-hint">可先按人员筛选，勾选平台后将自动选中当前人员在该平台下所有「已登录有效」的账号（也可逐个微调）。</p>
+
+            <!-- 按人员筛选联动栏 -->
+            <div class="tb-owner-filter" v-if="owners.length || unboundCount > 0">
+              <span class="tb-owner-filter-label">按人员筛选：</span>
+              <el-select
+                v-model="selectedOwnerFilter"
+                size="small"
+                style="width: 260px"
+                @change="onOwnerFilterChange"
+              >
+                <el-option label="全部人员" value="all" />
+                <el-option
+                  v-for="o in owners"
+                  :key="o.id"
+                  :label="`[${o.owner_type === 'enterprise' ? '企业' : '个人'}] ${o.name}（有效 ${o.valid_count} / 共 ${o.account_count}）`"
+                  :value="o.id"
+                />
+                <el-option
+                  v-if="unboundCount > 0"
+                  :label="`未绑定账号（${unboundCount}）`"
+                  value="unbound"
+                />
+              </el-select>
+              <el-button
+                v-if="selectedOwnerFilter !== 'all'"
+                link
+                type="primary"
+                size="small"
+                @click="selectAllForCurrentOwner"
+              >
+                一键全选此人有效账号
+              </el-button>
+            </div>
+
+            <div class="tb-platform-list">
+              <div
+                v-for="plat in platforms"
+                :key="plat.key"
+                class="tb-platform-item"
+                :class="{ active: selectedPlatforms.includes(plat.key) }"
+              >
+                <div class="tb-platform-head">
+                  <el-checkbox
+                    :model-value="selectedPlatforms.includes(plat.key)"
+                    @change="(checked) => togglePlatform(plat.key, checked)"
+                  >
+                    <span class="tb-plat-name">
+                      <img v-if="platformLogos[plat.key]" :src="platformLogos[plat.key]" alt="" class="tb-plat-logo" />
+                      <strong>{{ plat.name }}</strong>
+                      <el-tag size="small" effect="plain">{{ plat.mode === 'image' ? '图集' : '文章HTML' }}</el-tag>
+                    </span>
+                  </el-checkbox>
+                  <span class="tb-acc-stat">
+                    有效 {{ validAccountsOf(plat.key).length }} / 共 {{ accountsOf(plat.key).length }}
+                  </span>
+                </div>
+
+                <div v-if="accountsOf(plat.key).length" class="tb-acc-chips">
+                  <el-checkbox-group v-model="selectedAccountIds" @change="onAccountCheckChange(plat.key)">
+                    <el-checkbox
+                      v-for="acc in accountsOf(plat.key)"
+                      :key="acc.id"
+                      :value="acc.id"
+                      :disabled="!acc.valid"
+                      border
+                      size="small"
+                    >
+                      {{ acc.name }}
+                      <span
+                        v-if="acc.owner_name && selectedOwnerFilter === 'all'"
+                        class="tb-acc-owner"
+                        :style="{ color: acc.owner_color || '#6366f1' }"
+                      >[{{ acc.owner_type === 'enterprise' ? '企' : '个' }}·{{ acc.owner_name }}]</span>
+                      <span v-if="!acc.valid" class="tb-expired">(失效)</span>
+                    </el-checkbox>
+                  </el-checkbox-group>
+                </div>
+                <div v-else class="tb-no-acc">
+                  {{ selectedOwnerFilter === 'all' ? '暂无已添加账号' : '当前筛选人员在此平台暂无账号' }}
+                </div>
+              </div>
+            </div>
+          </template>
         </section>
 
         <section class="tb-card">
@@ -142,7 +234,7 @@
           </div>
 
           <el-form label-width="115px" size="default" class="tb-form">
-            <el-form-item label="账号分配策略">
+            <el-form-item v-if="dispatchMode === 'manual'" label="账号分配策略">
               <el-radio-group v-model="strategy">
                 <el-radio value="broadcast">策略 B：全量广播（所选平台全部选中账号都发）</el-radio>
                 <el-radio value="round_robin">策略 A：同平台轮询均分（每条每平台 1 个账号）</el-radio>
@@ -159,7 +251,7 @@
             <el-form-item label="运行模式">
               <el-switch
                 v-model="dryRun"
-                active-text="演练 / 存草稿（推荐先测）"
+                active-text="演练 / 存草稿（不推进正式队列）"
                 inactive-text="正式发布"
               />
             </el-form-item>
@@ -169,10 +261,10 @@
               <span class="tb-inline-tip">串行执行，避免多浏览器并发风控</span>
             </el-form-item>
 
-            <el-form-item label="防重与回写">
-              <el-checkbox v-model="skipPublished">跳过本地已发布成功项</el-checkbox>
+            <el-form-item label="补发与回写">
+              <el-checkbox v-model="skipPublished">仅补发未发布平台（跳过已发平台）</el-checkbox>
               <el-checkbox v-model="autoWriteback" :disabled="dryRun">
-                正式发布后自动回写账号到腾讯文档
+                自动回写对接销售 / 发布日期 / 账号，并后台自动补写发布链接
               </el-checkbox>
             </el-form-item>
           </el-form>
@@ -181,7 +273,10 @@
             <div class="tb-summary-nums">
               <div><strong>{{ selectedRows.length }}</strong><span>已选内容行</span></div>
               <div><strong>{{ selectedPlatforms.length }}</strong><span>已选平台</span></div>
-              <div><strong>{{ selectedAccountIds.length }}</strong><span>已选账号</span></div>
+              <div>
+                <strong>{{ dispatchMode === 'auto_fifo' ? (fifoQueues.personal.length + fifoQueues.enterprise.length) : selectedAccountIds.length }}</strong>
+                <span>{{ dispatchMode === 'auto_fifo' ? '队列人员数' : '已选账号' }}</span>
+              </div>
               <div><strong>{{ estimatedTaskCount }}</strong><span>预计任务数</span></div>
             </div>
             <div class="tb-submit-row">
@@ -224,8 +319,25 @@
           @selection-change="onRowsSelectionChange"
         >
           <el-table-column type="selection" width="48" />
-          <el-table-column label="编号" prop="code" width="100" />
-          <el-table-column label="封面标题" prop="title" min-width="180" show-overflow-tooltip />
+          <el-table-column label="编号" prop="code" width="95" />
+          <el-table-column label="分类 / 对接销售" width="135">
+            <template #default="{ row }">
+              <div class="tb-cat-sales">
+                <el-tag
+                  v-if="row.content_category"
+                  size="small"
+                  :type="row.content_category.includes('硬广') ? 'warning' : 'success'"
+                  effect="light"
+                >
+                  {{ row.content_category }}
+                </el-tag>
+                <el-tag v-else size="small" type="info" effect="plain">未分类</el-tag>
+                <span v-if="row.sales_owner" class="tb-sales-name">{{ row.sales_owner }}</span>
+                <span v-else class="tb-muted">待FIFO分配</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="封面标题" prop="title" min-width="170" show-overflow-tooltip />
           <el-table-column label="改写后文案" min-width="260">
             <template #default="{ row }">
               <div class="tb-content-preview">{{ row.content }}</div>
@@ -269,26 +381,45 @@
       </section>
 
       <!-- 分配预览弹窗 -->
-      <el-dialog v-model="previewVisible" title="待执行任务分配预览" width="760px">
+      <el-dialog v-model="previewVisible" title="待执行任务分配预览" width="880px">
         <div v-if="previewResult">
           <el-alert
             type="info"
             :closable="false"
-            :title="`策略：${previewResult.strategy === 'broadcast' ? '策略 B 全量广播' : '策略 A 轮询均分'} ｜ 涉及 ${previewResult.row_count} 行 ｜ 共 ${previewResult.task_count} 条发布任务 ｜ 跳过 ${previewResult.skipped_count} 条`"
+            :title="`模式：${previewModeLabel(previewResult)} ｜ 涉及 ${previewResult.row_count} 行 ｜ 共 ${previewResult.task_count} 条发布任务 ｜ 跳过 ${previewResult.skipped_count} 条`"
             style="margin-bottom: 12px"
           />
-          <el-table :data="previewResult.items" max-height="400" size="small" border>
-            <el-table-column label="编号" prop="row_code" width="95" />
-            <el-table-column label="平台" prop="platform_name" width="85" />
-            <el-table-column label="方式" width="75">
+          <el-table :data="previewResult.items" max-height="360" size="small" border>
+            <el-table-column label="编号" prop="row_code" width="90" />
+            <el-table-column label="分类" width="68">
               <template #default="{ row }">
-                <el-tag size="small" effect="plain">{{ row.publish_mode === 'image' ? '图集' : '文章' }}</el-tag>
+                <el-tag v-if="row.content_category" size="small" :type="row.content_category.includes('硬广') ? 'warning' : 'success'" effect="plain">
+                  {{ row.content_category }}
+                </el-tag>
+                <span v-else class="tb-muted">-</span>
               </template>
             </el-table-column>
-            <el-table-column label="发布账号" prop="account_name" width="140" show-overflow-tooltip />
-            <el-table-column label="标题" prop="title" min-width="180" show-overflow-tooltip />
-            <el-table-column label="配图" prop="image_count" width="65" />
+            <el-table-column label="对接销售 / 来源" width="150" show-overflow-tooltip>
+              <template #default="{ row }">
+                <strong>{{ row.owner_name || '未绑定' }}</strong>
+                <div class="tb-muted" style="font-size: 11px">{{ assignSourceLabel(row.assign_source) }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="平台" prop="platform_name" width="76" />
+            <el-table-column label="发布账号" prop="account_name" width="135" show-overflow-tooltip />
+            <el-table-column label="标题" prop="title" min-width="165" show-overflow-tooltip />
+            <el-table-column label="配图" prop="image_count" width="58" />
           </el-table>
+
+          <details v-if="previewResult.skipped && previewResult.skipped.length" class="tb-skipped-box">
+            <summary>已跳过项详情（{{ previewResult.skipped.length }} 条）</summary>
+            <ul>
+              <li v-for="(s, idx) in previewResult.skipped" :key="idx">
+                <strong>{{ s.row_code }}</strong>
+                <span v-if="s.platform"> [{{ s.platform }}]</span>：{{ s.reason }}
+              </li>
+            </ul>
+          </details>
         </div>
         <template #footer>
           <el-button @click="previewVisible = false">关闭</el-button>
@@ -316,9 +447,9 @@
             <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
           </el-table-column>
           <el-table-column label="文档" prop="sheet_title" min-width="150" show-overflow-tooltip />
-          <el-table-column label="策略 / 模式" width="150">
+          <el-table-column label="策略 / 模式" width="165">
             <template #default="{ row }">
-              {{ row.strategy === 'broadcast' ? '全量广播' : '轮询' }} ·
+              {{ row.strategy === 'auto_fifo' ? '自动FIFO' : (row.strategy === 'broadcast' ? '全量广播' : '轮询') }} ·
               <el-tag size="small" :type="row.dry_run ? 'warning' : 'success'">
                 {{ row.dry_run ? '演练' : '正式' }}
               </el-tag>
@@ -383,19 +514,24 @@
         />
 
         <el-table :data="currentTasks" max-height="460" size="small" border>
-          <el-table-column label="编号" prop="row_code" width="95" />
-          <el-table-column label="平台" prop="platform_name" width="80" />
-          <el-table-column label="账号" prop="account_name" width="130" show-overflow-tooltip />
+          <el-table-column label="编号" prop="row_code" width="90" />
+          <el-table-column label="对接销售" prop="owner_name" width="95" show-overflow-tooltip />
+          <el-table-column label="平台" prop="platform_name" width="76" />
+          <el-table-column label="账号" prop="account_name" width="125" show-overflow-tooltip />
           <el-table-column label="标题" prop="title" min-width="160" show-overflow-tooltip />
-          <el-table-column label="发布状态" width="95">
+          <el-table-column label="发布状态" width="100">
             <template #default="{ row }">
-              <el-tag size="small" :type="taskStatusTag(row.status)">{{ taskStatusLabel(row.status) }}</el-tag>
+              <el-tag size="small" :type="taskStatusTag(row.status)">
+                {{ taskStatusLabel(row.status, Boolean(currentRun?.dry_run)) }}
+              </el-tag>
             </template>
           </el-table-column>
           <el-table-column label="发布链接" min-width="180" show-overflow-tooltip>
             <template #default="{ row }">
               <a v-if="row.publish_url" :href="row.publish_url" target="_blank" class="tb-link">{{ row.publish_url }}</a>
-              <span v-else class="tb-muted">{{ row.status === 'success' ? '待异步同步抓链' : '-' }}</span>
+              <span v-else class="tb-muted">
+                {{ row.status === 'success' ? (currentRun?.dry_run ? '演练未发布' : '待异步同步抓链') : '-' }}
+              </span>
             </template>
           </el-table-column>
           <el-table-column label="腾讯回写" width="110">
@@ -403,9 +539,11 @@
               <el-tag size="small" :type="wbTag(row.writeback_status)">{{ wbLabel(row.writeback_status) }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="错误信息" min-width="180" show-overflow-tooltip>
+          <el-table-column label="备注 / 错误信息" min-width="200" show-overflow-tooltip>
             <template #default="{ row }">
-              <span class="tb-err">{{ row.error_message || row.writeback_error || '' }}</span>
+              <span :class="row.status === 'failed' || row.writeback_status === 'failed' ? 'tb-err' : 'tb-muted'">
+                {{ row.error_message || row.writeback_error || '' }}
+              </span>
             </template>
           </el-table-column>
         </el-table>
@@ -443,17 +581,21 @@ const platforms = ref([])
 const accountsByPlatform = ref({})
 const owners = ref([])
 const unboundCount = ref(0)
+const fifoQueues = ref({ personal: [], enterprise: [] })
+const autoWritebackDaemon = ref({ enabled: true, paused_auth: false, last_message: '' })
+// 'auto_fifo' (默认自动归属+双FIFO队列) | 'manual' (手动选人/选号)
+const dispatchMode = ref('auto_fifo')
 // 'all' | 'unbound' | number(ownerId)
 const selectedOwnerFilter = ref('all')
 const selectedPlatforms = ref([])
 const selectedAccountIds = ref([])
 
-// 默认策略 B（全量广播）、正文段落穿插配图、演练模式开启防误发
+// 默认策略 B（全量广播）、正文段落穿插配图、演练模式开启防误发、仅补未发布平台默认开启
 const strategy = ref('broadcast')
 const htmlLayout = ref('interleave')
 const dryRun = ref(true)
 const intervalSeconds = ref(5)
-const skipPublished = ref(false)
+const skipPublished = ref(true)
 const autoWriteback = ref(true)
 
 const loadingSheet = ref(false)
@@ -497,6 +639,27 @@ function accountsOf(pkey) {
 
 function validAccountsOf(pkey) {
   return accountsOf(pkey).filter((a) => a.valid)
+}
+
+function boundValidCountOf(pkey) {
+  const list = accountsByPlatform.value[pkey] || []
+  return list.filter((a) => a.valid && a.owner_id != null).length
+}
+
+function togglePlatformOnly(pkey, checked) {
+  if (checked) {
+    if (!selectedPlatforms.value.includes(pkey)) {
+      selectedPlatforms.value = [...selectedPlatforms.value, pkey]
+    }
+  } else {
+    selectedPlatforms.value = selectedPlatforms.value.filter((k) => k !== pkey)
+  }
+}
+
+function onDispatchModeChange(mode) {
+  if (mode === 'manual' && selectedAccountIds.value.length === 0) {
+    onOwnerFilterChange()
+  }
 }
 
 function onOwnerFilterChange() {
@@ -565,6 +728,16 @@ function onAccountCheckChange(pkey) {
 
 const estimatedTaskCount = computed(() => {
   if (!selectedRows.value.length || !selectedPlatforms.value.length) return 0
+  if (dispatchMode.value === 'auto_fifo') {
+    let total = 0
+    for (const row of selectedRows.value) {
+      for (const pkey of selectedPlatforms.value) {
+        if (skipPublished.value && hasPublished(row, pkey)) continue
+        total += 1
+      }
+    }
+    return total
+  }
   if (strategy.value === 'round_robin') {
     const activePlats = selectedPlatforms.value.filter((pkey) =>
       accountsOf(pkey).some((a) => selectedAccountIds.value.includes(a.id))
@@ -574,13 +747,15 @@ const estimatedTaskCount = computed(() => {
   return selectedRows.value.length * selectedAccountIds.value.length
 })
 
-const canRun = computed(
-  () =>
-    !!sheetUrl.value.trim() &&
-    selectedRows.value.length > 0 &&
-    selectedPlatforms.value.length > 0 &&
-    selectedAccountIds.value.length > 0
-)
+const canRun = computed(() => {
+  if (!sheetUrl.value.trim() || !selectedRows.value.length || !selectedPlatforms.value.length) {
+    return false
+  }
+  if (dispatchMode.value === 'auto_fifo') {
+    return owners.value.some((o) => o.valid_count > 0)
+  }
+  return selectedAccountIds.value.length > 0
+})
 
 function hasPublished(row, pkey) {
   const sheetUrlVal = row.sheet_published?.[pkey]?.url
@@ -624,6 +799,8 @@ async function refreshConfig() {
   accountsByPlatform.value = data.accounts_by_platform || {}
   owners.value = data.owners || []
   unboundCount.value = data.unbound_count || 0
+  fifoQueues.value = data.fifo_queues || { personal: [], enterprise: [] }
+  autoWritebackDaemon.value = data.auto_writeback_daemon || { enabled: true, paused_auth: false, last_message: '' }
 
   // 若首次进入且尚未手动选平台，自动把有已登录账号的平台都勾上
   if (!selectedPlatforms.value.length) {
@@ -667,7 +844,8 @@ function buildPayload() {
     sheet_title: sheetMeta.value?.title || '',
     rows: selectedRows.value,
     platforms: selectedPlatforms.value,
-    account_ids: selectedAccountIds.value,
+    account_ids: dispatchMode.value === 'manual' ? selectedAccountIds.value : [],
+    dispatch_mode: dispatchMode.value,
     strategy: strategy.value,
     html_layout: htmlLayout.value,
     dry_run: dryRun.value,
@@ -675,6 +853,24 @@ function buildPayload() {
     interval_seconds: intervalSeconds.value,
     skip_published: skipPublished.value
   }
+}
+
+function previewModeLabel(res) {
+  if (res.dispatch_mode === 'auto_fifo' || res.strategy === 'auto_fifo') {
+    return '自动归属 + 双 FIFO 队列'
+  }
+  return res.strategy === 'broadcast' ? '手动 · 策略 B 全量广播' : '手动 · 策略 A 轮询均分'
+}
+
+function assignSourceLabel(src) {
+  return (
+    {
+      sheet_owner: '表格指定(提队首→移队尾)',
+      fifo_personal: '软广·个人FIFO队列',
+      fifo_enterprise: '硬广·企业FIFO队列',
+      manual: '手动选择'
+    }[src] || src || ''
+  )
 }
 
 async function handlePreview() {
@@ -837,7 +1033,8 @@ function runStatusTag(s) {
   return { queued: 'info', running: 'primary', done: 'success', cancelled: 'warning', failed: 'danger' }[s] || 'info'
 }
 
-function taskStatusLabel(s) {
+function taskStatusLabel(s, isDryRun = false) {
+  if (s === 'success' && isDryRun) return '演练通过'
   return { pending: '待执行', running: '发布中', success: '成功', failed: '失败', cancelled: '已取消', skipped: '跳过' }[s] || s
 }
 
@@ -1136,5 +1333,66 @@ onUnmounted(() => {
 .tb-err {
   color: var(--el-color-danger);
   font-size: 12px;
+}
+
+.tb-fifo-panel {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.tb-fifo-box {
+  background: var(--el-fill-color-lighter);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.tb-fifo-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.tb-fifo-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tb-cat-sales {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.tb-sales-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.tb-skipped-box {
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.tb-skipped-box summary {
+  cursor: pointer;
+  color: var(--el-color-warning);
+  font-weight: 500;
+}
+
+.tb-skipped-box ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  max-height: 140px;
+  overflow-y: auto;
 }
 </style>

@@ -218,6 +218,7 @@ def write_cells_by_code(
         header_to_col: dict[str, int] = {h: c for c, h in snap.headers.items() if h}
 
         # 聚合同一 (row, col) 的多次更新（例如策略 B 同行发了多个账号）
+        initial_state: dict[tuple[int, int], str] = {}
         cell_state: dict[tuple[int, int], str] = {}
         planned_items: list[dict[str, Any]] = []
         failed_results: list[dict[str, Any]] = []
@@ -227,6 +228,7 @@ def write_cells_by_code(
             col_header = str(upd.get("col_header") or "").strip()
             new_val = str(upd.get("value") or "").strip()
             append_nl = bool(upd.get("append_newline", True))
+            preserve_if_exists = bool(upd.get("preserve_if_exists", False))
 
             if not new_val:
                 continue
@@ -242,86 +244,106 @@ def write_cells_by_code(
             key = (r_idx, c_idx)
             if key not in cell_state:
                 cur = snap.cells.get(r_idx, {}).get(c_idx)
-                cell_state[key] = (cur[0] or "").strip() if cur else ""
+                cur_text = (cur[0] or "").strip() if cur else ""
+                initial_state[key] = cur_text
+                cell_state[key] = cur_text
 
-            merged = _merge_cell_value(cell_state[key], new_val, append_newline=append_nl)
+            if preserve_if_exists and cell_state[key]:
+                merged = cell_state[key]
+            else:
+                merged = _merge_cell_value(cell_state[key], new_val, append_newline=append_nl)
             cell_state[key] = merged
             planned_items.append({**upd, "row_index": r_idx, "col_index": c_idx, "expected": merged})
 
         if not planned_items:
             return {"written": 0, "results": failed_results}
 
-        # 去重生成最终要写入的 rangeValues
-        final_values_map: dict[tuple[int, int], str] = {}
+        # 仅写入内容真正发生变化的单元格；已一致的单元格直接视为已确认，避免无意义拉起浏览器
+        changed_values_map: dict[tuple[int, int], str] = {}
+        unchanged_keys: set[tuple[int, int]] = set()
         for item in planned_items:
             key = (item["row_index"], item["col_index"])
-            final_values_map[key] = cell_state[key]
+            if cell_state[key].strip() == initial_state[key].strip():
+                unchanged_keys.add(key)
+            else:
+                changed_values_map[key] = cell_state[key]
 
-        range_values = [
-            [r_idx, c_idx, val]
-            for (r_idx, c_idx), val in final_values_map.items()
-        ]
+        confirmed: set[tuple[int, int]] = set(unchanged_keys)
 
-        # 2) 启动独立持久化 Edge 调用 SpreadsheetApp.behaviorApi.cellApi.setRangeValue
-        from playwright.sync_api import sync_playwright
+        if changed_values_map:
+            range_values = [
+                [r_idx, c_idx, val]
+                for (r_idx, c_idx), val in changed_values_map.items()
+            ]
 
-        with sync_playwright() as pw:
-            ctx = _launch_persistent(pw, headless=True)
-            try:
-                page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                page.goto(clean_url, wait_until="domcontentloaded", timeout=45000)
-                if urlsplit(page.url).hostname != "docs.qq.com":
-                    raise TencentSheetError("腾讯文档登录已失效，请重新登录后再回写")
-                page.wait_for_function(
-                    "() => !!window.SpreadsheetApp?.workbook?.activeSheet && !!window.SpreadsheetApp?.behaviorApi?.cellApi?.setRangeValue",
-                    timeout=30000,
-                )
-                page.wait_for_timeout(3000)
-                write_res = page.evaluate(
-                    """async ({ tab, values }) => {
-                      const cookies = document.cookie || '';
-                      const hasTok = cookies.split('; ').some(s => s.startsWith('TOK=') && s.length > 4);
-                      if (!hasTok) throw new Error('未检测到腾讯文档登录态(TOK)，请重新登录');
-                      const app = window.SpreadsheetApp;
-                      if (app.workbook.activeSheetId !== tab) {
-                        throw new Error('当前激活工作表不匹配: ' + app.workbook.activeSheetId);
-                      }
-                      await app.behaviorApi.cellApi.setRangeValue({
-                        sheetId: tab,
-                        rangeValues: values.map(([rowIndex, colIndex, userEnterValue]) => ({
-                          rowIndex,
-                          colIndex,
-                          userEnterValue,
-                        })),
-                      });
-                      return { ok: true, count: values.length };
-                    }""",
-                    {"tab": tab_id, "values": range_values},
-                )
-                logger.info("[tencent_writer] setRangeValue 完成: %s", write_res)
-                # 等待协作客户端将变更同步到服务端
-                page.wait_for_timeout(2500)
-            finally:
-                ctx.close()
+            # 2) 启动独立持久化 Edge 调用 SpreadsheetApp.behaviorApi.cellApi.setRangeValue
+            from playwright.sync_api import sync_playwright
 
-        # 3) 匿名回读确认写入已落盘（最多重试 5 次 × 1.5s）
-        confirmed: set[tuple[int, int]] = set()
-        for attempt in range(5):
-            if attempt > 0:
-                time.sleep(1.5)
-            try:
-                after = load_sheet_snapshot(clean_url)
-            except Exception as exc:
-                logger.warning("[tencent_writer] 回读第 %d 次异常: %s", attempt + 1, exc)
-                continue
-            confirmed.clear()
-            for (r_idx, c_idx), expected in final_values_map.items():
-                got_cell = after.cells.get(r_idx, {}).get(c_idx)
-                got_text = (got_cell[0] or "").strip() if got_cell else ""
-                if got_text == expected.strip():
-                    confirmed.add((r_idx, c_idx))
-            if len(confirmed) == len(final_values_map):
-                break
+            with sync_playwright() as pw:
+                ctx = _launch_persistent(pw, headless=True)
+                try:
+                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    page.goto(clean_url, wait_until="domcontentloaded", timeout=45000)
+                    if urlsplit(page.url).hostname != "docs.qq.com":
+                        raise TencentSheetError("腾讯文档登录已失效，请重新登录后再回写")
+                    page.wait_for_function(
+                        "() => !!window.SpreadsheetApp?.workbook?.activeSheet && !!window.SpreadsheetApp?.behaviorApi?.cellApi?.setRangeValue",
+                        timeout=30000,
+                    )
+                    page.wait_for_timeout(3000)
+                    write_res = page.evaluate(
+                        """async ({ tab, values }) => {
+                          const cookies = document.cookie || '';
+                          const hasTok = cookies.split('; ').some(s => s.startsWith('TOK=') && s.length > 4);
+                          if (!hasTok) throw new Error('未检测到腾讯文档登录态(TOK)，请重新登录');
+                          const app = window.SpreadsheetApp;
+                          if (app.workbook.activeSheetId !== tab) {
+                            throw new Error('当前激活工作表不匹配: ' + app.workbook.activeSheetId);
+                          }
+                          await app.behaviorApi.cellApi.setRangeValue({
+                            sheetId: tab,
+                            rangeValues: values.map(([rowIndex, colIndex, userEnterValue]) => ({
+                              rowIndex,
+                              colIndex,
+                              userEnterValue,
+                            })),
+                          });
+                          return { ok: true, count: values.length };
+                        }""",
+                        {"tab": tab_id, "values": range_values},
+                    )
+                    logger.info("[tencent_writer] setRangeValue 完成: %s", write_res)
+                    # 等待协作客户端将变更同步到服务端
+                    page.wait_for_timeout(2500)
+                finally:
+                    ctx.close()
+
+            # 3) 匿名回读确认写入已落盘（最多重试 5 次 × 1.5s）
+            date_keys = {
+                (it["row_index"], it["col_index"])
+                for it in planned_items
+                if it.get("field") == "publish_date"
+            }
+            for attempt in range(5):
+                if attempt > 0:
+                    time.sleep(1.5)
+                try:
+                    after = load_sheet_snapshot(clean_url)
+                except Exception as exc:
+                    logger.warning("[tencent_writer] 回读第 %d 次异常: %s", attempt + 1, exc)
+                    continue
+                newly_ok: set[tuple[int, int]] = set()
+                for (r_idx, c_idx), expected in changed_values_map.items():
+                    got_cell = after.cells.get(r_idx, {}).get(c_idx)
+                    got_text = (got_cell[0] or "").strip() if got_cell else ""
+                    if got_text == expected.strip():
+                        newly_ok.add((r_idx, c_idx))
+                    elif (r_idx, c_idx) in date_keys and got_text:
+                        # 腾讯电子表格可能把 YYYY-MM-DD 自动转为日期数值类型(kind=2)，非空即确认落盘
+                        newly_ok.add((r_idx, c_idx))
+                confirmed = unchanged_keys | newly_ok
+                if len(newly_ok) == len(changed_values_map):
+                    break
 
         results = list(failed_results)
         ok_count = 0

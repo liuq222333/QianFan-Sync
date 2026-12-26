@@ -45,14 +45,29 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
+VALID_OWNER_TYPES = ("personal", "enterprise")
+
+
+def _normalize_owner_type(raw: Any, default: str = "personal") -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    if val in ("personal", "个人"):
+        return "personal"
+    if val in ("enterprise", "company", "企业"):
+        return "enterprise"
+    raise ValueError("归属人属性仅支持「个人(personal)」或「企业(enterprise)」")
+
+
 def ensure_owner_tables() -> None:
-    """幂等创建人员表和账号归属绑定表。"""
+    """幂等创建人员表和账号归属绑定表，并补齐增量字段。"""
     with _connect() as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS account_owners (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE,
+                owner_type TEXT NOT NULL DEFAULT 'personal',
                 remark TEXT DEFAULT '',
                 color TEXT DEFAULT '#6366f1',
                 sort_order INTEGER DEFAULT 0,
@@ -61,6 +76,12 @@ def ensure_owner_tables() -> None:
             )
             """
         )
+        # 存量库平滑迁移：补充 owner_type 列
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(account_owners)").fetchall()}
+        if "owner_type" not in cols:
+            conn.execute(
+                "ALTER TABLE account_owners ADD COLUMN owner_type TEXT NOT NULL DEFAULT 'personal'"
+            )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS account_owner_bindings (
@@ -113,7 +134,8 @@ def build_owners_payload(conn: sqlite3.Connection) -> dict[str, Any]:
 
     owner_rows = conn.execute(
         """
-        SELECT o.id, o.name, o.remark, o.color, o.sort_order, o.created_at, o.updated_at,
+        SELECT o.id, o.name, COALESCE(NULLIF(o.owner_type, ''), 'personal') AS owner_type,
+               o.remark, o.color, o.sort_order, o.created_at, o.updated_at,
                COUNT(u.id) AS account_count,
                SUM(CASE WHEN u.id IS NOT NULL AND COALESCE(u.status, 0) != 1 THEN 1 ELSE 0 END) AS invalid_count
         FROM account_owners o
@@ -128,6 +150,7 @@ def build_owners_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         {
             "id": int(r["id"]),
             "name": r["name"],
+            "owner_type": r["owner_type"] or "personal",
             "remark": r["remark"] or "",
             "color": r["color"] or "#6366f1",
             "sort_order": int(r["sort_order"] or 0),
@@ -141,7 +164,9 @@ def build_owners_payload(conn: sqlite3.Connection) -> dict[str, Any]:
 
     binding_rows = conn.execute(
         """
-        SELECT b.account_id, b.owner_id, o.name AS owner_name, o.color AS owner_color
+        SELECT b.account_id, b.owner_id, o.name AS owner_name,
+               COALESCE(NULLIF(o.owner_type, ''), 'personal') AS owner_type,
+               o.color AS owner_color
         FROM account_owner_bindings b
         JOIN account_owners o ON o.id = b.owner_id
         JOIN user_info u ON u.id = b.account_id
@@ -153,6 +178,7 @@ def build_owners_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         bindings[str(br["account_id"])] = {
             "owner_id": int(br["owner_id"]),
             "owner_name": br["owner_name"],
+            "owner_type": br["owner_type"] or "personal",
             "owner_color": br["owner_color"] or "#6366f1",
         }
 
@@ -184,6 +210,10 @@ def create_owner():
         return _err("人员姓名不能为空", 400)
     if len(name) > 40:
         return _err("人员姓名不能超过 40 个字符", 400)
+    try:
+        owner_type = _normalize_owner_type(data.get("owner_type"), default="personal")
+    except ValueError as exc:
+        return _err(str(exc), 400)
 
     now = datetime.now().isoformat()
     try:
@@ -191,15 +221,15 @@ def create_owner():
             color = _pick_color(conn, data.get("color"))
             cur = conn.execute(
                 """
-                INSERT INTO account_owners (name, remark, color, sort_order, created_at, updated_at)
-                VALUES (?, ?, ?, 0, ?, ?)
+                INSERT INTO account_owners (name, owner_type, remark, color, sort_order, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?)
                 """,
-                (name, remark, color, now, now),
+                (name, owner_type, remark, color, now, now),
             )
             owner_id = int(cur.lastrowid)
             conn.commit()
             row = conn.execute(
-                "SELECT id, name, remark, color, sort_order, created_at, updated_at FROM account_owners WHERE id = ?",
+                "SELECT id, name, owner_type, remark, color, sort_order, created_at, updated_at FROM account_owners WHERE id = ?",
                 (owner_id,),
             ).fetchone()
         return _ok(
@@ -229,20 +259,30 @@ def update_owner(owner_id: int):
     try:
         with _connect() as conn:
             existing = conn.execute(
-                "SELECT id, color FROM account_owners WHERE id = ?", (owner_id,)
+                "SELECT id, owner_type, color FROM account_owners WHERE id = ?", (owner_id,)
             ).fetchone()
             if not existing:
                 return _err("人员不存在", 404)
+            try:
+                owner_type = _normalize_owner_type(
+                    data.get("owner_type"),
+                    default=(existing["owner_type"] or "personal"),
+                )
+            except ValueError as exc:
+                return _err(str(exc), 400)
             conn.execute(
                 """
                 UPDATE account_owners
-                SET name = ?, remark = ?, color = ?, updated_at = ?
+                SET name = ?, owner_type = ?, remark = ?, color = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (name, remark, color or existing["color"] or "#6366f1", now, owner_id),
+                (name, owner_type, remark, color or existing["color"] or "#6366f1", now, owner_id),
             )
             conn.commit()
-        return _ok({"id": owner_id, "name": name, "remark": remark}, msg="人员信息已更新")
+        return _ok(
+            {"id": owner_id, "name": name, "owner_type": owner_type, "remark": remark},
+            msg="人员信息已更新",
+        )
     except sqlite3.IntegrityError:
         return _err(f"人员「{name}」已存在", 400)
 

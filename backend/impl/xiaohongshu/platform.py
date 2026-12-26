@@ -621,6 +621,7 @@ class XiaohongshuPlatform(BasePlatform):
             publish_datetimes = 0 if not enableTimer else publish_datetimes
 
         success_count = 0
+        last_error: Exception | None = None
         total = len(account_paths)
         for index, cookie_path in enumerate(account_paths):
             cookie_name = Path(cookie_path).name
@@ -652,11 +653,14 @@ class XiaohongshuPlatform(BasePlatform):
                         success_count += 1
                 except Exception as e:
                     logger.error("[发布图集] 账号 %s 发布失败: %s", cookie_path, e)
+                    last_error = e
 
         logger.info("[发布图集] 图集发布完成: %d/%d 成功", success_count, total)
         logger.info("=" * 60)
         logger.info("[发布图集] 图集发布流程完成!")
         logger.info("=" * 60)
+        if success_count == 0 and last_error is not None:
+            raise last_error
         return success_count > 0
 
     # ------------------------------------------------------------------
@@ -913,7 +917,7 @@ async def _publish_single_image(
             file_paths = [str(f) for f in files]
             if not await _upload_images(page, file_paths):
                 logger.error("[上传图集] 图片上传失败")
-                return False
+                raise RuntimeError("小红书图片上传失败，请检查账号登录态或图片格式")
 
             # Wait for page readiness
             await asyncio.sleep(2)
@@ -986,7 +990,7 @@ async def _publish_single_image(
                         logger.info("[发布] 图集发布成功: %s", title)
                     else:
                         logger.error("[发布] 页面未跳转到成功页: %s", new_url)
-                        return False
+                        raise RuntimeError(f"小红书发布后页面未跳转到成功页: {new_url}")
             else:
                 raise RuntimeError('演练模式未实际发布，不计为发布成功')
 
@@ -1005,12 +1009,12 @@ async def _publish_single_image(
             return True
         except Exception as e:
             logger.error("[发布图集] 图集发布出错: %s", e)
-            return False
+            raise
         finally:
             await context.close()
     except Exception as e:
         logger.error("[发布图集] 图集发布浏览器错误: %s", e)
-        return False
+        raise
     finally:
         await close_browser(browser, is_close_by_code=True)
 
