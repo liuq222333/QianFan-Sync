@@ -71,4 +71,41 @@ export const accountApi = {
   startImportAccount(data) {
     return http.post('/importAccount', data)
   },
+
+  // ── 账号拥有者（人员）与归属绑定 ──
+  getOwners() {
+    return http.get('/api/owners')
+  },
+
+  createOwner(data) {
+    return http.post('/api/owners', data)
+  },
+
+  updateOwner(ownerId, data) {
+    return http.put(`/api/owners/${ownerId}`, data)
+  },
+
+  deleteOwner(ownerId) {
+    return http.delete(`/api/owners/${ownerId}`)
+  },
+
+  bindAccountsToOwner(ownerId, accountIds, mode = 'add') {
+    return http.put(`/api/owners/${ownerId}/accounts`, {
+      account_ids: accountIds,
+      mode
+    })
+  },
+
+  setAccountOwner(accountId, ownerId) {
+    return http.put(`/api/accounts/${accountId}/owner`, {
+      owner_id: ownerId
+    })
+  },
+
+  setBatchAccountsOwner(accountIds, ownerId) {
+    return http.put('/api/accounts/batch/owner', {
+      account_ids: accountIds,
+      owner_id: ownerId
+    })
+  }
 }

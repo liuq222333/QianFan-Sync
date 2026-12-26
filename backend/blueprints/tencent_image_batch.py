@@ -237,19 +237,41 @@ def _save_sheet_url(conn: sqlite3.Connection, url: str) -> None:
 
 
 def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
-    """查询 4 个支持平台在 user_info 中的全部账号，按平台分组。"""
+    """查询 4 个支持平台在 user_info 中的全部账号，按平台分组，并附带归属人员信息。"""
     grouped: dict[str, list[dict[str, Any]]] = {k: [] for k in SUPPORTED_PLATFORMS}
     pids = tuple(cfg["id"] for cfg in SUPPORTED_PLATFORMS.values())
     placeholders = ",".join("?" * len(pids))
-    rows = conn.execute(
-        f"""
-        SELECT id, type, filePath, userName, status, avatar
-        FROM user_info
-        WHERE type IN ({placeholders})
-        ORDER BY status DESC, id ASC
-        """,
-        pids,
-    ).fetchall()
+
+    # 兼容尚未初始化 owners 表的场景
+    has_owner_tables = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_owner_bindings'"
+        ).fetchone()
+    )
+    if has_owner_tables:
+        rows = conn.execute(
+            f"""
+            SELECT u.id, u.type, u.filePath, u.userName, u.status, u.avatar,
+                   b.owner_id, o.name AS owner_name, o.color AS owner_color
+            FROM user_info u
+            LEFT JOIN account_owner_bindings b ON b.account_id = u.id
+            LEFT JOIN account_owners o ON o.id = b.owner_id
+            WHERE u.type IN ({placeholders})
+            ORDER BY u.status DESC, u.id ASC
+            """,
+            pids,
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            SELECT id, type, filePath, userName, status, avatar,
+                   NULL AS owner_id, NULL AS owner_name, NULL AS owner_color
+            FROM user_info
+            WHERE type IN ({placeholders})
+            ORDER BY status DESC, id ASC
+            """,
+            pids,
+        ).fetchall()
 
     for r in rows:
         pkey = _PLATFORM_ID_TO_KEY.get(int(r["type"]))
@@ -266,9 +288,44 @@ def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str
                 "status": int(r["status"] or 0),
                 "valid": int(r["status"] or 0) == 1,
                 "avatar": r["avatar"] or "",
+                "owner_id": int(r["owner_id"]) if r["owner_id"] is not None else None,
+                "owner_name": r["owner_name"] or "",
+                "owner_color": r["owner_color"] or "",
             }
         )
     return grouped
+
+
+def _list_owners_summary(conn: sqlite3.Connection, accounts_by_platform: dict[str, list[dict[str, Any]]]) -> tuple[list[dict[str, Any]], int]:
+    """返回人员列表及当前 4 平台下的账号统计，供批量图文发布页面按人筛选。"""
+    has_table = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_owners'"
+        ).fetchone()
+    )
+    all_accs = [a for accs in accounts_by_platform.values() for a in accs]
+    unbound_count = sum(1 for a in all_accs if a.get("owner_id") is None)
+    if not has_table:
+        return [], unbound_count
+
+    owner_rows = conn.execute(
+        "SELECT id, name, remark, color FROM account_owners ORDER BY sort_order ASC, id ASC"
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for o in owner_rows:
+        oid = int(o["id"])
+        owned = [a for a in all_accs if a.get("owner_id") == oid]
+        out.append(
+            {
+                "id": oid,
+                "name": o["name"],
+                "remark": o["remark"] or "",
+                "color": o["color"] or "#6366f1",
+                "account_count": len(owned),
+                "valid_count": sum(1 for a in owned if a.get("valid")),
+            }
+        )
+    return out, unbound_count
 
 
 def _sync_publish_urls_from_details(conn: sqlite3.Connection, run_id: str | None = None) -> int:
@@ -1012,6 +1069,7 @@ def get_config():
     with _connect() as conn:
         sheet_url = _get_saved_sheet_url(conn)
         accounts_by_platform = _list_platform_accounts(conn)
+        owners, unbound_count = _list_owners_summary(conn, accounts_by_platform)
         active = conn.execute(
             "SELECT id, status FROM tencent_batch_runs WHERE status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
@@ -1020,6 +1078,8 @@ def get_config():
             "sheet_url": sheet_url,
             "platforms": list(SUPPORTED_PLATFORMS.values()),
             "accounts_by_platform": accounts_by_platform,
+            "owners": owners,
+            "unbound_count": unbound_count,
             "active_run_id": active["id"] if active else None,
         }
     )

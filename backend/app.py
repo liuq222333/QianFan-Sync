@@ -202,6 +202,10 @@ from blueprints.tencent_image_batch import tencent_batch_bp  # noqa: E402
 app.register_blueprint(tencent_batch_bp)
 logger.info("[Startup] tencent_batch_bp registered OK")
 
+from blueprints.owners_bp import owners_bp  # noqa: E402
+app.register_blueprint(owners_bp)
+logger.info("[Startup] owners_bp registered OK")
+
 FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
 logger.info(f"[Startup] Frontend dir: {FRONTEND_DIR} (exists={FRONTEND_DIR.exists()})")
 
@@ -403,6 +407,10 @@ def delete_account():
                         logger.info(f"[WARN] 删除Cookie文件失败: {e}")
 
             cursor.execute("DELETE FROM user_info WHERE id = ?", (account_id,))
+            try:
+                cursor.execute("DELETE FROM account_owner_bindings WHERE account_id = ?", (account_id,))
+            except sqlite3.OperationalError:
+                pass
             conn.commit()
 
         return jsonify({"code": 200, "msg": "account deleted successfully", "data": None}), 200

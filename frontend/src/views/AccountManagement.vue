@@ -25,41 +25,207 @@
       </div>
     </div>
 
-    <!-- 平台筛选标签 -->
-    <div class="platform-tabs" data-tour="platform-tabs">
-      <button
-        v-for="tab in filterOptions"
-        :key="tab.value"
-        :class="['tab-item', { active: activeTab === tab.value }]"
-        @click="activeTab = tab.value"
-      >
-        <span class="tab-label">{{ tab.label }}</span>
-        <span v-if="tab.count" class="tab-count">{{ tab.count }}</span>
-      </button>
-    </div>
+    <!-- 主从分栏：左侧人员列表 + 右侧现有账号区域 -->
+    <div class="account-workspace">
+      <aside class="owner-sidebar" :class="{ collapsed: ownerSidebarCollapsed }">
+        <div class="owner-sidebar-header">
+          <template v-if="!ownerSidebarCollapsed">
+            <span class="owner-sidebar-title">
+              <el-icon><User /></el-icon>
+              账号拥有者
+            </span>
+            <div class="owner-sidebar-tools">
+              <el-tooltip content="新建人员" placement="top">
+                <button class="owner-icon-btn primary" @click="openCreateOwnerDialog">
+                  <el-icon><Plus /></el-icon>
+                </button>
+              </el-tooltip>
+              <el-tooltip content="收起人员栏" placement="top">
+                <button class="owner-icon-btn" @click="ownerSidebarCollapsed = true">
+                  <el-icon><DArrowLeft /></el-icon>
+                </button>
+              </el-tooltip>
+            </div>
+          </template>
+          <el-tooltip v-else content="展开人员栏" placement="right">
+            <button class="owner-icon-btn expand-only" @click="ownerSidebarCollapsed = false">
+              <el-icon><DArrowRight /></el-icon>
+            </button>
+          </el-tooltip>
+        </div>
 
-    <!-- 搜索栏 -->
-    <div class="search-bar" data-tour="search-bar">
-      <el-input
-        v-model="searchKeyword"
-        placeholder="搜索名称或账号..."
-        prefix-icon="Search"
-        clearable
-        class="search-input"
-      />
-      <el-button class="refresh-btn" @click="fetchAccountsQuick" :loading="appStore.isAccountRefreshing">
-        <el-icon><Refresh /></el-icon>
-        刷新
-      </el-button>
-      <el-button class="check-all-btn" @click="fetchAccounts" :loading="appStore.isAccountRefreshing">
-        <el-icon v-if="!appStore.isAccountRefreshing"><Loading /></el-icon>
-        批量检查
-      </el-button>
-      <el-button class="batch-tag-btn" @click="batchTagDialogVisible = true">
-        <el-icon><CollectionTag /></el-icon>
-        批量设置标签
-      </el-button>
-    </div>
+        <template v-if="!ownerSidebarCollapsed">
+          <div class="owner-search-wrap">
+            <el-input
+              v-model="ownerSearchKeyword"
+              placeholder="搜索人员..."
+              size="small"
+              clearable
+              prefix-icon="Search"
+            />
+          </div>
+
+          <div class="owner-nav-group">
+            <button
+              :class="['owner-item', { active: activeOwnerFilter === 'all' }]"
+              @click="selectOwnerFilter('all')"
+            >
+              <span class="owner-avatar system-all">全</span>
+              <span class="owner-item-info">
+                <span class="owner-item-name">全部账号</span>
+              </span>
+              <span class="owner-count">{{ accountStore.accounts.length }}</span>
+            </button>
+            <button
+              :class="['owner-item', { active: activeOwnerFilter === 'unbound' }]"
+              @click="selectOwnerFilter('unbound')"
+            >
+              <span class="owner-avatar system-unbound">未</span>
+              <span class="owner-item-info">
+                <span class="owner-item-name">未绑定账号</span>
+              </span>
+              <span
+                class="owner-count"
+                :class="{ 'is-warning': unboundCount > 0 }"
+              >{{ unboundCount }}</span>
+            </button>
+          </div>
+
+          <div class="owner-divider">
+            <span>人员列表 ({{ filteredOwners.length }})</span>
+          </div>
+
+          <div class="owner-list">
+            <div
+              v-for="owner in filteredOwners"
+              :key="owner.id"
+              :class="['owner-item', { active: activeOwnerFilter === owner.id }]"
+              @click="selectOwnerFilter(owner.id)"
+            >
+              <span class="owner-avatar" :style="{ background: owner.color || '#6366f1' }">
+                {{ (owner.name || '?').slice(0, 1) }}
+              </span>
+              <span class="owner-item-info">
+                <span class="owner-item-name" :title="owner.name">{{ owner.name }}</span>
+                <span v-if="owner.remark" class="owner-item-remark" :title="owner.remark">{{ owner.remark }}</span>
+              </span>
+              <span class="owner-item-meta">
+                <span v-if="ownerStatsMap[owner.id]?.invalid > 0" class="owner-invalid-badge" title="存在登录异常账号">
+                  {{ ownerStatsMap[owner.id].invalid }}异常
+                </span>
+                <span class="owner-count">{{ ownerStatsMap[owner.id]?.total ?? owner.account_count ?? 0 }}</span>
+              </span>
+              <span class="owner-item-actions" @click.stop>
+                <button class="owner-mini-btn" title="编辑人员" @click="openEditOwnerDialog(owner)">
+                  <el-icon><Edit /></el-icon>
+                </button>
+                <button class="owner-mini-btn danger" title="删除人员（仅解绑账号）" @click="handleDeleteOwner(owner)">
+                  <el-icon><Delete /></el-icon>
+                </button>
+              </span>
+            </div>
+
+            <div v-if="filteredOwners.length === 0" class="owner-empty">
+              <p>{{ ownerSearchKeyword ? '无匹配人员' : '暂无人员，点右上角 + 新建' }}</p>
+              <el-button v-if="!ownerSearchKeyword" size="small" type="primary" plain @click="openCreateOwnerDialog">
+                <el-icon><Plus /></el-icon>
+                新建第一位人员
+              </el-button>
+            </div>
+          </div>
+        </template>
+      </aside>
+
+      <div class="account-main">
+        <!-- 选中具体人员时的上下文操作条 -->
+        <div v-if="currentSelectedOwner" class="owner-context-bar">
+          <div class="owner-context-left">
+            <span class="owner-avatar lg" :style="{ background: currentSelectedOwner.color || '#6366f1' }">
+              {{ (currentSelectedOwner.name || '?').slice(0, 1) }}
+            </span>
+            <div class="owner-context-text">
+              <div class="owner-context-title">
+                <strong>{{ currentSelectedOwner.name }}</strong>
+                <el-tag size="small" effect="plain">
+                  已绑定 {{ ownerScopedAccounts.length }} 个账号
+                </el-tag>
+                <span v-if="currentSelectedOwner.remark" class="owner-context-remark">
+                  {{ currentSelectedOwner.remark }}
+                </span>
+              </div>
+              <p class="owner-context-tip">在此视图下「添加账号」或「导入用户」成功后，将自动绑定给 {{ currentSelectedOwner.name }}</p>
+            </div>
+          </div>
+          <div class="owner-context-actions">
+            <el-button type="primary" plain size="small" @click="openBindAccountsDialog(currentSelectedOwner)">
+              <el-icon><Link /></el-icon>
+              绑定已有账号
+            </el-button>
+            <el-button size="small" @click="openEditOwnerDialog(currentSelectedOwner)">
+              <el-icon><Edit /></el-icon>
+              编辑人员
+            </el-button>
+          </div>
+        </div>
+
+        <div v-else-if="activeOwnerFilter === 'unbound'" class="owner-context-bar is-unbound">
+          <div class="owner-context-left">
+            <span class="owner-avatar lg system-unbound">未</span>
+            <div class="owner-context-text">
+              <div class="owner-context-title">
+                <strong>未绑定账号</strong>
+                <el-tag size="small" type="warning" effect="plain">{{ ownerScopedAccounts.length }} 个待认领</el-tag>
+              </div>
+              <p class="owner-context-tip">可在下方卡片直接选择归属人，或点「批量设置归属」一次性分配</p>
+            </div>
+          </div>
+          <div class="owner-context-actions">
+            <el-button type="primary" plain size="small" @click="openBatchOwnerDialog">
+              <el-icon><User /></el-icon>
+              批量设置归属
+            </el-button>
+          </div>
+        </div>
+
+        <!-- 平台筛选标签 -->
+        <div class="platform-tabs" data-tour="platform-tabs">
+          <button
+            v-for="tab in filterOptions"
+            :key="tab.value"
+            :class="['tab-item', { active: activeTab === tab.value }]"
+            @click="activeTab = tab.value"
+          >
+            <span class="tab-label">{{ tab.label }}</span>
+            <span v-if="tab.count" class="tab-count">{{ tab.count }}</span>
+          </button>
+        </div>
+
+        <!-- 搜索栏 -->
+        <div class="search-bar" data-tour="search-bar">
+          <el-input
+            v-model="searchKeyword"
+            placeholder="搜索名称或账号..."
+            prefix-icon="Search"
+            clearable
+            class="search-input"
+          />
+          <el-button class="refresh-btn" @click="fetchAccountsQuick" :loading="appStore.isAccountRefreshing">
+            <el-icon><Refresh /></el-icon>
+            刷新
+          </el-button>
+          <el-button class="check-all-btn" @click="fetchAccounts" :loading="appStore.isAccountRefreshing">
+            <el-icon v-if="!appStore.isAccountRefreshing"><Loading /></el-icon>
+            批量检查
+          </el-button>
+          <el-button class="batch-tag-btn" @click="batchTagDialogVisible = true">
+            <el-icon><CollectionTag /></el-icon>
+            批量设置标签
+          </el-button>
+          <el-button class="batch-tag-btn" @click="openBatchOwnerDialog">
+            <el-icon><User /></el-icon>
+            批量设置归属
+          </el-button>
+        </div>
 
     <!-- 标签筛选 -->
     <div v-if="tagFilterOptions.length > 0" class="tag-filter-bar" data-tour="tag-filter">
@@ -171,6 +337,32 @@
             </div>
           </div>
         </div>
+        <!-- 归属人行（支持单账号快速绑定/切换/解绑） -->
+        <div class="account-owner-row">
+          <span class="account-owner-label">归属:</span>
+          <el-select
+            :model-value="getAccountOwnerId(account.id)"
+            size="small"
+            clearable
+            placeholder="未绑定（点击分配）"
+            class="account-owner-select"
+            @change="(val) => handleChangeAccountOwner(account, val)"
+          >
+            <el-option
+              v-for="o in accountStore.owners"
+              :key="o.id"
+              :label="o.name"
+              :value="o.id"
+            >
+              <span class="owner-opt-row">
+                <span class="owner-dot" :style="{ background: o.color || '#6366f1' }"></span>
+                <span>{{ o.name }}</span>
+                <span v-if="o.remark" class="owner-opt-remark">{{ o.remark }}</span>
+              </span>
+            </el-option>
+          </el-select>
+        </div>
+
         <div class="account-tags-row">
           <span class="account-tags-label">标签:</span>
           <div
@@ -266,14 +458,211 @@
     <div v-else class="empty-state" data-tour="account-card-sample">
       <div class="empty-content">
         <el-icon class="empty-icon"><Folder /></el-icon>
-        <h3>{{ searchKeyword ? '未找到匹配账号' : '暂无账号数据' }}</h3>
-        <p>{{ searchKeyword ? '请尝试其他关键词搜索' : '点击上方"添加账号"开始绑定你的第一个平台账号' }}</p>
-        <el-button v-if="!searchKeyword" type="primary" @click="handleAddAccount">
-          <el-icon><Plus /></el-icon>
-          添加账号
-        </el-button>
+        <h3>
+          {{
+            searchKeyword
+              ? '未找到匹配账号'
+              : currentSelectedOwner
+                ? `「${currentSelectedOwner.name}」暂未绑定账号`
+                : activeOwnerFilter === 'unbound'
+                  ? '所有账号均已绑定归属人'
+                  : '暂无账号数据'
+          }}
+        </h3>
+        <p>
+          {{
+            searchKeyword
+              ? '请尝试其他关键词搜索'
+              : currentSelectedOwner
+                ? '可点击下方「绑定已有账号」认领，或直接「添加账号」自动归入该人名下'
+                : '点击上方"添加账号"开始绑定你的第一个平台账号'
+          }}
+        </p>
+        <div v-if="!searchKeyword" class="empty-actions">
+          <el-button
+            v-if="currentSelectedOwner"
+            type="primary"
+            plain
+            @click="openBindAccountsDialog(currentSelectedOwner)"
+          >
+            <el-icon><Link /></el-icon>
+            绑定已有账号
+          </el-button>
+          <el-button type="primary" @click="handleAddAccount">
+            <el-icon><Plus /></el-icon>
+            添加账号
+          </el-button>
+        </div>
       </div>
     </div>
+      </div>
+    </div>
+
+    <!-- 新建 / 编辑人员对话框 -->
+    <el-dialog
+      v-model="ownerDialogVisible"
+      :title="ownerDialogMode === 'create' ? '新建人员（账号拥有者）' : '编辑人员信息'"
+      width="440px"
+      destroy-on-close
+    >
+      <el-form :model="ownerForm" label-width="80px">
+        <el-form-item label="姓名/花名" required>
+          <el-input
+            v-model="ownerForm.name"
+            placeholder="例如：张三、运营二姐、测试IP1"
+            maxlength="40"
+            show-word-limit
+            @keyup.enter="submitOwnerForm"
+          />
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input
+            v-model="ownerForm.remark"
+            placeholder="可选，如部门、负责领域或IP定位"
+            maxlength="80"
+          />
+        </el-form-item>
+        <el-form-item label="标识色">
+          <div class="owner-color-picker">
+            <button
+              v-for="c in ownerColorPalette"
+              :key="c"
+              type="button"
+              :class="['color-swatch', { active: ownerForm.color === c }]"
+              :style="{ background: c }"
+              @click="ownerForm.color = c"
+            />
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="ownerDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="ownerSubmitting" @click="submitOwnerForm">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 绑定已有账号到指定人员对话框 -->
+    <el-dialog
+      v-model="bindDialogVisible"
+      :title="`绑定账号给「${bindTargetOwner?.name || ''}」`"
+      width="620px"
+      destroy-on-close
+    >
+      <div class="bind-dialog-toolbar">
+        <el-input
+          v-model="bindSearchKeyword"
+          placeholder="搜索账号名称或平台..."
+          clearable
+          size="small"
+          prefix-icon="Search"
+          style="flex: 1"
+        />
+        <el-checkbox v-model="bindShowAssigned">显示已绑定其他人的账号（可转移）</el-checkbox>
+      </div>
+      <div class="bind-account-list">
+        <el-checkbox-group v-model="bindSelectedIds">
+          <div v-for="acc in bindCandidateAccounts" :key="acc.id" class="bind-account-item">
+            <el-checkbox :value="acc.id">
+              <div class="bind-acc-row">
+                <span class="bind-acc-platform">{{ acc.platform }}</span>
+                <span class="bind-acc-name">{{ acc.name }}</span>
+                <el-tag size="small" :type="acc.status === '正常' ? 'success' : 'danger'" effect="plain">
+                  {{ acc.status }}
+                </el-tag>
+                <el-tag
+                  v-if="accountStore.getAccountOwner(acc.id)"
+                  size="small"
+                  type="warning"
+                  effect="plain"
+                >
+                  当前归属：{{ accountStore.getAccountOwner(acc.id).owner_name }}
+                </el-tag>
+              </div>
+            </el-checkbox>
+          </div>
+        </el-checkbox-group>
+        <el-empty
+          v-if="bindCandidateAccounts.length === 0"
+          :description="bindShowAssigned ? '暂无可绑定的其他账号' : '暂无未绑定账号（可勾选上方选项从其他人名下转移）'"
+          :image-size="60"
+        />
+      </div>
+      <template #footer>
+        <span class="bind-footer-hint">已选 {{ bindSelectedIds.length }} 个账号（每个账号仅归属一人）</span>
+        <el-button @click="bindDialogVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="bindSubmitting"
+          :disabled="bindSelectedIds.length === 0"
+          @click="submitBindAccounts"
+        >
+          确认绑定
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 批量设置归属对话框 -->
+    <el-dialog
+      v-model="batchOwnerDialogVisible"
+      title="批量设置账号归属"
+      width="620px"
+      destroy-on-close
+    >
+      <div class="bind-dialog-toolbar">
+        <el-select
+          v-model="batchOwnerTargetId"
+          placeholder="选择目标人员（留空表示解除绑定）"
+          clearable
+          style="width: 260px"
+        >
+          <el-option
+            v-for="o in accountStore.owners"
+            :key="o.id"
+            :label="o.name"
+            :value="o.id"
+          />
+        </el-select>
+        <el-input
+          v-model="batchOwnerSearch"
+          placeholder="筛选账号..."
+          clearable
+          size="small"
+          prefix-icon="Search"
+          style="flex: 1"
+        />
+      </div>
+      <div class="bind-account-list">
+        <el-checkbox-group v-model="batchOwnerAccountIds">
+          <div v-for="acc in batchOwnerCandidates" :key="acc.id" class="bind-account-item">
+            <el-checkbox :value="acc.id">
+              <div class="bind-acc-row">
+                <span class="bind-acc-platform">{{ acc.platform }}</span>
+                <span class="bind-acc-name">{{ acc.name }}</span>
+                <el-tag
+                  size="small"
+                  :type="accountStore.getAccountOwner(acc.id) ? 'info' : 'warning'"
+                  effect="plain"
+                >
+                  {{ accountStore.getAccountOwner(acc.id)?.owner_name || '未绑定' }}
+                </el-tag>
+              </div>
+            </el-checkbox>
+          </div>
+        </el-checkbox-group>
+      </div>
+      <template #footer>
+        <span class="bind-footer-hint">已选 {{ batchOwnerAccountIds.length }} 个账号</span>
+        <el-button @click="batchOwnerDialogVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="batchOwnerSubmitting"
+          :disabled="batchOwnerAccountIds.length === 0"
+          @click="submitBatchOwner"
+        >
+          {{ batchOwnerTargetId ? '确认批量绑定' : '确认批量解绑' }}
+        </el-button>
+      </template>
+    </el-dialog>
 
     <!-- 新手引导（首次进入自动播放，可随时点右上角重看） -->
     <GuideTour
@@ -511,7 +900,7 @@
 
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick, h } from 'vue'
-import { Refresh, Loading, Link, Plus, Edit, Delete, Check, Folder, Key, CollectionTag, Close, Upload, SuccessFilled, CircleCheckFilled, CircleCloseFilled, Position, InfoFilled, Select, Search, Clock, Guide } from '@element-plus/icons-vue'
+import { Refresh, Loading, Link, Plus, Edit, Delete, Check, Folder, Key, CollectionTag, Close, Upload, SuccessFilled, CircleCheckFilled, CircleCloseFilled, Position, InfoFilled, Select, Search, Clock, Guide, User, DArrowLeft, DArrowRight } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { accountApi } from '@/api/account'
 import { useAccountStore } from '@/stores/account'
@@ -594,9 +983,12 @@ watch(() => accountStore.accounts, () => {
 
 let tagResizeObserver = null
 
-onMounted(() => {
-  fetchAccountsQuick()
-  accountStore.loadTags()
+onMounted(async () => {
+  await Promise.all([
+    fetchAccountsQuick(),
+    accountStore.loadTags(),
+    initOwnersAndDefaultFilter()
+  ])
   nextTick(() => {
     checkTagOverflow()
     tagResizeObserver = new ResizeObserver(() => checkTagOverflow())
@@ -636,18 +1028,260 @@ async function handleRemoveAccountTag(account, tag) {
   }
 }
 
+// ========== 账号拥有者（人员）侧边栏与绑定 ==========
+const ownerSidebarCollapsed = ref(false)
+const ownerSearchKeyword = ref('')
+// 'all' | 'unbound' | number(ownerId)
+const activeOwnerFilter = ref('all')
+const ownerColorPalette = ['#6366f1', '#06b6d4', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#ef4444', '#14b8a6']
+
+const initOwnersAndDefaultFilter = async () => {
+  await accountStore.loadOwners()
+  // 默认选中第一人；若暂无任何人员则回退「全部账号」
+  if (accountStore.owners.length > 0) {
+    activeOwnerFilter.value = accountStore.owners[0].id
+  } else {
+    activeOwnerFilter.value = 'all'
+  }
+}
+
+const getAccountOwnerId = (accountId) => {
+  return accountStore.ownerBindings[String(accountId)]?.owner_id ?? null
+}
+
+const selectOwnerFilter = (val) => {
+  activeOwnerFilter.value = val
+  activeTab.value = 'all'
+  currentPage.value = 1
+}
+
+const filteredOwners = computed(() => {
+  const kw = ownerSearchKeyword.value.trim().toLowerCase()
+  if (!kw) return accountStore.owners
+  return accountStore.owners.filter(
+    (o) => (o.name || '').toLowerCase().includes(kw) || (o.remark || '').toLowerCase().includes(kw)
+  )
+})
+
+const currentSelectedOwner = computed(() => {
+  if (typeof activeOwnerFilter.value !== 'number') return null
+  return accountStore.owners.find((o) => o.id === activeOwnerFilter.value) || null
+})
+
+// 基于当前本地账号实时统计每人的账号总数与异常数
+const ownerStatsMap = computed(() => {
+  const map = {}
+  accountStore.accounts.forEach((acc) => {
+    const oid = getAccountOwnerId(acc.id)
+    if (oid == null) return
+    if (!map[oid]) map[oid] = { total: 0, invalid: 0 }
+    map[oid].total += 1
+    if (acc.status === '异常') map[oid].invalid += 1
+  })
+  return map
+})
+
+const unboundCount = computed(() => {
+  return accountStore.accounts.filter((acc) => getAccountOwnerId(acc.id) == null).length
+})
+
+// 左侧选中人员对应的账号作用域
+const ownerScopedAccounts = computed(() => {
+  const all = accountStore.accounts
+  if (activeOwnerFilter.value === 'all') return all
+  if (activeOwnerFilter.value === 'unbound') {
+    return all.filter((a) => getAccountOwnerId(a.id) == null)
+  }
+  return all.filter((a) => getAccountOwnerId(a.id) === activeOwnerFilter.value)
+})
+
+// 新建 / 编辑人员弹窗
+const ownerDialogVisible = ref(false)
+const ownerDialogMode = ref('create')
+const ownerSubmitting = ref(false)
+const ownerForm = reactive({ id: null, name: '', remark: '', color: '#6366f1' })
+
+const openCreateOwnerDialog = () => {
+  ownerDialogMode.value = 'create'
+  ownerForm.id = null
+  ownerForm.name = ''
+  ownerForm.remark = ''
+  ownerForm.color = ownerColorPalette[accountStore.owners.length % ownerColorPalette.length]
+  ownerDialogVisible.value = true
+}
+
+const openEditOwnerDialog = (owner) => {
+  ownerDialogMode.value = 'edit'
+  ownerForm.id = owner.id
+  ownerForm.name = owner.name || ''
+  ownerForm.remark = owner.remark || ''
+  ownerForm.color = owner.color || '#6366f1'
+  ownerDialogVisible.value = true
+}
+
+const submitOwnerForm = async () => {
+  const name = (ownerForm.name || '').trim()
+  if (!name) {
+    ElMessage.warning('请输入人员姓名/花名')
+    return
+  }
+  ownerSubmitting.value = true
+  try {
+    if (ownerDialogMode.value === 'create') {
+      const res = await accountApi.createOwner({
+        name,
+        remark: ownerForm.remark.trim(),
+        color: ownerForm.color
+      })
+      const createdId = res.data?.id
+      await accountStore.loadOwners()
+      if (createdId) {
+        activeOwnerFilter.value = createdId
+      }
+      ElMessage.success(`已新建人员「${name}」`)
+    } else {
+      await accountApi.updateOwner(ownerForm.id, {
+        name,
+        remark: ownerForm.remark.trim(),
+        color: ownerForm.color
+      })
+      await accountStore.loadOwners()
+      ElMessage.success('人员信息已更新')
+    }
+    ownerDialogVisible.value = false
+  } finally {
+    ownerSubmitting.value = false
+  }
+}
+
+const handleDeleteOwner = async (owner) => {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除人员「${owner.name}」？删除后其名下已绑定的平台账号与登录态不会被删除，会自动回到「未绑定账号」。`,
+      '删除人员确认',
+      { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消' }
+    )
+    const res = await accountApi.deleteOwner(owner.id)
+    ElMessage.success(res.msg || '已删除人员')
+    await accountStore.loadOwners()
+    if (activeOwnerFilter.value === owner.id) {
+      activeOwnerFilter.value = accountStore.owners.length > 0 ? accountStore.owners[0].id : 'all'
+    }
+  } catch {
+    // 取消删除
+  }
+}
+
+// 单张账号卡片快捷改绑/解绑
+const handleChangeAccountOwner = async (account, ownerId) => {
+  const targetId = ownerId || null
+  try {
+    const res = await accountApi.setAccountOwner(account.id, targetId)
+    await accountStore.loadOwners()
+    ElMessage.success(res.msg || (targetId ? '已更新归属人' : '已解除绑定'))
+  } catch (e) {
+    console.error('设置账号归属失败:', e)
+  }
+}
+
+// 绑定已有账号弹窗
+const bindDialogVisible = ref(false)
+const bindTargetOwner = ref(null)
+const bindSearchKeyword = ref('')
+const bindShowAssigned = ref(false)
+const bindSelectedIds = ref([])
+const bindSubmitting = ref(false)
+
+const openBindAccountsDialog = (owner) => {
+  bindTargetOwner.value = owner
+  bindSearchKeyword.value = ''
+  bindShowAssigned.value = false
+  bindSelectedIds.value = []
+  bindDialogVisible.value = true
+}
+
+const bindCandidateAccounts = computed(() => {
+  const targetId = bindTargetOwner.value?.id
+  if (!targetId) return []
+  const kw = bindSearchKeyword.value.trim().toLowerCase()
+  return accountStore.accounts.filter((acc) => {
+    const oid = getAccountOwnerId(acc.id)
+    if (oid === targetId) return false
+    if (!bindShowAssigned.value && oid != null) return false
+    if (kw) {
+      return (
+        (acc.name || '').toLowerCase().includes(kw) ||
+        (acc.platform || '').toLowerCase().includes(kw)
+      )
+    }
+    return true
+  })
+})
+
+const submitBindAccounts = async () => {
+  if (!bindTargetOwner.value || !bindSelectedIds.value.length) return
+  bindSubmitting.value = true
+  try {
+    const res = await accountApi.bindAccountsToOwner(bindTargetOwner.value.id, bindSelectedIds.value, 'add')
+    await accountStore.loadOwners()
+    ElMessage.success(res.msg || '绑定成功')
+    bindDialogVisible.value = false
+  } finally {
+    bindSubmitting.value = false
+  }
+}
+
+// 批量设置归属弹窗
+const batchOwnerDialogVisible = ref(false)
+const batchOwnerTargetId = ref(null)
+const batchOwnerSearch = ref('')
+const batchOwnerAccountIds = ref([])
+const batchOwnerSubmitting = ref(false)
+
+const openBatchOwnerDialog = () => {
+  batchOwnerTargetId.value = currentSelectedOwner.value?.id ?? (accountStore.owners[0]?.id ?? null)
+  batchOwnerSearch.value = ''
+  // 若当前处于「未绑定」视图，默认预勾选全部未绑定账号方便快速批量分配
+  batchOwnerAccountIds.value =
+    activeOwnerFilter.value === 'unbound' ? ownerScopedAccounts.value.map((a) => a.id) : []
+  batchOwnerDialogVisible.value = true
+}
+
+const batchOwnerCandidates = computed(() => {
+  const kw = batchOwnerSearch.value.trim().toLowerCase()
+  const source = activeOwnerFilter.value === 'unbound' ? ownerScopedAccounts.value : accountStore.accounts
+  if (!kw) return source
+  return source.filter(
+    (a) => (a.name || '').toLowerCase().includes(kw) || (a.platform || '').toLowerCase().includes(kw)
+  )
+})
+
+const submitBatchOwner = async () => {
+  if (!batchOwnerAccountIds.value.length) return
+  batchOwnerSubmitting.value = true
+  try {
+    const res = await accountApi.setBatchAccountsOwner(batchOwnerAccountIds.value, batchOwnerTargetId.value || null)
+    await accountStore.loadOwners()
+    ElMessage.success(res.msg || '批量归属更新成功')
+    batchOwnerDialogVisible.value = false
+  } finally {
+    batchOwnerSubmitting.value = false
+  }
+}
+
 const activeTab = ref('all')
 const searchKeyword = ref('')
 const currentPage = ref(1)
 const pageSize = ref(12)
 
 const filterOptions = computed(() => {
+  const scoped = ownerScopedAccounts.value
   const counts = {}
-  accountStore.accounts.forEach(a => {
+  scoped.forEach(a => {
     counts[a.platform] = (counts[a.platform] || 0) + 1
   })
   return [
-    { label: '全部', value: 'all', count: accountStore.accounts.length },
+    { label: '全部', value: 'all', count: scoped.length },
     ...platformList.map(p => ({ label: p.name, value: p.name, count: counts[p.name] || 0 }))
   ].filter(opt => opt.value === 'all' || (opt.count && opt.count > 0))
 })
@@ -737,7 +1371,7 @@ const handleStatusClick = (row) => {
 }
 
 const filteredAccounts = computed(() => {
-  let accounts = accountStore.accounts
+  let accounts = ownerScopedAccounts.value
   if (activeTab.value !== 'all') {
     accounts = accounts.filter(a => a.platform === activeTab.value)
   }
@@ -943,6 +1577,14 @@ const submitImport = async () => {
       es.close()
       importEventSource = null
       ElMessage.success('导入成功')
+      // 若左侧正选中具体人员，自动将导入的账号绑定到该人员名下
+      if (typeof activeOwnerFilter.value === 'number' && payload.account_id) {
+        accountApi.setAccountOwner(payload.account_id, activeOwnerFilter.value)
+          .then(() => accountStore.loadOwners())
+          .catch(() => {})
+      } else {
+        accountStore.loadOwners()
+      }
       // 刷新账号列表
       fetchAccountsQuick()
       return
@@ -1017,6 +1659,7 @@ const handleDelete = (row) => {
       const response = await accountApi.deleteAccount(row.id)
       if (response.code === 200) {
         accountStore.deleteAccount(row.id)
+        accountStore.loadOwners()
         ElMessage({ type: 'success', message: '删除成功' })
       } else {
         ElMessage.error(response.msg || '删除失败')
@@ -1249,8 +1892,28 @@ const handleOpenCreatorCenter = async (row) => {
 }
 
 // LoginDialog 回调:登录成功后刷新账号列表(后端 sync_profile 已写库)
-const onLoginSuccess = ({ platform, accountId }) => {
-  fetchAccountsQuick()
+const onLoginSuccess = async ({ platform, accountId }) => {
+  const prevIds = new Set(accountStore.accounts.map((a) => a.id))
+  await fetchAccountsQuick()
+  // 若左侧选中了具体人员，自动将新增账号绑定到该人员名下
+  if (typeof activeOwnerFilter.value === 'number') {
+    const targetIds = []
+    if (accountId) {
+      targetIds.push(accountId)
+    } else {
+      accountStore.accounts.forEach((a) => {
+        if (!prevIds.has(a.id)) targetIds.push(a.id)
+      })
+    }
+    for (const id of targetIds) {
+      try {
+        await accountApi.setAccountOwner(id, activeOwnerFilter.value)
+      } catch (e) {
+        console.warn('自动绑定账号归属失败:', e)
+      }
+    }
+  }
+  await accountStore.loadOwners()
 }
 
 const onLoginFail = ({ platform, errMsg }) => {
@@ -2669,5 +3332,457 @@ const submitAccountForm = () => {
 .fade-up-leave-to {
   opacity: 0;
   transform: translateY(-12px);
+}
+
+/* ========== 左侧人员栏 + 右侧主内容分栏样式 ========== */
+.account-workspace {
+  display: flex;
+  gap: 18px;
+  align-items: flex-start;
+}
+
+.owner-sidebar {
+  width: 244px;
+  flex-shrink: 0;
+  background: rgba($overlay-rgb, 0.03);
+  border: 1px solid rgba($overlay-rgb, 0.09);
+  border-radius: 14px;
+  padding: 12px;
+  position: sticky;
+  top: 12px;
+  transition: width 0.2s ease, padding 0.2s ease;
+
+  &.collapsed {
+    width: 48px;
+    padding: 10px 6px;
+  }
+}
+
+.owner-sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.owner-sidebar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: $text-primary;
+}
+
+.owner-sidebar-tools {
+  display: flex;
+  gap: 6px;
+}
+
+.owner-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid rgba($overlay-rgb, 0.14);
+  background: rgba($overlay-rgb, 0.04);
+  color: $text-secondary;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.15s ease;
+
+  &:hover {
+    color: $text-primary;
+    background: rgba($overlay-rgb, 0.1);
+  }
+
+  &.primary {
+    color: #fff;
+    border-color: transparent;
+    background: $gradient-brand;
+  }
+
+  &.expand-only {
+    margin: 0 auto;
+  }
+}
+
+.owner-search-wrap {
+  margin-bottom: 10px;
+}
+
+.owner-nav-group,
+.owner-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.owner-list {
+  max-height: calc(100vh - 340px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.owner-divider {
+  margin: 10px 4px 6px;
+  font-size: 11px;
+  color: $text-muted;
+  letter-spacing: 0.3px;
+}
+
+.owner-item {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 10px;
+  padding: 8px 9px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  color: $text-primary;
+  position: relative;
+  transition: all 0.15s ease;
+
+  &:hover {
+    background: rgba($overlay-rgb, 0.06);
+
+    .owner-item-actions {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .owner-item-meta {
+      opacity: 0;
+    }
+  }
+
+  &.active {
+    background: rgba($brand-start, 0.14);
+    border-color: rgba($brand-start, 0.38);
+
+    .owner-item-name {
+      color: $brand-start;
+      font-weight: 600;
+    }
+  }
+}
+
+.owner-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+
+  &.lg {
+    width: 36px;
+    height: 36px;
+    font-size: 15px;
+    border-radius: 10px;
+  }
+
+  &.system-all {
+    background: linear-gradient(135deg, #6366f1, #8b5cf6);
+  }
+
+  &.system-unbound {
+    background: linear-gradient(135deg, #f59e0b, #f97316);
+  }
+}
+
+.owner-item-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.owner-item-name {
+  font-size: 13px;
+  color: $text-primary;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.owner-item-remark {
+  font-size: 11px;
+  color: $text-muted;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.owner-item-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  transition: opacity 0.15s ease;
+}
+
+.owner-count {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba($overlay-rgb, 0.08);
+  color: $text-secondary;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+
+  &.is-warning {
+    background: rgba(245, 158, 11, 0.18);
+    color: #d97706;
+  }
+}
+
+.owner-invalid-badge {
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(239, 68, 68, 0.16);
+  color: #ef4444;
+}
+
+.owner-item-actions {
+  position: absolute;
+  right: 8px;
+  display: inline-flex;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+
+.owner-mini-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid rgba($overlay-rgb, 0.14);
+  background: var(--el-bg-color);
+  color: $text-secondary;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+
+  &:hover {
+    color: $brand-start;
+    border-color: rgba($brand-start, 0.4);
+  }
+
+  &.danger:hover {
+    color: #ef4444;
+    border-color: rgba(239, 68, 68, 0.4);
+  }
+}
+
+.owner-empty {
+  text-align: center;
+  padding: 18px 8px;
+  font-size: 12px;
+  color: $text-muted;
+
+  p {
+    margin: 0 0 10px;
+  }
+}
+
+.account-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.owner-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border-radius: 12px;
+  background: rgba($brand-start, 0.08);
+  border: 1px solid rgba($brand-start, 0.22);
+
+  &.is-unbound {
+    background: rgba(245, 158, 11, 0.08);
+    border-color: rgba(245, 158, 11, 0.25);
+  }
+}
+
+.owner-context-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.owner-context-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 15px;
+  color: $text-primary;
+}
+
+.owner-context-remark {
+  font-size: 12px;
+  color: $text-muted;
+}
+
+.owner-context-tip {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: $text-secondary;
+}
+
+.owner-context-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.account-owner-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px 2px;
+}
+
+.account-owner-label {
+  font-size: 12px;
+  color: $text-muted;
+  flex-shrink: 0;
+}
+
+.account-owner-select {
+  flex: 1;
+  max-width: 210px;
+}
+
+.owner-opt-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.owner-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.owner-opt-remark {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+  margin-left: 4px;
+}
+
+.empty-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+}
+
+.owner-color-picker {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.color-swatch {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  transition: transform 0.15s ease;
+
+  &:hover {
+    transform: scale(1.1);
+  }
+
+  &.active {
+    border-color: var(--el-text-color-primary);
+    transform: scale(1.12);
+  }
+}
+
+.bind-dialog-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.bind-account-list {
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.bind-account-item {
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--el-border-color-lighter);
+
+  &:last-child {
+    border-bottom: none;
+  }
+}
+
+.bind-acc-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bind-acc-platform {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--el-color-primary);
+}
+
+.bind-acc-name {
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+
+.bind-footer-hint {
+  float: left;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  line-height: 32px;
+}
+
+@media (max-width: 900px) {
+  .account-workspace {
+    flex-direction: column;
+  }
+
+  .owner-sidebar {
+    width: 100%;
+    position: static;
+  }
 }
 </style>

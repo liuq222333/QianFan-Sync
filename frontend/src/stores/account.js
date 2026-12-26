@@ -71,6 +71,29 @@ export const useAccountStore = defineStore('account', () => {
       console.error('加载标签失败:', e)
     }
   }
+
+  // ── 账号拥有者（人员）与归属绑定 ──
+  const owners = ref([])
+  // { [String(accountId)]: { owner_id, owner_name, owner_color } }
+  const ownerBindings = ref({})
+  const unboundAccountCount = ref(0)
+
+  const loadOwners = async () => {
+    try {
+      const res = await accountApi.getOwners()
+      if (res.code === 200 && res.data) {
+        owners.value = res.data.owners || []
+        ownerBindings.value = res.data.bindings || {}
+        unboundAccountCount.value = res.data.unbound_count || 0
+      }
+    } catch (e) {
+      console.error('加载账号拥有者失败:', e)
+    }
+  }
+
+  const getAccountOwner = (accountId) => {
+    return ownerBindings.value[String(accountId)] || null
+  }
   
   return {
     accounts,
@@ -80,6 +103,11 @@ export const useAccountStore = defineStore('account', () => {
     deleteAccount,
     getAccountsByPlatform,
     allTags,
-    loadTags
+    loadTags,
+    owners,
+    ownerBindings,
+    unboundAccountCount,
+    loadOwners,
+    getAccountOwner
   }
 })

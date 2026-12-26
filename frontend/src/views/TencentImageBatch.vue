@@ -51,7 +51,40 @@
               <router-link class="tb-link" to="/account-management">去登录账号</router-link>
             </div>
           </div>
-          <p class="tb-hint">勾选平台后，将自动选中该平台下所有「已登录有效」的账号（也可逐个微调）。</p>
+          <p class="tb-hint">可先按人员筛选，勾选平台后将自动选中当前人员在该平台下所有「已登录有效」的账号（也可逐个微调）。</p>
+
+          <!-- 按人员筛选联动栏 -->
+          <div class="tb-owner-filter" v-if="owners.length || unboundCount > 0">
+            <span class="tb-owner-filter-label">按人员筛选：</span>
+            <el-select
+              v-model="selectedOwnerFilter"
+              size="small"
+              style="width: 240px"
+              @change="onOwnerFilterChange"
+            >
+              <el-option label="全部人员" value="all" />
+              <el-option
+                v-for="o in owners"
+                :key="o.id"
+                :label="`${o.name}（有效 ${o.valid_count} / 共 ${o.account_count}）`"
+                :value="o.id"
+              />
+              <el-option
+                v-if="unboundCount > 0"
+                :label="`未绑定账号（${unboundCount}）`"
+                value="unbound"
+              />
+            </el-select>
+            <el-button
+              v-if="selectedOwnerFilter !== 'all'"
+              link
+              type="primary"
+              size="small"
+              @click="selectAllForCurrentOwner"
+            >
+              一键全选此人有效账号
+            </el-button>
+          </div>
 
           <div class="tb-platform-list">
             <div
@@ -87,11 +120,18 @@
                     size="small"
                   >
                     {{ acc.name }}
+                    <span
+                      v-if="acc.owner_name && selectedOwnerFilter === 'all'"
+                      class="tb-acc-owner"
+                      :style="{ color: acc.owner_color || '#6366f1' }"
+                    >[{{ acc.owner_name }}]</span>
                     <span v-if="!acc.valid" class="tb-expired">(失效)</span>
                   </el-checkbox>
                 </el-checkbox-group>
               </div>
-              <div v-else class="tb-no-acc">暂无已添加账号</div>
+              <div v-else class="tb-no-acc">
+                {{ selectedOwnerFilter === 'all' ? '暂无已添加账号' : '当前筛选人员在此平台暂无账号' }}
+              </div>
             </div>
           </div>
         </section>
@@ -401,6 +441,10 @@ const rowsTableRef = ref(null)
 
 const platforms = ref([])
 const accountsByPlatform = ref({})
+const owners = ref([])
+const unboundCount = ref(0)
+// 'all' | 'unbound' | number(ownerId)
+const selectedOwnerFilter = ref('all')
 const selectedPlatforms = ref([])
 const selectedAccountIds = ref([])
 
@@ -443,11 +487,49 @@ const authTagType = computed(() => {
 })
 
 function accountsOf(pkey) {
-  return accountsByPlatform.value[pkey] || []
+  const list = accountsByPlatform.value[pkey] || []
+  if (selectedOwnerFilter.value === 'all') return list
+  if (selectedOwnerFilter.value === 'unbound') {
+    return list.filter((a) => a.owner_id == null)
+  }
+  return list.filter((a) => a.owner_id === selectedOwnerFilter.value)
 }
 
 function validAccountsOf(pkey) {
   return accountsOf(pkey).filter((a) => a.valid)
+}
+
+function onOwnerFilterChange() {
+  // 切换人员后，基于已选平台自动重选该人员名下对应平台的有效账号
+  const prevPlatforms = [...selectedPlatforms.value]
+  selectedAccountIds.value = []
+  const nextPlatforms = []
+  const nextIds = new Set()
+
+  const targetPlats = prevPlatforms.length ? prevPlatforms : platforms.value.map((p) => p.key)
+  for (const pkey of targetPlats) {
+    const validIds = validAccountsOf(pkey).map((a) => a.id)
+    if (validIds.length > 0) {
+      nextPlatforms.push(pkey)
+      validIds.forEach((id) => nextIds.add(id))
+    }
+  }
+  selectedPlatforms.value = nextPlatforms
+  selectedAccountIds.value = Array.from(nextIds)
+}
+
+function selectAllForCurrentOwner() {
+  const nextPlatforms = []
+  const nextIds = new Set()
+  for (const p of platforms.value) {
+    const validIds = validAccountsOf(p.key).map((a) => a.id)
+    if (validIds.length > 0) {
+      nextPlatforms.push(p.key)
+      validIds.forEach((id) => nextIds.add(id))
+    }
+  }
+  selectedPlatforms.value = nextPlatforms
+  selectedAccountIds.value = Array.from(nextIds)
 }
 
 function togglePlatform(pkey, checked) {
@@ -540,6 +622,8 @@ async function refreshConfig() {
   }
   platforms.value = data.platforms || []
   accountsByPlatform.value = data.accounts_by_platform || {}
+  owners.value = data.owners || []
+  unboundCount.value = data.unbound_count || 0
 
   // 若首次进入且尚未手动选平台，自动把有已登录账号的平台都勾上
   if (!selectedPlatforms.value.length) {
@@ -928,6 +1012,25 @@ onUnmounted(() => {
 .tb-expired {
   color: var(--el-color-danger);
   font-size: 11px;
+}
+
+.tb-owner-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.tb-owner-filter-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.tb-acc-owner {
+  font-size: 11px;
+  margin-left: 4px;
+  font-weight: 500;
 }
 
 .tb-no-acc {

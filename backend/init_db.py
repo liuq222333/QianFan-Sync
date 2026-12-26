@@ -438,6 +438,28 @@ def migrate_database():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_tbt_run ON tencent_batch_tasks(run_id)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_tbt_code_platform ON tencent_batch_tasks(row_code, platform, account_id)")
 
+    # 账号拥有者（人员）与归属绑定表（不改动 user_info 列，严格一对多：一个账号最多绑定一人）
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS account_owners (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        remark TEXT DEFAULT '',
+        color TEXT DEFAULT '#6366f1',
+        sort_order INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT '',
+        updated_at TEXT DEFAULT ''
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS account_owner_bindings (
+        account_id INTEGER PRIMARY KEY,
+        owner_id INTEGER NOT NULL,
+        bound_at TEXT DEFAULT '',
+        FOREIGN KEY (owner_id) REFERENCES account_owners(id) ON DELETE CASCADE
+    )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_aob_owner ON account_owner_bindings(owner_id)")
+
     conn.commit()
     conn.close()
 
