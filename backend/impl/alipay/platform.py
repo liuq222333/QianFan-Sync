@@ -461,6 +461,7 @@ class AlipayPlatform(BasePlatform):
             or "内容由AI生成"
         )
         music_title = kwargs.get("music_title", "") or ""
+        dry_run = bool(kwargs.get("dry_run", False))
 
         # 打印发布参数摘要
         logger.info("[发布参数] 标题: %s", title)
@@ -470,6 +471,7 @@ class AlipayPlatform(BasePlatform):
         logger.info("[发布参数] 账号数量: %d", len(account_file))
         logger.info("[发布参数] 作者声明: %s", author_statement or "无")
         logger.info("[发布参数] 音乐: %s", music_title or "无")
+        logger.info("[发布策略] 模式: %s", "演练(dry_run)" if dry_run else "正式发布")
 
         account_paths = [
             str(Path(BASE_DIR / "cookiesFile") / f) for f in account_file
@@ -489,6 +491,7 @@ class AlipayPlatform(BasePlatform):
                     desc=desc,
                     author_statement=author_statement,
                     music_title=music_title,
+                    dry_run=dry_run,
                 )
 
         logger.info("=" * 60)
@@ -504,6 +507,7 @@ class AlipayPlatform(BasePlatform):
         desc: str = "",
         author_statement: str = "内容由AI生成",
         music_title: str = "",
+        dry_run: bool = False,
     ):
         """一组图片上传到单个账号的完整流程。"""
         log_dir = Path(BASE_DIR / "logs")
@@ -569,6 +573,9 @@ class AlipayPlatform(BasePlatform):
                     logger.warning(
                         "[上传图集] 提交前截图失败(不影响发布): %s", e
                     )
+
+                if dry_run:
+                    raise RuntimeError("演练模式未实际发布，不计为发布成功")
 
                 # 7. 点击「确认发布」
                 await self._click_publish(page)

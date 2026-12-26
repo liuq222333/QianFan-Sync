@@ -222,7 +222,7 @@
               </div>
             </div>
 
-            <div class="tb-platform-list">
+            <div class="tb-platform-list tb-platform-grid">
               <div
                 v-for="plat in platforms"
                 :key="plat.key"
@@ -237,11 +237,12 @@
                     <span class="tb-plat-name">
                       <img v-if="platformLogos[plat.key]" :src="platformLogos[plat.key]" alt="" class="tb-plat-logo" />
                       <strong>{{ plat.name }}</strong>
-                      <el-tag size="small" effect="plain">{{ plat.mode === 'image' ? '图集' : '文章HTML' }}</el-tag>
+                      <el-tag size="small" effect="plain">{{ plat.mode === 'image' ? '图集' : '文章' }}</el-tag>
+                      <el-tag v-if="plat.supports_list_works === false" size="small" type="info" effect="plain">无抓链</el-tag>
                     </span>
                   </el-checkbox>
                   <span class="tb-acc-stat">
-                    已绑定有效账号 {{ boundValidCountOf(plat.key) }} 个
+                    {{ boundValidCountOf(plat.key) }} 有效
                   </span>
                 </div>
               </div>
@@ -469,11 +470,11 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="已发布状态" min-width="150">
+          <el-table-column label="已发布状态" min-width="170">
             <template #default="{ row }">
               <div class="tb-status-tags">
                 <el-tag
-                  v-for="p in platforms"
+                  v-for="p in displayStatusPlatforms(row)"
                   :key="p.key"
                   size="small"
                   :type="hasPublished(row, p.key) ? 'success' : 'info'"
@@ -673,12 +674,26 @@ import douyinLogo from '@/assets/logos/douyin.png'
 import xiaohongshuLogo from '@/assets/logos/xiaohongshu.png'
 import zhihuLogo from '@/assets/logos/zhihu.png'
 import baijiahaoLogo from '@/assets/logos/baijiahao.png'
+import kuaishouLogo from '@/assets/logos/kuaishou.png'
+import toutiaoLogo from '@/assets/logos/toutiao.png'
+import dayuLogo from '@/assets/logos/dayu.png'
+import csdnLogo from '@/assets/logos/csdn.png'
+import weixinGzhLogo from '@/assets/logos/weixin_gzh.png'
+import weiboLogo from '@/assets/logos/weibo.png'
+import alipayLogo from '@/assets/logos/alipay.png'
 
 const platformLogos = {
   douyin: douyinLogo,
   xiaohongshu: xiaohongshuLogo,
   zhihu: zhihuLogo,
-  baijiahao: baijiahaoLogo
+  baijiahao: baijiahaoLogo,
+  kuaishou: kuaishouLogo,
+  toutiao: toutiaoLogo,
+  dayu: dayuLogo,
+  csdn: csdnLogo,
+  weixin_gzh: weixinGzhLogo,
+  weibo: weiboLogo,
+  alipay: alipayLogo
 }
 
 const activeTab = ref('plan')
@@ -915,6 +930,12 @@ function hasPublished(row, pkey) {
   const sheetUrlVal = row.sheet_published?.[pkey]?.url
   const localArr = row.local_published?.[pkey] || []
   return Boolean(sheetUrlVal) || localArr.length > 0
+}
+
+function displayStatusPlatforms(row) {
+  const chosen = new Set(selectedPlatforms.value)
+  const list = platforms.value.filter((p) => chosen.has(p.key) || hasPublished(row, p.key))
+  return list.length ? list : platforms.value.slice(0, 4)
 }
 
 function onRowsSelectionChange(val) {
@@ -1748,5 +1769,17 @@ onUnmounted(() => {
 .tb-quota-acc.invalid {
   color: var(--el-color-danger);
   text-decoration: line-through;
+}
+
+.tb-platform-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .tb-platform-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

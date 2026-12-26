@@ -236,7 +236,11 @@ def write_cells_by_code(
                 failed_results.append({**upd, "ok": False, "error": f"表中未找到编号 {row_code}"})
                 continue
             if col_header not in header_to_col:
-                failed_results.append({**upd, "ok": False, "error": f"表中未找到列「{col_header}」"})
+                if upd.get("optional_col"):
+                    # 腾讯文档尚未新增该平台列时温和跳过，不阻断对接销售/发布日期及已有列的回写
+                    failed_results.append({**upd, "ok": True, "skipped_missing_col": True, "error": ""})
+                else:
+                    failed_results.append({**upd, "ok": False, "error": f"表中未找到列「{col_header}」"})
                 continue
 
             r_idx = code_to_row[row_code]

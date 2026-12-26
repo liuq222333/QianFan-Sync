@@ -57,39 +57,117 @@ _DRY_RUN_SENTINEL = "演练模式未实际发布"
 _AUTO_WRITEBACK_POLL_SECONDS = 90
 _AUTOPILOT_MAX_FAILS_PER_DAY = 2
 
-# 本次首批打通的 4 个图文/文章平台
+# 当前项目支持图文/文章发布的全部 11 个平台
 SUPPORTED_PLATFORMS: dict[str, dict[str, Any]] = {
     "douyin": {
         "key": "douyin",
         "id": 3,
         "name": "抖音",
         "mode": "image",
+        "min_title": 1,
         "max_title": 20,
         "max_tags": 5,
+        "supports_list_works": True,
     },
     "xiaohongshu": {
         "key": "xiaohongshu",
         "id": 1,
         "name": "小红书",
         "mode": "image",
+        "min_title": 1,
         "max_title": 20,
         "max_tags": 10,
+        "supports_list_works": True,
     },
     "zhihu": {
         "key": "zhihu",
         "id": 14,
         "name": "知乎",
         "mode": "article",
+        "min_title": 1,
         "max_title": 100,
         "max_tags": 3,
+        "supports_list_works": True,
     },
     "baijiahao": {
         "key": "baijiahao",
         "id": 6,
         "name": "百家号",
         "mode": "article",
+        "min_title": 2,
         "max_title": 64,
         "max_tags": 0,
+        "supports_list_works": True,
+    },
+    "kuaishou": {
+        "key": "kuaishou",
+        "id": 4,
+        "name": "快手",
+        "mode": "image",
+        "min_title": 1,
+        "max_title": 30,
+        "max_tags": 4,
+        "supports_list_works": True,
+    },
+    "toutiao": {
+        "key": "toutiao",
+        "id": 13,
+        "name": "今日头条",
+        "mode": "article",
+        "min_title": 2,
+        "max_title": 30,
+        "max_tags": 0,
+        "supports_list_works": True,
+    },
+    "dayu": {
+        "key": "dayu",
+        "id": 21,
+        "name": "大鱼号",
+        "mode": "article",
+        "min_title": 5,
+        "max_title": 50,
+        "max_tags": 0,
+        "supports_list_works": True,
+    },
+    "csdn": {
+        "key": "csdn",
+        "id": 15,
+        "name": "CSDN",
+        "mode": "article",
+        "min_title": 5,
+        "max_title": 100,
+        "max_tags": 6,
+        "supports_list_works": True,
+    },
+    "weixin_gzh": {
+        "key": "weixin_gzh",
+        "id": 17,
+        "name": "微信公众号",
+        "mode": "article",
+        "min_title": 1,
+        "max_title": 64,
+        "max_tags": 0,
+        "supports_list_works": True,
+    },
+    "weibo": {
+        "key": "weibo",
+        "id": 11,
+        "name": "微博",
+        "mode": "image",
+        "min_title": 1,
+        "max_title": 32,
+        "max_tags": 5,
+        "supports_list_works": True,
+    },
+    "alipay": {
+        "key": "alipay",
+        "id": 12,
+        "name": "支付宝",
+        "mode": "image",
+        "min_title": 1,
+        "max_title": 30,
+        "max_tags": 5,
+        "supports_list_works": False,
     },
 }
 
@@ -684,8 +762,14 @@ def _execute_single_task(
     url_paths = [m["url_path"] for m in materials]
 
     work_type = pcfg["mode"]  # 'image' or 'article'
-    max_title = pcfg["max_title"]
-    eff_title = title[:max_title] if title else content.splitlines()[0][:max_title] if content else task["row_code"]
+    min_title = int(pcfg.get("min_title") or 1)
+    max_title = int(pcfg["max_title"])
+    raw_title = title or (content.splitlines()[0].strip() if content else task["row_code"])
+    if len(raw_title) < min_title and content:
+        first_line = content.splitlines()[0].strip()
+        if first_line and first_line not in raw_title:
+            raw_title = f"{raw_title} {first_line}".strip()
+    eff_title = raw_title[:max_title]
 
     account_configs: dict[str, Any] = {
         "platform": pkey,
@@ -772,6 +856,9 @@ def _execute_single_task(
             else:
                 result = fn(**publish_kwargs)
             success = bool(result)
+            if success and dry_run:
+                dry_run_passed = True
+                err_msg = f"演练通过（{pcfg['name']} 演练模式跳过实际提交）"
         else:
             cover_local = ""
             if local_paths:
@@ -788,6 +875,9 @@ def _execute_single_task(
                 publish_kwargs["topics"] = tags[:3]
             if pkey == "baijiahao":
                 publish_kwargs["cover_mode"] = "single"
+            if pkey == "csdn":
+                # CSDN 发表模式要求至少 1 个、最多 6 个标签
+                publish_kwargs["tags"] = tags[:6] if tags else ["经验分享"]
             fn = platform_obj.publish_article
             if asyncio.iscoroutinefunction(fn):
                 result = asyncio.run(fn(**publish_kwargs))
@@ -957,7 +1047,7 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
             }
         )
 
-        # 3) 平台发布账号 & 发布链接
+        # 3) 平台发布账号 & 发布链接（表格尚未建新平台列时 optional_col=True 温和跳过不报错）
         col_pair = PLATFORM_SHEET_COLUMNS.get(r["platform"])
         if col_pair:
             acc_col, url_col = col_pair
@@ -970,6 +1060,7 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
                         "col_header": acc_col,
                         "value": r["account_name"],
                         "append_newline": True,
+                        "optional_col": True,
                     }
                 )
             if r["publish_url"]:
@@ -981,6 +1072,7 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
                         "col_header": url_col,
                         "value": r["publish_url"],
                         "append_newline": True,
+                        "optional_col": True,
                     }
                 )
 
@@ -1014,9 +1106,21 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
                     ("; ".join(errs), tid),
                 )
             else:
-                # 账号、对接销售、发布日期、链接都写了 -> done；仅写了前三项还没拿到链接 -> pending_url
+                # 账号、对接销售、发布日期、链接都写了 -> done；
+                # 若平台不支持 list_works（如支付宝）或表格暂未建该平台列，也直接 done 不空等链接；
+                # 否则仅写了前三项还没拿到链接 -> pending_url
                 has_url = bool((row["publish_url"] or "").strip())
-                new_status = "done" if has_url else "pending_url"
+                pcfg = SUPPORTED_PLATFORMS.get(row["platform"], {})
+                supports_url_sync = bool(pcfg.get("supports_list_works", True))
+                url_col_missing = any(
+                    it.get("field") == "account" and it.get("skipped_missing_col")
+                    for it in items
+                )
+                new_status = (
+                    "done"
+                    if (has_url or not supports_url_sync or url_col_missing)
+                    else "pending_url"
+                )
                 conn.execute(
                     "UPDATE tencent_batch_tasks SET writeback_status = ?, writeback_error = '' WHERE id = ?",
                     (new_status, tid),

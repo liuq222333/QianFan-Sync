@@ -688,6 +688,144 @@ def test_zhihu_publish_response_body_evicted_but_redirected_succeeds():
     asyncio.run(ZhihuPlatform._click_zhihu_publish(_FakePage(), is_scheduled=False))
 
 
+def test_expanded_11_platforms_csdn_tags_and_optional_writeback_cols(tmp_path, monkeypatch):
+    """验证全部 11 个图文/文章平台注册、CSDN 必填 tags 兜底、支付宝无抓链回写与缺列温和跳过。"""
+    expected_keys = {
+        "douyin",
+        "xiaohongshu",
+        "zhihu",
+        "baijiahao",
+        "kuaishou",
+        "toutiao",
+        "dayu",
+        "csdn",
+        "weixin_gzh",
+        "weibo",
+        "alipay",
+    }
+    assert set(tb.SUPPORTED_PLATFORMS.keys()) == expected_keys
+
+    db_file = tmp_path / "test_11.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE publish_batches (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                image_material_ids TEXT DEFAULT '[]',
+                landscape_cover_material_id TEXT DEFAULT '',
+                portrait_cover_material_id TEXT DEFAULT '',
+                account_count INTEGER NOT NULL DEFAULT 0,
+                success_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT DEFAULT '',
+                finished_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT '',
+                source TEXT DEFAULT ''
+            );
+            CREATE TABLE publish_details (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                account_id INTEGER,
+                account_name TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL DEFAULT '',
+                account_configs TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                error_message TEXT NOT NULL DEFAULT '',
+                publish_url TEXT NOT NULL DEFAULT '',
+                created_at TEXT DEFAULT '',
+                finished_at TEXT DEFAULT ''
+            );
+            """
+        )
+        conn.commit()
+    tb.ensure_tables()
+
+    monkeypatch.setattr(
+        tb,
+        "_ensure_docimg_material",
+        lambda conn, url, code, idx: {
+            "material_id": f"m-{idx}",
+            "stored_path": f"materials/{idx}.jpg",
+            "local_path": str(tmp_path / f"{idx}.jpg"),
+            "url_path": f"/api/materials/file/materials/{idx}.jpg",
+        },
+    )
+
+    # 1) CSDN 无话题时自动给兜底标签，且标题不足 5 字自动补正文首行
+    csdn_calls = {}
+
+    class _FakeCsdn:
+        def publish_article(self, **kwargs):
+            csdn_calls.update(kwargs)
+            return True
+
+    monkeypatch.setattr(tb, "get_platform", lambda pid: _FakeCsdn())
+    ok, _, _, _ = tb._execute_single_task(
+        task={
+            "run_id": "r11",
+            "row_code": "LYTW001",
+            "title": "短标",
+            "content": "这是补充的第一行正文内容用于满足最小标题字数",
+            "topics_raw": "",
+            "images_json": json.dumps(["https://docimg1.docs.qq.com/image/1.jpeg"]),
+            "platform": "csdn",
+            "account_id": 15,
+            "account_name": "CSDN号",
+            "account_file": "csdn.json",
+        },
+        dry_run=False,
+        html_layout="interleave",
+    )
+    assert ok is True
+    assert len(csdn_calls["title"]) >= 5
+    assert csdn_calls["tags"] == ["经验分享"]
+
+    # 2) 支付宝不支持 list_works 且腾讯文档未建「支付宝发布账号」列时，optional_col 温和跳过并标 done
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    with tb._connect() as conn:
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, auto_writeback, status) VALUES ('r12', ?, 0, 1, 'done')",
+            (sheet_url,),
+        )
+        conn.execute(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, platform, account_id, account_name,
+                 account_file, owner_id, owner_name, detail_id, status, writeback_status, finished_at)
+            VALUES ('t-ali', 'r12', ?, 'LYTW001', 'alipay', 12, '支付宝号',
+                    'ali.json', 1, '张晓宁', '', 'success', 'pending_account', '2026-12-26T12:30:00')
+            """,
+            (sheet_url,),
+        )
+        conn.commit()
+
+    def _fake_write_missing_alipay_col(url, updates):
+        results = []
+        written = 0
+        for u in updates:
+            if u["col_header"] == "支付宝发布账号":
+                assert u.get("optional_col") is True
+                results.append({**u, "ok": True, "skipped_missing_col": True, "error": ""})
+            else:
+                written += 1
+                results.append({**u, "ok": True, "error": ""})
+        return {"written": written, "results": results}
+
+    monkeypatch.setattr(tb, "write_cells_by_code", _fake_write_missing_alipay_col)
+    res = tb._perform_writeback(sheet_url, run_id="r12")
+    assert res["written"] == 2  # 对接销售 + 发布日期
+    with tb._connect() as conn:
+        t = conn.execute("SELECT writeback_status, writeback_error FROM tencent_batch_tasks WHERE id = 't-ali'").fetchone()
+        assert t["writeback_status"] == "done"
+        assert t["writeback_error"] == ""
+
+
 
 def test_autopilot_pick_next_round_daily_limit_and_rotation(tmp_path, monkeypatch):
     """验证连续自动托管：
