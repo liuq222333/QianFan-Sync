@@ -9,6 +9,21 @@ const request = axios.create({
   }
 })
 
+export const WORKSPACE_USER_STORAGE_KEY = 'qianfan_workspace_user'
+
+export function getWorkspaceUser() {
+  return (localStorage.getItem(WORKSPACE_USER_STORAGE_KEY) || '').trim()
+}
+
+export function setWorkspaceUser(username) {
+  const clean = String(username || '').trim()
+  if (clean) {
+    localStorage.setItem(WORKSPACE_USER_STORAGE_KEY, clean)
+  } else {
+    localStorage.removeItem(WORKSPACE_USER_STORAGE_KEY)
+  }
+}
+
 // 请求拦截器
 request.interceptors.request.use(
   (config) => {
@@ -16,6 +31,10 @@ request.interceptors.request.use(
     const token = localStorage.getItem('token')
     if (token) {
       config.headers.Authorization = `Bearer ${token}`
+    }
+    const wsUser = getWorkspaceUser()
+    if (wsUser) {
+      config.headers['X-Workspace-User'] = encodeURIComponent(wsUser)
     }
     return config
   },

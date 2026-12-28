@@ -36,9 +36,9 @@ def _resolve_material_video(material_id):
     若素材存储在本地，直接用 LocalStorage 解析路径（不受当前存储配置影响）。
     """
     import sqlite3
+    import db as _db
     db_path = BASE_DIR / "db" / "database.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    conn = _db.connect(db_path, row_factory=sqlite3.Row)
     row = conn.execute(
         "SELECT stored_path, storage_type FROM materials WHERE id = ?",
         (material_id,),

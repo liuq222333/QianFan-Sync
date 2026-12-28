@@ -4,7 +4,12 @@ Flask 在装饰器注册时捕获函数引用，monkeypatch `app._ensure_db` 无
 我们在 autouse fixture 里仅移除 `_ensure_db`（按函数名识别），让 monkeypatch
 真的能拦截。其他 before_request 钩子（如 `_before_publish`）保留。
 """
+import os
 import pytest
+
+# 测试默认强制走本地 SQLite，避免开发机 .env 指向服务器 PG17 时误操作生产库
+if os.environ.get("SAU_TEST_PG") != "1":
+    os.environ["SAU_DB_MODE"] = "sqlite"
 
 
 @pytest.fixture(autouse=True)

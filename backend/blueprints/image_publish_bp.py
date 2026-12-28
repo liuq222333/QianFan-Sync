@@ -14,6 +14,7 @@ from flask import Blueprint, jsonify, request
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from conf import BASE_DIR
+import db as _db
 from util._logger import get_channel_logger
 from storage import resolve_material_path
 
@@ -25,9 +26,7 @@ DB_PATH = BASE_DIR / "db" / "database.db"
 
 
 def _get_db():
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
-    return conn
+    return _db.connect(DB_PATH, row_factory=sqlite3.Row)
 
 
 # ========== 图片上传 ==========
@@ -37,7 +36,7 @@ def _get_db():
 def _update_image_publish_detail(detail_id, status, error_message=""):
     """更新单条 publish_details 状态，并聚合到 publish_batches"""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH) as conn:
             conn.execute(
                 "UPDATE publish_details SET status=?, finished_at=?, error_message=? WHERE id=?",
                 (status, datetime.now().isoformat(), error_message, detail_id)
@@ -114,30 +113,52 @@ def publish_images():
     account_configs = {k: v for k, v in config.items() if k not in excluded}
 
     try:
+        ws_user = _db.get_workspace_user()
         conn = _get_db()
-        # source 必须非空:历史列表默认过滤 source 为空且无新版封面字段的
-        # 批次(视为 v0.6.0 旧数据),图集明细不含 coverLandscape/videoLandscape,
-        # 不写 source 会被历史列表整体过滤掉(v0.6.0 时代的老 bug,图集记录
-        # 一直不可见)
-        conn.execute(
-            """INSERT OR IGNORE INTO publish_batches
-               (id, type, title, description, image_material_ids,
-                landscape_cover_material_id, portrait_cover_material_id,
-                account_count, status, created_at, updated_at, source)
-               VALUES (?, 'image', ?, ?, ?, ?, ?, 0, 'pending', ?, ?, 'image_publish')""",
-            (batch_id, title, description, json.dumps(image_ids, ensure_ascii=False),
-             data.get('landscapeCoverMaterialId', ''),
-             data.get('portraitCoverMaterialId', ''),
-             now, now)
-        )
-        conn.execute(
-            """INSERT INTO publish_details
-               (id, batch_id, account_id, account_name, platform, account_configs,
-                status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'running', ?)""",
-            (detail_id, batch_id, account_id, account_name, platform,
-             json.dumps(account_configs, ensure_ascii=False), now)
-        )
+        has_pb_ws = "workspace_user" in _db.get_table_columns(conn, "publish_batches")
+        has_pd_ws = "workspace_user" in _db.get_table_columns(conn, "publish_details")
+        if has_pb_ws:
+            conn.execute(
+                """INSERT OR IGNORE INTO publish_batches
+                   (id, type, title, description, image_material_ids,
+                    landscape_cover_material_id, portrait_cover_material_id,
+                    account_count, status, created_at, updated_at, source, workspace_user)
+                   VALUES (?, 'image', ?, ?, ?, ?, ?, 0, 'pending', ?, ?, 'image_publish', ?)""",
+                (batch_id, title, description, json.dumps(image_ids, ensure_ascii=False),
+                 data.get('landscapeCoverMaterialId', ''),
+                 data.get('portraitCoverMaterialId', ''),
+                 now, now, ws_user)
+            )
+        else:
+            conn.execute(
+                """INSERT OR IGNORE INTO publish_batches
+                   (id, type, title, description, image_material_ids,
+                    landscape_cover_material_id, portrait_cover_material_id,
+                    account_count, status, created_at, updated_at, source)
+                   VALUES (?, 'image', ?, ?, ?, ?, ?, 0, 'pending', ?, ?, 'image_publish')""",
+                (batch_id, title, description, json.dumps(image_ids, ensure_ascii=False),
+                 data.get('landscapeCoverMaterialId', ''),
+                 data.get('portraitCoverMaterialId', ''),
+                 now, now)
+            )
+        if has_pd_ws:
+            conn.execute(
+                """INSERT INTO publish_details
+                   (id, batch_id, account_id, account_name, platform, account_configs,
+                    status, created_at, workspace_user)
+                   VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)""",
+                (detail_id, batch_id, account_id, account_name, platform,
+                 json.dumps(account_configs, ensure_ascii=False), now, ws_user)
+            )
+        else:
+            conn.execute(
+                """INSERT INTO publish_details
+                   (id, batch_id, account_id, account_name, platform, account_configs,
+                    status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'running', ?)""",
+                (detail_id, batch_id, account_id, account_name, platform,
+                 json.dumps(account_configs, ensure_ascii=False), now)
+            )
         conn.commit()
         conn.close()
     except Exception as e:
@@ -318,14 +339,25 @@ def save_draft():
             title = _extract_image_draft_title(draft_data)
             channels_summary = _extract_image_channels_summary(draft_data)
             cover_path = _extract_image_draft_cover(draft_data)
-            cursor = conn.execute(
-                """INSERT INTO drafts (type, title, cover_path, draft_data, channels_summary)
-                   VALUES ('image', ?, ?, ?, ?)""",
-                (title, cover_path, json.dumps(draft_data, ensure_ascii=False),
-                 json.dumps(channels_summary, ensure_ascii=False))
-            )
+            ws_user = _db.get_workspace_user()
+            if "workspace_user" in _db.get_table_columns(conn, "drafts"):
+                cursor = conn.execute(
+                    """INSERT INTO drafts (type, title, cover_path, draft_data, channels_summary, workspace_user)
+                       VALUES ('image', ?, ?, ?, ?, ?)
+                       RETURNING id""",
+                    (title, cover_path, json.dumps(draft_data, ensure_ascii=False),
+                     json.dumps(channels_summary, ensure_ascii=False), ws_user)
+                )
+            else:
+                cursor = conn.execute(
+                    """INSERT INTO drafts (type, title, cover_path, draft_data, channels_summary)
+                       VALUES ('image', ?, ?, ?, ?)
+                       RETURNING id""",
+                    (title, cover_path, json.dumps(draft_data, ensure_ascii=False),
+                     json.dumps(channels_summary, ensure_ascii=False))
+                )
+            draft_id = cursor.fetchone()[0]
             conn.commit()
-            draft_id = cursor.lastrowid
             conn.close()
         return jsonify({"code": 200, "msg": "草稿保存成功", "data": {"id": draft_id}})
     except Exception as e:
@@ -488,30 +520,52 @@ def execute_publish():
     account_configs = {k: v for k, v in data.items() if k not in excluded}
 
     try:
+        ws_user = _db.get_workspace_user()
         conn = _get_db()
-        # source 必须非空:历史列表默认过滤 source 为空且无新版封面字段的
-        # 批次(视为 v0.6.0 旧数据),图集明细不含 coverLandscape/videoLandscape,
-        # 不写 source 会被历史列表整体过滤掉(v0.6.0 时代的老 bug,图集记录
-        # 一直不可见)
-        conn.execute(
-            """INSERT OR IGNORE INTO publish_batches
-               (id, type, title, description, image_material_ids,
-                landscape_cover_material_id, portrait_cover_material_id,
-                account_count, status, created_at, updated_at, source)
-               VALUES (?, 'image', ?, ?, ?, ?, ?, 0, 'pending', ?, ?, 'image_publish')""",
-            (batch_id, title, description, json.dumps(image_ids, ensure_ascii=False),
-             data.get('landscapeCoverMaterialId', ''),
-             data.get('portraitCoverMaterialId', ''),
-             now, now)
-        )
-        conn.execute(
-            """INSERT INTO publish_details
-               (id, batch_id, account_id, account_name, platform, account_configs,
-                status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'running', ?)""",
-            (detail_id, batch_id, account_id, account_name, platform_label,
-             json.dumps(account_configs, ensure_ascii=False), now)
-        )
+        has_pb_ws = "workspace_user" in _db.get_table_columns(conn, "publish_batches")
+        has_pd_ws = "workspace_user" in _db.get_table_columns(conn, "publish_details")
+        if has_pb_ws:
+            conn.execute(
+                """INSERT OR IGNORE INTO publish_batches
+                   (id, type, title, description, image_material_ids,
+                    landscape_cover_material_id, portrait_cover_material_id,
+                    account_count, status, created_at, updated_at, source, workspace_user)
+                   VALUES (?, 'image', ?, ?, ?, ?, ?, 0, 'pending', ?, ?, 'image_publish', ?)""",
+                (batch_id, title, description, json.dumps(image_ids, ensure_ascii=False),
+                 data.get('landscapeCoverMaterialId', ''),
+                 data.get('portraitCoverMaterialId', ''),
+                 now, now, ws_user)
+            )
+        else:
+            conn.execute(
+                """INSERT OR IGNORE INTO publish_batches
+                   (id, type, title, description, image_material_ids,
+                    landscape_cover_material_id, portrait_cover_material_id,
+                    account_count, status, created_at, updated_at, source)
+                   VALUES (?, 'image', ?, ?, ?, ?, ?, 0, 'pending', ?, ?, 'image_publish')""",
+                (batch_id, title, description, json.dumps(image_ids, ensure_ascii=False),
+                 data.get('landscapeCoverMaterialId', ''),
+                 data.get('portraitCoverMaterialId', ''),
+                 now, now)
+            )
+        if has_pd_ws:
+            conn.execute(
+                """INSERT INTO publish_details
+                   (id, batch_id, account_id, account_name, platform, account_configs,
+                    status, created_at, workspace_user)
+                   VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)""",
+                (detail_id, batch_id, account_id, account_name, platform_label,
+                 json.dumps(account_configs, ensure_ascii=False), now, ws_user)
+            )
+        else:
+            conn.execute(
+                """INSERT INTO publish_details
+                   (id, batch_id, account_id, account_name, platform, account_configs,
+                    status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'running', ?)""",
+                (detail_id, batch_id, account_id, account_name, platform_label,
+                 json.dumps(account_configs, ensure_ascii=False), now)
+            )
         conn.commit()
         conn.close()
     except Exception as e:
@@ -600,7 +654,7 @@ def batch_publish_image_drafts():
 
     from app import _get_db_path
     db_path = _get_db_path()
-    conn = sqlite3.connect(str(db_path))
+    conn = _db.connect(db_path)
     placeholders = ','.join('?' * len(draft_ids))
     rows = conn.execute(
         f"SELECT id, image_ids, account_configs FROM image_drafts WHERE id IN ({placeholders})",

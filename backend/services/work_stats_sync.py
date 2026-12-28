@@ -32,10 +32,11 @@ import re
 import sqlite3
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from conf import BASE_DIR
+import db as _db
 from util._logger import get_channel_logger
 
 # 使用项目统一的日志体系（标准库 logging，按 channel 分文件），
@@ -378,19 +379,24 @@ def _call_list_works(platform_id, cookie_file: str, limit: int, work_type: str):
     return normalize_works(works, work_type)
 
 
+def _utc_cutoff_str(days: int) -> str:
+    """返回 UTC 时间 (now - days) 的 'YYYY-MM-DD HH:MM:SS' 字符串，兼容 SQLite 与 PG17。"""
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _get_setting_int(key: str, default: int) -> int:
     """读 settings 表整型配置（workStatsSyncInterval / 窗口天数等）。
 
     缺失或非法值回退默认值；DB_PATH 为模块全局，测试可 patch。
     """
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH) as conn:
             row = conn.execute(
                 "SELECT value FROM settings WHERE key = ?", (key,)
             ).fetchone()
         if row and str(row[0]).strip() != "":
             return int(float(row[0]))
-    except (sqlite3.Error, ValueError, TypeError):
+    except (*_db.DatabaseError, ValueError, TypeError):
         pass
     return default
 
@@ -527,24 +533,32 @@ def _bind_round() -> None:
     if not _round_lock.acquire(blocking=False):
         return  # 已有手动/同步轮在执行
     try:
-        is_running = True
-        window_days = _get_setting_int("workStatsBindWindowDays", 2)
-        conn = sqlite3.connect(str(DB_PATH))
-        conn.row_factory = sqlite3.Row
-        try:
-            rows = conn.execute(
-                _DETAIL_SELECT
-                + " WHERE d.status='success' AND d.publish_url=''"
-                " AND COALESCE(d.work_id,'')='' AND COALESCE(d.bind_exhausted,0)=0"
-                " AND d.created_at >= datetime('now', ?)",
-                (f"-{window_days} day",),
-            ).fetchall()
-            if rows:
-                logger.info("[WorkStatsSync] 绑定轮: %d 个明细待绑定", len(rows))
-                _bind_details(conn, rows, datetime.now())
-                conn.commit()
-        finally:
-            conn.close()
+        with _db.advisory_lock("work_stats_bind") as got_dist_lock:
+            if not got_dist_lock:
+                return
+            is_running = True
+            window_days = _get_setting_int("workStatsBindWindowDays", 2)
+            saved_ws = _db.get_saved_workspace_user() if _db.is_postgres() else ""
+            conn = _db.connect(DB_PATH, row_factory=sqlite3.Row)
+            try:
+                ws_cond = ""
+                ws_params: tuple = (_utc_cutoff_str(window_days),)
+                if saved_ws and "workspace_user" in _db.get_table_columns(conn, "publish_details"):
+                    ws_cond = " AND d.workspace_user = ?"
+                    ws_params = (_utc_cutoff_str(window_days), saved_ws)
+                rows = conn.execute(
+                    _DETAIL_SELECT
+                    + " WHERE d.status='success' AND d.publish_url=''"
+                    " AND COALESCE(d.work_id,'')='' AND COALESCE(d.bind_exhausted,0)=0"
+                    f" AND d.created_at >= ?{ws_cond}",
+                    ws_params,
+                ).fetchall()
+                if rows:
+                    logger.info("[WorkStatsSync] 绑定轮: %d 个明细待绑定", len(rows))
+                    _bind_details(conn, rows, datetime.now())
+                    conn.commit()
+            finally:
+                conn.close()
     except Exception as exc:
         logger.warning("[WorkStatsSync] 绑定轮执行失败: %s", exc)
     finally:
@@ -626,70 +640,76 @@ def _sync_round(detail_ids=None, wait_lock: bool = False) -> bool:
     if not _round_lock.acquire(blocking=wait_lock):
         return False
     try:
-        is_running = True
-        conn = sqlite3.connect(str(DB_PATH))
-        conn.row_factory = sqlite3.Row
-        try:
-            conds = ["d.status = 'success'"]
-            params: list = []
-            if detail_ids:
-                placeholders = ",".join("?" * len(detail_ids))
-                conds.append(f"d.id IN ({placeholders})")
-                params.extend(detail_ids)
-            else:
-                window_days = _get_setting_int("workStatsSyncWindowDays", 30)
-                conds.append("d.created_at >= datetime('now', ?)")
-                params.append(f"-{window_days} day")
-            rows = conn.execute(
-                _DETAIL_SELECT + " WHERE " + " AND ".join(conds), params
-            ).fetchall()
+        with _db.advisory_lock("work_stats_sync") as got_dist_lock:
+            if not got_dist_lock and not detail_ids:
+                return False
+            is_running = True
+            conn = _db.connect(DB_PATH, row_factory=sqlite3.Row)
+            try:
+                conds = ["d.status = 'success'"]
+                params: list = []
+                if detail_ids:
+                    placeholders = ",".join("?" * len(detail_ids))
+                    conds.append(f"d.id IN ({placeholders})")
+                    params.extend(detail_ids)
+                else:
+                    window_days = _get_setting_int("workStatsSyncWindowDays", 30)
+                    conds.append("d.created_at >= ?")
+                    params.append(_utc_cutoff_str(window_days))
+                    saved_ws = _db.get_saved_workspace_user() if _db.is_postgres() else ""
+                    if saved_ws and "workspace_user" in _db.get_table_columns(conn, "publish_details"):
+                        conds.append("d.workspace_user = ?")
+                        params.append(saved_ws)
+                rows = conn.execute(
+                    _DETAIL_SELECT + " WHERE " + " AND ".join(conds), params
+                ).fetchall()
 
-            # 顺手清理超期快照（§3：90 天外删除，防表膨胀）
-            conn.execute(
-                "DELETE FROM publish_work_stats WHERE captured_at < datetime('now', ?)",
-                (f"-{_STATS_RETENTION_DAYS} day",),
-            )
-            # 立即提交：不要带着这把写锁进入下方组间 sleep / list_works（慢操作）
-            conn.commit()
+                # 顺手清理超期快照（§3：90 天外删除，防表膨胀）
+                conn.execute(
+                    "DELETE FROM publish_work_stats WHERE captured_at < ?",
+                    (_utc_cutoff_str(_STATS_RETENTION_DAYS),),
+                )
+                # 立即提交：不要带着这把写锁进入下方组间 sleep / list_works（慢操作）
+                conn.commit()
 
-            groups: dict[tuple, list[dict]] = {}
-            for r in rows:
-                d = dict(r)
-                groups.setdefault((d.get("account_id"), d.get("work_type") or ""), []).append(d)
+                groups: dict[tuple, list[dict]] = {}
+                for r in rows:
+                    d = dict(r)
+                    groups.setdefault((d.get("account_id"), d.get("work_type") or ""), []).append(d)
 
-            for idx, ((account_id, work_type), group) in enumerate(groups.items()):
-                try:
-                    first = group[0]
-                    platform_id = first.get("platform_id")
-                    cookie_file = (first.get("cookie_file") or "").strip()
-                    # user_info 查不到或 cookie 文件不存在 → 该组跳过
-                    cookie_path = (
-                        Path(BASE_DIR) / "cookiesFile" / cookie_file if cookie_file else None
-                    )
-                    if not platform_id or not cookie_path or not cookie_path.is_file():
-                        continue
-                    if idx > 0:
-                        time.sleep(random.uniform(3, 8))  # 组间随机间隔（风控保护）
+                for idx, ((account_id, work_type), group) in enumerate(groups.items()):
+                    try:
+                        first = group[0]
+                        platform_id = first.get("platform_id")
+                        cookie_file = (first.get("cookie_file") or "").strip()
+                        # user_info 查不到或 cookie 文件不存在 → 该组跳过
+                        cookie_path = (
+                            _db.ensure_cookie_file(cookie_file, DB_PATH) if cookie_file else None
+                        )
+                        if not platform_id or not cookie_path or not cookie_path.is_file():
+                            continue
+                        if idx > 0:
+                            time.sleep(random.uniform(3, 8))  # 组间随机间隔（风控保护）
 
-                    works = _call_list_works(platform_id, cookie_file, 50, work_type)
-                    if works is None:
-                        continue
-                    if works:
-                        _groups_seen_nonempty.add((platform_id, work_type, account_id))
+                        works = _call_list_works(platform_id, cookie_file, 50, work_type)
+                        if works is None:
+                            continue
+                        if works:
+                            _groups_seen_nonempty.add((platform_id, work_type, account_id))
 
-                    for d in group:
-                        _sync_one(conn, d, works)
-                    conn.commit()
-                except Exception as exc:
-                    # 单组失败不影响其它组（§2.3 步骤 5）
-                    logger.warning(
-                        "[WorkStatsSync] 同步组 (%s, %s) 执行失败: %s",
-                        account_id, work_type, exc,
-                    )
-        finally:
-            conn.close()
-        last_synced_at = datetime.now().isoformat(timespec="seconds")
-        return True
+                        for d in group:
+                            _sync_one(conn, d, works)
+                        conn.commit()
+                    except Exception as exc:
+                        # 单组失败不影响其它组（§2.3 步骤 5）
+                        logger.warning(
+                            "[WorkStatsSync] 同步组 (%s, %s) 执行失败: %s",
+                            account_id, work_type, exc,
+                        )
+            finally:
+                conn.close()
+            last_synced_at = datetime.now().isoformat(timespec="seconds")
+            return True
     finally:
         is_running = False
         _round_lock.release()
@@ -767,8 +787,7 @@ def trigger_bind(batch_id=None) -> list[dict]:
     global is_running
     try:
         is_running = True
-        conn = sqlite3.connect(str(DB_PATH))
-        conn.row_factory = sqlite3.Row
+        conn = _db.connect(DB_PATH, row_factory=sqlite3.Row)
         try:
             if batch_id:
                 # 手动补绑：清空退避计数，bind_exhausted 复位后立即重试
@@ -788,8 +807,8 @@ def trigger_bind(batch_id=None) -> list[dict]:
                     _DETAIL_SELECT
                     + " WHERE d.status='success' AND d.publish_url=''"
                     " AND COALESCE(d.work_id,'')='' AND COALESCE(d.bind_exhausted,0)=0"
-                    " AND d.created_at >= datetime('now', ?)",
-                    (f"-{window_days} day",),
+                    " AND d.created_at >= ?",
+                    (_utc_cutoff_str(window_days),),
                 ).fetchall()
             results = _bind_details(conn, rows, datetime.now())
             conn.commit()

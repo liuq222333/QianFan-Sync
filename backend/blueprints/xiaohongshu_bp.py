@@ -66,12 +66,14 @@ def _upload_test_video(page, video_path: str):
 
 def _get_cookie_path(cookie_file: str) -> str:
     """获取 cookie 文件的完整路径。"""
-    return str(Path(BASE_DIR / "cookiesFile" / cookie_file))
+    import db as _db
+    return str(_db.ensure_cookie_file(cookie_file))
 
 
 def _get_account_cookie_file(account_id: str) -> str | None:
     """从数据库按账号 id 取 cookie 文件名;account_id 为空则取任一小红书账号。"""
-    conn = sqlite3.connect(str(Path(BASE_DIR / "db" / "database.db")))
+    import db as _db
+    conn = _db.connect(BASE_DIR / "db" / "database.db")
     cursor = conn.cursor()
     if account_id:
         cursor.execute("SELECT filePath FROM user_info WHERE id = ?", (account_id,))

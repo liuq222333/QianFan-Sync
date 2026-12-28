@@ -217,6 +217,10 @@ function startLogin(platformKey, accountId = null) {
   if (accountId) {
     url += `&account_id=${encodeURIComponent(accountId)}`
   }
+  const wsUser = (localStorage.getItem('qianfan_workspace_user') || '').trim()
+  if (wsUser) {
+    url += `&workspace_user=${encodeURIComponent(wsUser)}`
+  }
 
   setCardStatus(platformKey, 'logging')
   // 若是 relogin 模式,由 startRelogin 单独处理 reloginStatus

@@ -101,7 +101,7 @@
         </div>
       </section>
 
-      <!-- 连续自动托管控制台（不限时间、重启默认暂停，点击后持续自动领稿+发布+自动回写） -->
+      <!-- 连续自动托管控制台（支持 6 天阶梯随机发文量 + 主/备用时间段随机定时 + 三层防风控间隔） -->
       <section class="tb-card tb-autopilot-card" :class="{ running: autopilotState.running }">
         <div class="tb-bar">
           <div class="tb-ap-title-row">
@@ -110,12 +110,21 @@
               {{ autopilotPhaseLabel }}
             </el-tag>
             <el-tag type="success" effect="plain" size="small">
-              自动回写链接：后台每 90 秒自动补写（无需手动点击）
+              自动回写链接：后台每 90 秒自动补写
             </el-tag>
           </div>
           <div class="tb-bar-right">
             <el-button size="small" :loading="autopilotLoading" @click="handleSaveAutopilotConfig">
               保存托管参数
+            </el-button>
+            <el-button
+              v-if="autopilotConfig.schedule_mode === 'time_windows'"
+              size="small"
+              plain
+              :loading="autopilotLoading"
+              @click="handleRegenerateSchedule"
+            >
+              重新生成今日时间表
             </el-button>
             <el-button
               v-if="autopilotState.running"
@@ -125,7 +134,7 @@
               :disabled="autopilotState.phase === 'running_round'"
               @click="handleTriggerAutopilotNow"
             >
-              跳过冷却立即发一轮
+              跳过等待立即发一轮
             </el-button>
             <el-button
               v-if="autopilotState.running"
@@ -148,22 +157,25 @@
           </div>
         </div>
 
+        <!-- 调度方式与阶梯配额模式 -->
         <div class="tb-ap-params">
           <div class="tb-ap-field">
+            <label>调度规律</label>
+            <el-radio-group v-model="autopilotConfig.schedule_mode" size="small">
+              <el-radio-button value="time_windows">时间段随机定时</el-radio-button>
+              <el-radio-button value="fixed_interval">固定间隔轮询</el-radio-button>
+            </el-radio-group>
+          </div>
+          <div class="tb-ap-field">
+            <label>每日篇数规则</label>
+            <el-radio-group v-model="autopilotConfig.quota_mode" size="small">
+              <el-radio-button value="ramp">6天阶梯随机(1-3 / 3-4 / 4-5)</el-radio-button>
+              <el-radio-button value="fixed">固定上限</el-radio-button>
+            </el-radio-group>
+          </div>
+          <div v-if="autopilotConfig.quota_mode === 'fixed'" class="tb-ap-field">
             <label>单账号上限/天</label>
             <el-input-number v-model="autopilotConfig.daily_limit" :min="1" :max="50" size="small" />
-          </div>
-          <div class="tb-ap-field">
-            <label>同人各平台间隔(分)</label>
-            <el-input-number v-model="autopilotConfig.same_owner_interval_min" :min="0" :max="120" size="small" />
-          </div>
-          <div class="tb-ap-field">
-            <label>不同人/每轮间隔(分)</label>
-            <el-input-number v-model="autopilotConfig.between_owners_interval_min" :min="1" :max="1440" size="small" />
-          </div>
-          <div class="tb-ap-field">
-            <label>空表巡检间隔(分)</label>
-            <el-input-number v-model="autopilotConfig.idle_poll_interval_min" :min="1" :max="240" size="small" />
           </div>
           <div class="tb-ap-field">
             <el-switch
@@ -172,6 +184,93 @@
               active-text="演练"
               inactive-text="正式发布"
             />
+          </div>
+        </div>
+
+        <!-- 主发送时间段 + 备用（其他）时间段 -->
+        <div v-if="autopilotConfig.schedule_mode === 'time_windows'" class="tb-ap-windows-wrap">
+          <div class="tb-ap-win-group">
+            <div class="tb-ap-win-head">
+              <span class="tb-ap-win-title">主发送时间段（按时长加权随机分配）</span>
+              <el-button link type="primary" size="small" @click="addTimeWindow('primary')">+ 添加时段</el-button>
+            </div>
+            <div class="tb-ap-win-list">
+              <div
+                v-for="(w, idx) in autopilotConfig.time_windows"
+                :key="`tw-${idx}`"
+                class="tb-ap-win-item"
+              >
+                <input v-model="w.start" type="time" class="tb-time-input" />
+                <span>至</span>
+                <input v-model="w.end" type="time" class="tb-time-input" />
+                <el-button
+                  v-if="autopilotConfig.time_windows.length > 1"
+                  link
+                  type="danger"
+                  size="small"
+                  @click="removeTimeWindow('primary', idx)"
+                >
+                  删除
+                </el-button>
+              </div>
+            </div>
+          </div>
+
+          <div class="tb-ap-win-group">
+            <div class="tb-ap-win-head">
+              <span class="tb-ap-win-title">其他/备用时间段（主时段排不下时自动启用）</span>
+              <el-button link type="warning" size="small" @click="addTimeWindow('fallback')">+ 添加备用时段</el-button>
+            </div>
+            <div v-if="autopilotConfig.fallback_windows.length" class="tb-ap-win-list">
+              <div
+                v-for="(w, idx) in autopilotConfig.fallback_windows"
+                :key="`fb-${idx}`"
+                class="tb-ap-win-item fallback"
+              >
+                <input v-model="w.start" type="time" class="tb-time-input" />
+                <span>至</span>
+                <input v-model="w.end" type="time" class="tb-time-input" />
+                <el-button
+                  link
+                  type="danger"
+                  size="small"
+                  @click="removeTimeWindow('fallback', idx)"
+                >
+                  删除
+                </el-button>
+              </div>
+            </div>
+            <span v-else class="tb-muted">未设置备用时间段（主时段放不下的任务将留待次日）</span>
+          </div>
+        </div>
+
+        <!-- 三层间隔与防风控参数 -->
+        <div class="tb-ap-params">
+          <div v-if="autopilotConfig.schedule_mode === 'time_windows'" class="tb-ap-field">
+            <label>相邻槽最小间隔(分)</label>
+            <el-input-number v-model="autopilotConfig.min_slot_gap_min" :min="3" :max="120" size="small" />
+          </div>
+          <div class="tb-ap-field">
+            <label>同人多平台间隔(分)</label>
+            <el-input-number v-model="autopilotConfig.same_owner_interval_min" :min="0" :max="120" size="small" />
+            <span class="tb-muted">+ 浮动</span>
+            <el-input-number v-model="autopilotConfig.same_owner_jitter_min" :min="0" :max="30" size="small" />
+            <span class="tb-muted">分</span>
+          </div>
+          <div class="tb-ap-field">
+            <label>不同人员间隔(分)</label>
+            <el-input-number v-model="autopilotConfig.between_owners_interval_min" :min="1" :max="1440" size="small" />
+            <span class="tb-muted">+ 浮动</span>
+            <el-input-number v-model="autopilotConfig.between_owners_jitter_min" :min="0" :max="60" size="small" />
+            <span class="tb-muted">分</span>
+          </div>
+          <div class="tb-ap-field">
+            <label>同账号发完间隔(分)</label>
+            <el-input-number v-model="autopilotConfig.same_account_min_interval_min" :min="0" :max="1440" size="small" />
+          </div>
+          <div class="tb-ap-field">
+            <label>空表巡检(分)</label>
+            <el-input-number v-model="autopilotConfig.idle_poll_interval_min" :min="1" :max="240" size="small" />
           </div>
         </div>
 
@@ -191,8 +290,51 @@
           </el-button>
         </div>
 
+        <!-- 今日随机定时时间轴 -->
+        <div
+          v-if="autopilotConfig.schedule_mode === 'time_windows' && dailySchedule"
+          class="tb-schedule-bar"
+        >
+          <div class="tb-schedule-head">
+            <span class="tb-quota-label">今日定时时间表（{{ dailySchedule.day }}）：</span>
+            <span class="tb-muted">
+              共 {{ dailySchedule.summary?.total || 0 }} 轮（主时段 {{ dailySchedule.summary?.primary_count || 0 }} /
+              备用时段 {{ dailySchedule.summary?.fallback_count || 0 }} · 待发 {{ dailySchedule.summary?.pending || 0 }} ·
+              已发 {{ dailySchedule.summary?.done || 0 }}）
+            </span>
+            <el-tag
+              v-if="(dailySchedule.summary?.unscheduled_count || 0) > 0"
+              size="small"
+              type="warning"
+              effect="plain"
+            >
+              仍有 {{ dailySchedule.summary.unscheduled_count }} 轮超出今日时段，留待次日
+            </el-tag>
+          </div>
+          <div v-if="dailySchedule.slots?.length" class="tb-slot-chips">
+            <div
+              v-for="sl in dailySchedule.slots"
+              :key="sl.id"
+              class="tb-slot-chip"
+              :class="[`status-${sl.status}`, sl.window_type === 'fallback' ? 'is-fallback' : '']"
+              :title="sl.note || `${sl.scheduled_at} (${sl.window_type === 'fallback' ? '备用时段' : '主时段'})`"
+            >
+              <span class="tb-slot-time">{{ formatSlotClock(sl.scheduled_at) }}</span>
+              <span v-if="sl.window_type === 'fallback'" class="tb-slot-badge">备</span>
+              <span class="tb-slot-meta">
+                {{ slotStatusShort(sl) }}
+              </span>
+            </div>
+          </div>
+          <div v-else class="tb-muted" style="margin-top: 4px">
+            今日暂无待排入的发送时间槽（可能已达今日配额或今日主/备用时段均已结束）
+          </div>
+        </div>
+
         <div v-if="todayQuota.length" class="tb-quota-bar">
-          <span class="tb-quota-label">今日配额：</span>
+          <span class="tb-quota-label">
+            今日账号配额{{ autopilotConfig.quota_mode === 'ramp' ? '（6天阶梯随机）' : '' }}：
+          </span>
           <div v-for="o in todayQuota" :key="o.owner_id" class="tb-quota-owner">
             <el-tag size="small" :type="o.owner_type === 'enterprise' ? 'warning' : 'success'" effect="light">
               {{ o.owner_type === 'enterprise' ? '企' : '个' }}·{{ o.owner_name }}
@@ -201,9 +343,13 @@
               v-for="a in o.accounts"
               :key="a.account_id"
               class="tb-quota-acc"
-              :class="{ full: a.remaining === 0, invalid: !a.valid }"
+              :class="{ full: a.remaining === 0, invalid: !a.valid, cooling: Boolean(a.cooldown_until) }"
+              :title="`历史已发 ${a.sent_days} 天 · 第${a.week_stage}周(${a.min_limit}~${a.max_limit}篇/天)${a.cooldown_until ? ' · 冷却至 ' + formatSlotClock(a.cooldown_until) : ''}`"
             >
-              {{ a.platform_name }} {{ a.used }}/{{ a.limit }}
+              {{ a.platform_name }}
+              <small v-if="autopilotConfig.quota_mode === 'ramp'" class="tb-quota-stage">W{{ a.week_stage }}·{{ a.sent_days }}天</small>
+              {{ a.used }}/{{ a.limit }}
+              <small v-if="a.cooldown_until" class="tb-quota-cd">冷至{{ formatSlotClock(a.cooldown_until).slice(0, 5) }}</small>
             </span>
           </div>
         </div>
@@ -743,6 +889,22 @@
               </span>
             </template>
           </el-table-column>
+          <el-table-column label="操作" width="88" fixed="right" align="center">
+            <template #default="{ row }">
+              <el-button
+                v-if="row.status === 'failed'"
+                size="small"
+                type="warning"
+                plain
+                :loading="retryingTaskId === row.id"
+                :disabled="['queued', 'running'].includes(currentRun.status) || Boolean(retryingTaskId)"
+                @click="handleRetryTask(row)"
+              >
+                重试
+              </el-button>
+              <span v-else class="tb-muted">-</span>
+            </template>
+          </el-table-column>
         </el-table>
       </section>
     </template>
@@ -829,14 +991,26 @@ const writebackLoading = ref(false)
 const runs = ref([])
 const currentRun = ref(null)
 const currentTasks = ref([])
+const retryingTaskId = ref('')
 let pollTimer = null
 
 // 连续自动托管状态
 const autopilotLoading = ref(false)
 const autopilotConfig = ref({
+  schedule_mode: 'time_windows',
+  time_windows: [
+    { start: '06:00', end: '10:00' },
+    { start: '14:00', end: '16:00' }
+  ],
+  fallback_windows: [{ start: '10:00', end: '12:00' }],
+  min_slot_gap_min: 3,
+  quota_mode: 'ramp',
   daily_limit: 2,
   same_owner_interval_min: 1,
-  between_owners_interval_min: 60,
+  same_owner_jitter_min: 1,
+  between_owners_interval_min: 5,
+  between_owners_jitter_min: 3,
+  same_account_min_interval_min: 60,
   idle_poll_interval_min: 10,
   dry_run: false
 })
@@ -848,6 +1022,7 @@ const autopilotState = ref({
   message: '已停止（重启软件后默认停止，点击「开启连续自动托管」后启动）'
 })
 const todayQuota = ref([])
+const dailySchedule = ref(null)
 let autopilotTimer = null
 
 const autopilotPhaseLabel = computed(() => {
@@ -855,8 +1030,11 @@ const autopilotPhaseLabel = computed(() => {
     {
       stopped: '已停止',
       idle: '巡检中',
+      waiting_slot: '等待定时槽',
+      waiting_tomorrow: '等待次日时段',
+      account_cooldown: '同账号冷却中',
       running_round: '正在发布本轮',
-      cooling: '轮次冷却中',
+      cooling: '不同人冷却中',
       quota_full: '今日配额已满',
       no_content: '暂无待发图文',
       waiting_manual: '等待手动任务',
@@ -869,7 +1047,9 @@ const autopilotTagType = computed(() => {
   if (!autopilotState.value.running) return 'info'
   if (autopilotState.value.phase === 'running_round') return 'primary'
   if (autopilotState.value.phase === 'error') return 'danger'
-  if (autopilotState.value.phase === 'quota_full') return 'warning'
+  if (['quota_full', 'account_cooldown', 'waiting_tomorrow'].includes(autopilotState.value.phase)) {
+    return 'warning'
+  }
   return 'success'
 })
 
@@ -1343,6 +1523,20 @@ async function handleRetryRun() {
   await selectRun(currentRun.value.id)
 }
 
+async function handleRetryTask(task) {
+  if (!currentRun.value || !task?.id || retryingTaskId.value) return
+  retryingTaskId.value = task.id
+  try {
+    const res = await tencentBatchApi.retryTask(currentRun.value.id, task.id)
+    ElMessage.success(res.msg || '已重新入队该任务')
+    await selectRun(currentRun.value.id)
+  } catch {
+    // 错误提示已由请求拦截器统一处理
+  } finally {
+    retryingTaskId.value = ''
+  }
+}
+
 async function handleWriteback(includeAllSuccess = false) {
   if (!currentRun.value) return
   writebackLoading.value = true
@@ -1393,22 +1587,70 @@ function wbTag(s) {
   return { none: 'info', pending_account: 'warning', pending_url: 'warning', done: 'success', failed: 'danger' }[s] || 'info'
 }
 
+function applyAutopilotPayload(d, applyConfig = false) {
+  if (!d) return
+  if (d.state) autopilotState.value = d.state
+  if (d.today_quota) todayQuota.value = d.today_quota
+  if (d.daily_schedule !== undefined) dailySchedule.value = d.daily_schedule
+  if (d.auto_writeback_daemon) autoWritebackDaemon.value = d.auto_writeback_daemon
+  if (applyConfig && d.config) {
+    autopilotConfig.value = {
+      schedule_mode: d.config.schedule_mode || 'time_windows',
+      time_windows: Array.isArray(d.config.time_windows) && d.config.time_windows.length
+        ? d.config.time_windows.map((w) => ({ start: w.start, end: w.end }))
+        : [{ start: '06:00', end: '10:00' }],
+      fallback_windows: Array.isArray(d.config.fallback_windows)
+        ? d.config.fallback_windows.map((w) => ({ start: w.start, end: w.end }))
+        : [],
+      min_slot_gap_min: d.config.min_slot_gap_min ?? 3,
+      quota_mode: d.config.quota_mode || 'ramp',
+      daily_limit: d.config.daily_limit ?? 2,
+      same_owner_interval_min: d.config.same_owner_interval_min ?? 1,
+      same_owner_jitter_min: d.config.same_owner_jitter_min ?? 1,
+      between_owners_interval_min: d.config.between_owners_interval_min ?? 5,
+      between_owners_jitter_min: d.config.between_owners_jitter_min ?? 3,
+      same_account_min_interval_min: d.config.same_account_min_interval_min ?? 60,
+      idle_poll_interval_min: d.config.idle_poll_interval_min ?? 10,
+      dry_run: Boolean(d.config.dry_run)
+    }
+  }
+}
+
+function addTimeWindow(kind) {
+  if (kind === 'fallback') {
+    autopilotConfig.value.fallback_windows.push({ start: '10:00', end: '12:00' })
+  } else {
+    autopilotConfig.value.time_windows.push({ start: '14:00', end: '16:00' })
+  }
+}
+
+function removeTimeWindow(kind, idx) {
+  if (kind === 'fallback') {
+    autopilotConfig.value.fallback_windows.splice(idx, 1)
+  } else if (autopilotConfig.value.time_windows.length > 1) {
+    autopilotConfig.value.time_windows.splice(idx, 1)
+  }
+}
+
+function formatSlotClock(iso) {
+  return iso ? String(iso).replace('T', ' ').slice(11, 19) : ''
+}
+
+function slotStatusShort(sl) {
+  if (sl.status === 'done') {
+    return sl.owner_name ? `${sl.owner_name}·${sl.row_code || '已发'}` : '已发'
+  }
+  if (sl.status === 'running') {
+    return sl.owner_name ? `发中·${sl.owner_name}` : '发布中'
+  }
+  if (sl.status === 'skipped') return '跳过'
+  return '待发'
+}
+
 async function loadAutopilotStatus(applyConfig = false) {
   try {
     const res = await tencentBatchApi.getAutopilotStatus()
-    const d = res.data || {}
-    if (d.state) autopilotState.value = d.state
-    if (d.today_quota) todayQuota.value = d.today_quota
-    if (d.auto_writeback_daemon) autoWritebackDaemon.value = d.auto_writeback_daemon
-    if (applyConfig && d.config) {
-      autopilotConfig.value = {
-        daily_limit: d.config.daily_limit ?? 2,
-        same_owner_interval_min: d.config.same_owner_interval_min ?? 1,
-        between_owners_interval_min: d.config.between_owners_interval_min ?? 60,
-        idle_poll_interval_min: d.config.idle_poll_interval_min ?? 10,
-        dry_run: Boolean(d.config.dry_run)
-      }
-    }
+    applyAutopilotPayload(res.data, applyConfig)
     scheduleAutopilotPolling()
   } catch {
     // 忽略静默轮询异常
@@ -1431,9 +1673,17 @@ function buildAutopilotPayload() {
   return {
     sheet_url: sheetUrl.value.trim(),
     platforms: selectedPlatforms.value.length ? selectedPlatforms.value : platforms.value.map((p) => p.key),
+    schedule_mode: autopilotConfig.value.schedule_mode,
+    time_windows: autopilotConfig.value.time_windows,
+    fallback_windows: autopilotConfig.value.fallback_windows,
+    min_slot_gap_min: autopilotConfig.value.min_slot_gap_min,
+    quota_mode: autopilotConfig.value.quota_mode,
     daily_limit: autopilotConfig.value.daily_limit,
     same_owner_interval_min: autopilotConfig.value.same_owner_interval_min,
+    same_owner_jitter_min: autopilotConfig.value.same_owner_jitter_min,
     between_owners_interval_min: autopilotConfig.value.between_owners_interval_min,
+    between_owners_jitter_min: autopilotConfig.value.between_owners_jitter_min,
+    same_account_min_interval_min: autopilotConfig.value.same_account_min_interval_min,
     idle_poll_interval_min: autopilotConfig.value.idle_poll_interval_min,
     html_layout: htmlLayout.value,
     dry_run: autopilotConfig.value.dry_run,
@@ -1445,9 +1695,19 @@ async function handleSaveAutopilotConfig() {
   autopilotLoading.value = true
   try {
     const res = await tencentBatchApi.saveAutopilotConfig(buildAutopilotPayload())
-    if (res.data?.state) autopilotState.value = res.data.state
-    if (res.data?.today_quota) todayQuota.value = res.data.today_quota
+    applyAutopilotPayload(res.data, true)
     ElMessage.success(res.msg || '托管参数已保存')
+  } finally {
+    autopilotLoading.value = false
+  }
+}
+
+async function handleRegenerateSchedule() {
+  autopilotLoading.value = true
+  try {
+    const res = await tencentBatchApi.regenerateAutopilotSchedule()
+    applyAutopilotPayload(res.data, false)
+    ElMessage.success(res.msg || '已重新生成今日时间表')
   } finally {
     autopilotLoading.value = false
   }
@@ -1459,9 +1719,18 @@ async function handleStartAutopilot() {
     return
   }
   if (!autopilotConfig.value.dry_run) {
+    const quotaText = autopilotConfig.value.quota_mode === 'ramp'
+      ? '6天阶梯随机(第1周1-3篇 / 第2周3-4篇 / 第3周+4-5篇)'
+      : `每账号固定上限 ${autopilotConfig.value.daily_limit} 条/天`
+    const winText = autopilotConfig.value.schedule_mode === 'time_windows'
+      ? `主时段 ${autopilotConfig.value.time_windows.map((w) => `${w.start}-${w.end}`).join('、')}` +
+        (autopilotConfig.value.fallback_windows.length
+          ? `（备用 ${autopilotConfig.value.fallback_windows.map((w) => `${w.start}-${w.end}`).join('、')}）`
+          : '')
+      : `不同人间隔 ${autopilotConfig.value.between_owners_interval_min}+0~${autopilotConfig.value.between_owners_jitter_min} 分钟`
     try {
       await ElMessageBox.confirm(
-        `将开启连续自动托管（正式发布）：每账号上限 ${autopilotConfig.value.daily_limit} 条/天，同人平台间隔 ${autopilotConfig.value.same_owner_interval_min} 分钟，不同人间隔 ${autopilotConfig.value.between_owners_interval_min} 分钟，发布后自动回写腾讯文档。确认开启？`,
+        `将开启连续自动托管（正式发布）：${quotaText}；${winText}；同人多平台间隔 ${autopilotConfig.value.same_owner_interval_min}+0~${autopilotConfig.value.same_owner_jitter_min} 分钟，同账号发完满 ${autopilotConfig.value.same_account_min_interval_min} 分钟再发下一篇，发布后自动回写腾讯文档。确认开启？`,
         '确认开启连续自动托管',
         { type: 'warning', confirmButtonText: '开启托管', cancelButtonText: '取消' }
       )
@@ -1472,8 +1741,7 @@ async function handleStartAutopilot() {
   autopilotLoading.value = true
   try {
     const res = await tencentBatchApi.startAutopilot(buildAutopilotPayload())
-    if (res.data?.state) autopilotState.value = res.data.state
-    if (res.data?.today_quota) todayQuota.value = res.data.today_quota
+    applyAutopilotPayload(res.data, true)
     scheduleAutopilotPolling()
     ElMessage.success(res.msg || '连续自动托管已开启')
   } finally {
@@ -1485,7 +1753,7 @@ async function handleStopAutopilot() {
   autopilotLoading.value = true
   try {
     const res = await tencentBatchApi.stopAutopilot()
-    if (res.data?.state) autopilotState.value = res.data.state
+    applyAutopilotPayload(res.data, false)
     scheduleAutopilotPolling()
     ElMessage.info(res.msg || '已停止连续自动托管')
   } finally {
@@ -1495,7 +1763,7 @@ async function handleStopAutopilot() {
 
 async function handleTriggerAutopilotNow() {
   const res = await tencentBatchApi.triggerAutopilotNow()
-  if (res.data?.state) autopilotState.value = res.data.state
+  applyAutopilotPayload(res.data, false)
   ElMessage.success(res.msg || '已立即触发下一轮')
 }
 
@@ -1985,6 +2253,159 @@ onUnmounted(() => {
 .tb-quota-acc.invalid {
   color: var(--el-color-danger);
   text-decoration: line-through;
+}
+
+.tb-quota-acc.cooling {
+  color: var(--el-color-primary);
+}
+
+.tb-quota-stage {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+  margin: 0 2px;
+}
+
+.tb-quota-cd {
+  font-size: 11px;
+  color: var(--el-color-warning-dark-2);
+  margin-left: 3px;
+}
+
+.tb-ap-windows-wrap {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+@media (max-width: 900px) {
+  .tb-ap-windows-wrap {
+    grid-template-columns: 1fr;
+  }
+}
+
+.tb-ap-win-group {
+  background: var(--el-fill-color-lighter);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.tb-ap-win-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.tb-ap-win-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--el-text-color-regular);
+}
+
+.tb-ap-win-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tb-ap-win-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.tb-ap-win-item.fallback {
+  border-color: var(--el-color-warning-light-5);
+}
+
+.tb-time-input {
+  border: none;
+  background: transparent;
+  font-size: 12px;
+  color: var(--el-text-color-primary);
+  outline: none;
+  width: 78px;
+}
+
+.tb-schedule-bar {
+  margin-top: 10px;
+  padding: 8px 10px;
+  background: var(--el-fill-color-lighter);
+  border-radius: 8px;
+}
+
+.tb-schedule-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+
+.tb-slot-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tb-slot-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  border: 1px solid var(--el-border-color);
+  background: var(--el-bg-color);
+}
+
+.tb-slot-chip.is-fallback {
+  border-color: var(--el-color-warning-light-3);
+  background: var(--el-color-warning-light-9);
+}
+
+.tb-slot-chip.status-done {
+  border-color: var(--el-color-success-light-5);
+  background: var(--el-color-success-light-9);
+  color: var(--el-color-success-dark-2);
+}
+
+.tb-slot-chip.status-running {
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+
+.tb-slot-chip.status-skipped {
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+
+.tb-slot-time {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+}
+
+.tb-slot-badge {
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--el-color-warning);
+  color: #fff;
+}
+
+.tb-slot-meta {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
 }
 
 .tb-platform-grid {

@@ -364,7 +364,9 @@ function startRelogin(card) {
 
   const tempId = crypto.randomUUID()
   const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5409'
-  const url = `${baseUrl}/login?type=${card.type}&id=${encodeURIComponent(tempId)}&account_id=${encodeURIComponent(card.id)}`
+  const wsUser = (localStorage.getItem('qianfan_workspace_user') || '').trim()
+  const wsPart = wsUser ? `&workspace_user=${encodeURIComponent(wsUser)}` : ''
+  const url = `${baseUrl}/login?type=${card.type}&id=${encodeURIComponent(tempId)}&account_id=${encodeURIComponent(card.id)}${wsPart}`
 
   const es = new EventSource(url)
   eventSources.set(card.id, es)

@@ -37,8 +37,9 @@ def get_account_name_by_cookie_file(cookie_filename: str) -> str:
     if not cookie_filename:
         return ""
     try:
+        import db as _db
         db_path = Path(BASE_DIR / "db" / "database.db")
-        with sqlite3.connect(db_path) as conn:
+        with _db.connect(db_path) as conn:
             row = conn.execute(
                 "SELECT userName FROM user_info WHERE filePath = ?",
                 (cookie_filename,),
@@ -1360,7 +1361,8 @@ async def save_login_result(
 
     if account_id:
         # Re-login: update existing record's cookie file
-        with sqlite3.connect(db_path) as conn:
+        import db as _db
+        with _db.connect(db_path) as conn:
             row = conn.execute(
                 'SELECT filePath FROM user_info WHERE id = ?', (account_id,)
             ).fetchone()
@@ -1382,7 +1384,8 @@ async def save_login_result(
     # 3. Write to database
     # 注意:不再写入 fans/likes/follows 旧字段(已废弃),仅写 userName/avatar/stats。
     # 旧的 fans/likes/follows 保留在表中以备历史数据,但新数据不再更新。
-    with sqlite3.connect(db_path) as conn:
+    import db as _db
+    with _db.connect(db_path) as conn:
         if account_id:
             conn.execute(
                 '''
@@ -1400,13 +1403,18 @@ async def save_login_result(
                 '''
                 INSERT INTO user_info (type, filePath, userName, status, avatar)
                 VALUES (?, ?, ?, ?, ?)
+                RETURNING id
                 ''',
                 (platform_id, cookie_filename, user_name, 1, avatar_url),
             )
+            account_id = cursor.fetchone()[0]
             conn.commit()
             # 回填 account_id(新登录场景下原 account_id 为 None),供后续 stats 抓取使用
-            account_id = cursor.lastrowid
             logger.info(f"[login] {platform_name} user record saved (id={account_id})")
+
+    # 同步 Cookie 内容到数据库，并绑定到当前登录工作区用户
+    _db.save_cookie_to_db(cookie_filename, account_id=account_id, db_path=db_path)
+    _db.bind_account_workspace(account_id, db_path=db_path)
 
     # 4. 可选:补抓运营数据(stats)。
     # 注意顺序:stats 必须在「推 SSE 200」之前写库,否则前端收到 200 立即刷新
@@ -1418,7 +1426,7 @@ async def save_login_result(
             stats = await stats_fn(page, account_id)
             if stats:
                 import json as _json
-                with sqlite3.connect(db_path) as conn:
+                with _db.connect(db_path) as conn:
                     conn.execute(
                         'UPDATE user_info SET stats = ? WHERE id = ?',
                         (_json.dumps(stats, ensure_ascii=False), account_id),

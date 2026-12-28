@@ -101,21 +101,42 @@
       <!-- Header -->
       <header class="header">
         <div class="breadcrumb">{{ pageTitle }}</div>
-        <!-- 主题切换已移至 sidebar 底部(更显眼) -->
+        <div class="header-actions">
+          <button
+            v-if="workspaceUser"
+            type="button"
+            class="workspace-user-pill"
+            title="点击切换当前用户名"
+            @click="openSwitchUser"
+          >
+            <el-icon :size="14"><User /></el-icon>
+            <span class="ws-name">{{ workspaceUser }}</span>
+            <span class="ws-switch">切换</span>
+          </button>
+        </div>
       </header>
 
       <!-- Content -->
       <main class="content">
-        <router-view v-slot="{ Component }">
-            <component :is="Component" :key="$route.path" />
-          </router-view>
+        <router-view v-if="workspaceReady && workspaceUser" v-slot="{ Component }">
+          <component :is="Component" :key="`${workspaceUser}:${$route.path}`" />
+        </router-view>
       </main>
     </div>
+
+    <!-- 轻量用户名登录 / 切换弹窗 -->
+    <WorkspaceLoginDialog
+      v-model:visible="showWorkspaceDialog"
+      :allow-cancel="!!workspaceUser"
+      :current-username="workspaceUser"
+      :users="workspaceUsers"
+      @logged-in="handleWorkspaceLoggedIn"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   HomeFilled, User, Picture, Upload,
@@ -123,12 +144,60 @@ import {
   Sunny, Moon, Coffee, Promotion, EditPen, Files
 } from '@element-plus/icons-vue'
 import { useAppStore } from '@/stores/app'
+import { http, getWorkspaceUser, setWorkspaceUser } from '@/utils/request'
+import WorkspaceLoginDialog from '@/components/WorkspaceLoginDialog.vue'
 
 const route = useRoute()
 const router = useRouter()
 const appStore = useAppStore()
 
 const sidebarCollapsed = ref(false)
+const workspaceReady = ref(false)
+const workspaceUser = ref(getWorkspaceUser())
+const workspaceUsers = ref([])
+const showWorkspaceDialog = ref(false)
+
+async function initWorkspaceUser() {
+  try {
+    const res = await http.get('/api/workspace/current')
+    const serverUser = (res?.data?.username || '').trim()
+    workspaceUsers.value = res?.data?.users || []
+    if (!workspaceUser.value && serverUser) {
+      workspaceUser.value = serverUser
+      setWorkspaceUser(serverUser)
+    } else if (workspaceUser.value && workspaceUser.value !== serverUser) {
+      // 同步本地浏览器记住的用户名到后端工作区记录（供本机后台保活线程使用）
+      http.post('/api/workspace/login', { username: workspaceUser.value }).catch(() => {})
+    }
+  } catch {
+    // 后端未就绪或网络异常时继续按本地缓存判断
+  } finally {
+    workspaceReady.value = true
+    if (!workspaceUser.value) {
+      showWorkspaceDialog.value = true
+    }
+  }
+}
+
+async function openSwitchUser() {
+  try {
+    const res = await http.get('/api/workspace/current')
+    workspaceUsers.value = res?.data?.users || []
+  } catch {
+    // 忽略拉取列表失败
+  }
+  showWorkspaceDialog.value = true
+}
+
+function handleWorkspaceLoggedIn({ username, users }) {
+  workspaceUser.value = username
+  workspaceUsers.value = users || workspaceUsers.value
+  workspaceReady.value = true
+}
+
+onMounted(() => {
+  initWorkspaceUser()
+})
 
 // 菜单项数据
 const navItems = [
@@ -622,6 +691,49 @@ html.dark .sidebar .sidebar-bottom .theme-toggle {
   }
 
   .theme-hint { background: rgba(255, 255, 255, 0.06); }
+}
+
+.header-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.workspace-user-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px 0 12px;
+  border-radius: 999px;
+  border: 1px solid $border;
+  background: rgba($overlay-rgb, 0.04);
+  color: $text-primary;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+
+  &:hover {
+    border-color: rgba($brand-start, 0.5);
+    background: rgba($brand-start, 0.1);
+  }
+
+  .ws-name {
+    font-weight: 600;
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ws-switch {
+    font-size: 11px;
+    color: $text-muted;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba($overlay-rgb, 0.07);
+  }
 }
 
 .fade-slide-enter-active,

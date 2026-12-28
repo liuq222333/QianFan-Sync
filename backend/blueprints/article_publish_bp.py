@@ -59,15 +59,15 @@ _ARTICLE_EXCLUDED = {"filePath"}
 
 
 def _get_db():
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
-    return conn
+    import db as _db
+    return _db.connect(DB_PATH, row_factory=sqlite3.Row)
 
 
 def _update_article_publish_detail(detail_id, status, error_message=""):
     """更新单条 publish_details 状态,并聚合到 publish_batches(同图集)。"""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        import db as _db
+        with _db.connect(DB_PATH) as conn:
             conn.execute(
                 "UPDATE publish_details SET status=?, finished_at=?, error_message=? WHERE id=?",
                 (status, datetime.now().isoformat(), error_message, detail_id),
@@ -161,23 +161,45 @@ def publish_article():
     account_configs = {k: v for k, v in config.items() if k not in excluded}
 
     try:
+        import db as _db
+        ws_user = _db.get_workspace_user()
         conn = _get_db()
-        conn.execute(
-            """INSERT OR IGNORE INTO publish_batches
-               (id, type, title, description, image_material_ids,
-                landscape_cover_material_id, portrait_cover_material_id,
-                account_count, status, source, created_at, updated_at)
-               VALUES (?, 'article', ?, ?, '[]', '', '', 0, 'pending', 'article', ?, ?)""",
-            (batch_id, title, digest, now, now),
-        )
-        conn.execute(
-            """INSERT INTO publish_details
-               (id, batch_id, account_id, account_name, platform, account_configs,
-                status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'running', ?)""",
-            (detail_id, batch_id, account_id, account_name, platform_key,
-             json.dumps(account_configs, ensure_ascii=False), now),
-        )
+        if "workspace_user" in _db.get_table_columns(conn, "publish_batches"):
+            conn.execute(
+                """INSERT OR IGNORE INTO publish_batches
+                   (id, type, title, description, image_material_ids,
+                    landscape_cover_material_id, portrait_cover_material_id,
+                    account_count, status, source, created_at, updated_at, workspace_user)
+                   VALUES (?, 'article', ?, ?, '[]', '', '', 0, 'pending', 'article', ?, ?, ?)""",
+                (batch_id, title, digest, now, now, ws_user),
+            )
+        else:
+            conn.execute(
+                """INSERT OR IGNORE INTO publish_batches
+                   (id, type, title, description, image_material_ids,
+                    landscape_cover_material_id, portrait_cover_material_id,
+                    account_count, status, source, created_at, updated_at)
+                   VALUES (?, 'article', ?, ?, '[]', '', '', 0, 'pending', 'article', ?, ?)""",
+                (batch_id, title, digest, now, now),
+            )
+        if "workspace_user" in _db.get_table_columns(conn, "publish_details"):
+            conn.execute(
+                """INSERT INTO publish_details
+                   (id, batch_id, account_id, account_name, platform, account_configs,
+                    status, created_at, workspace_user)
+                   VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)""",
+                (detail_id, batch_id, account_id, account_name, platform_key,
+                 json.dumps(account_configs, ensure_ascii=False), now, ws_user),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO publish_details
+                   (id, batch_id, account_id, account_name, platform, account_configs,
+                    status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'running', ?)""",
+                (detail_id, batch_id, account_id, account_name, platform_key,
+                 json.dumps(account_configs, ensure_ascii=False), now),
+            )
         conn.commit()
         conn.close()
     except Exception as e:

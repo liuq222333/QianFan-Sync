@@ -1256,6 +1256,159 @@ def test_zhihu_phone_bind_modal_wait_and_retry_or_timeout(monkeypatch):
         )
 
 
+def test_zhihu_clear_editor_and_single_image_skip_cover(tmp_path, monkeypatch):
+    import asyncio
+    from impl.zhihu.platform import ZhihuPlatform
+
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr("impl.zhihu.platform.asyncio.sleep", _fast_sleep)
+
+    # 1) 验证 _clear_zhihu_editor 能通过点击图片删除按钮清掉 Draft.js 残留图片
+    class _FakeImgLoc:
+        def __init__(self, page):
+            self._page = page
+
+        @property
+        def first(self):
+            return self
+
+        async def count(self):
+            return self._page.imgs
+
+        async def click(self, timeout=3000):
+            self._page.img_clicked = True
+
+    class _FakeEditorPage:
+        def __init__(self):
+            self.imgs = 1
+            self.img_clicked = False
+
+        def locator(self, _sel):
+            return _FakeImgLoc(self)
+
+        class keyboard:
+            @staticmethod
+            async def press(_key):
+                return None
+
+        async def evaluate(self, script):
+            if "textLen" in script:
+                return {"imgs": self.imgs, "textLen": 0}
+            if 'aria-label*="删除"' in script:
+                if self.img_clicked:
+                    self.imgs = 0
+                    return 'button[aria-label*="删除"]'
+                return None
+            if "querySelectorAll('.public-DraftEditor-content img').length" in script:
+                return self.imgs
+            return None
+
+    ep = _FakeEditorPage()
+    cleared = asyncio.run(ZhihuPlatform._clear_zhihu_editor(ep))
+    assert cleared is True
+    assert ep.imgs == 0
+
+    # 2) 验证知乎 1 张配图不重复设封面，2 张配图正常设封面
+    db_file = tmp_path / "test_zh_cover.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE publish_batches (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                image_material_ids TEXT DEFAULT '[]',
+                landscape_cover_material_id TEXT DEFAULT '',
+                portrait_cover_material_id TEXT DEFAULT '',
+                account_count INTEGER NOT NULL DEFAULT 0,
+                success_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT DEFAULT '',
+                finished_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT '',
+                source TEXT DEFAULT ''
+            );
+            CREATE TABLE publish_details (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                account_id INTEGER,
+                account_name TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL DEFAULT '',
+                account_configs TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                error_message TEXT NOT NULL DEFAULT '',
+                publish_url TEXT NOT NULL DEFAULT '',
+                created_at TEXT DEFAULT '',
+                finished_at TEXT DEFAULT ''
+            );
+            """
+        )
+        conn.commit()
+    tb.ensure_tables()
+
+    monkeypatch.setattr(
+        tb,
+        "_ensure_docimg_material",
+        lambda conn, url, code, idx: {
+            "material_id": f"m-{idx}",
+            "stored_path": f"materials/{idx}.jpg",
+            "local_path": str(tmp_path / f"{idx}.jpg"),
+            "url_path": f"/api/materials/file/materials/{idx}.jpg",
+        },
+    )
+    monkeypatch.setattr(tb, "prepare_article_cover", lambda p, key: f"COVER:{p}")
+
+    calls = []
+
+    class _FakeZhihu:
+        def publish_article(self, **kwargs):
+            calls.append(kwargs)
+            return True
+
+    monkeypatch.setattr(tb, "get_platform", lambda pid: _FakeZhihu())
+
+    base_task = {
+        "run_id": "r-zh",
+        "row_code": "LYTW085",
+        "title": "测试知乎单图",
+        "content": "正文第一段\n正文第二段",
+        "topics_raw": "#电商",
+        "platform": "zhihu",
+        "account_id": 6,
+        "account_name": "测试知乎号",
+        "account_file": "zh.json",
+    }
+
+    # 1 张配图 -> cover_path 为空
+    ok1, _, _, _ = tb._execute_single_task(
+        {**base_task, "images_json": json.dumps(["https://docimg1.docs.qq.com/image/1.jpeg"])},
+        dry_run=False,
+        html_layout="interleave",
+    )
+    assert ok1 is True
+    assert calls[-1]["cover_path"] == ""
+
+    # 2 张配图 -> cover_path 正常设置
+    ok2, _, _, _ = tb._execute_single_task(
+        {
+            **base_task,
+            "images_json": json.dumps(
+                ["https://docimg1.docs.qq.com/image/1.jpeg", "https://docimg2.docs.qq.com/image/2.jpeg"]
+            ),
+        },
+        dry_run=False,
+        html_layout="interleave",
+    )
+    assert ok2 is True
+    assert calls[-1]["cover_path"].startswith("COVER:")
+
+
+
 def test_xhs_eligibility_keyword_detection_and_pool_summary():
     # 1) 命中外站推广词（含大小写不敏感 加v -> 加V）
     ok1, hit1 = evaluate_xhs_eligibility("淘宝逛逛入口怎么发", "打开千牛后台操作，加v领教程", "#电商拍摄")
@@ -1589,6 +1742,419 @@ def test_autopilot_dual_xhs_pool_balances_across_rounds(tmp_path, monkeypatch):
         assert r4["found"] is True
         assert r4["row_code"] == "BLK2"
         assert [it["platform"] for it in r4["items"]] == ["douyin"]
+
+
+def test_ramp_stage_and_daily_account_quota_lock(tmp_path, monkeypatch):
+    """验证 6 天周期阶梯随机配额：
+    - 第 1 周（0~5 天）：1~3 篇
+    - 第 2 周（6~11 天）：3~4 篇
+    - 第 3 周及以上（>=12 天）：4~5 篇
+    - 演练记录不计入发送天数
+    - 当日首次抽签后落库锁定，同日不跳变，次日重新抽签
+    """
+    import random
+
+    assert tb._compute_ramp_stage(0) == (1, 1, 3)
+    assert tb._compute_ramp_stage(5) == (1, 1, 3)
+    assert tb._compute_ramp_stage(6) == (2, 3, 4)
+    assert tb._compute_ramp_stage(11) == (2, 3, 4)
+    assert tb._compute_ramp_stage(12) == (3, 4, 5)
+    assert tb._compute_ramp_stage(25) == (5, 4, 5)
+
+    db_file = tmp_path / "test_ramp.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    _init_xhs_dual_pool_db(
+        db_file,
+        owners_spec=[(1, "P1", "personal", 1)],
+        accs_spec=[
+            (101, 3, "a1.json", "新号W1", 1, 1),
+            (102, 1, "a2.json", "中号W2", 1, 1),
+            (103, 14, "a3.json", "老号W3", 1, 1),
+        ],
+    )
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+
+    with tb._connect() as conn:
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('formal', ?, 0, 'done')",
+            (sheet_url,),
+        )
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('dry', ?, 1, 'done')",
+            (sheet_url,),
+        )
+        # 101: 仅 3 天正式 + 5 天演练（演练不计入 -> sent_days=3 -> W1）
+        for d in range(1, 4):
+            conn.execute(
+                "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'formal', ?, 'C', 'douyin', 101, 'success', ?)",
+                (f"101-f-{d}", sheet_url, f"2026-12-{d:02d}T10:00:00"),
+            )
+        for d in range(10, 15):
+            conn.execute(
+                "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'dry', ?, 'C', 'douyin', 101, 'success', ?)",
+                (f"101-d-{d}", sheet_url, f"2026-12-{d:02d}T10:00:00"),
+            )
+        # 102: 6 天正式（同一天发 2 条也只算 1 天 -> sent_days=6 -> W2）
+        for d in range(1, 7):
+            for k in range(2):
+                conn.execute(
+                    "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'formal', ?, 'C', 'xiaohongshu', 102, 'success', ?)",
+                    (f"102-f-{d}-{k}", sheet_url, f"2026-12-{d:02d}T1{k}:00:00"),
+                )
+        # 103: 12 天正式（-> sent_days=12 -> W3）
+        for d in range(1, 13):
+            conn.execute(
+                "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'formal', ?, 'C', 'zhihu', 103, 'success', ?)",
+                (f"103-f-{d}", sheet_url, f"2026-12-{d:02d}T10:00:00"),
+            )
+        conn.commit()
+
+        today = "2026-12-28"
+        q1 = tb._get_or_create_daily_account_quotas(conn, [101, 102, 103], today, rng=random.Random(42))
+        assert q1[101]["sent_days"] == 3 and q1[101]["week_stage"] == 1
+        assert 1 <= q1[101]["daily_limit"] <= 3
+        assert q1[102]["sent_days"] == 6 and q1[102]["week_stage"] == 2
+        assert 3 <= q1[102]["daily_limit"] <= 4
+        assert q1[103]["sent_days"] == 12 and q1[103]["week_stage"] == 3
+        assert 4 <= q1[103]["daily_limit"] <= 5
+
+        # 同一天换不同随机种子再次查询，必须返回完全相同的锁定配额
+        q1_again = tb._get_or_create_daily_account_quotas(conn, [101, 102, 103], today, rng=random.Random(999))
+        assert q1_again == q1
+
+        # 模拟 101 在 2026-12-28 又发了 3 天中的第 4 天？不，只补 3 天到达 6 天，次日 2026-12-29 应升 W2
+        for extra_day in ("2026-12-20", "2026-12-21", "2026-12-28"):
+            conn.execute(
+                "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'formal', ?, 'C', 'douyin', 101, 'success', ?)",
+                (f"101-e-{extra_day}", sheet_url, f"{extra_day}T11:00:00"),
+            )
+        conn.commit()
+        q_next = tb._get_or_create_daily_account_quotas(conn, [101], "2026-12-29", rng=random.Random(7))
+        assert q_next[101]["sent_days"] == 6
+        assert q_next[101]["week_stage"] == 2
+        assert 3 <= q_next[101]["daily_limit"] <= 4
+
+
+def test_time_window_weighted_random_min_gap_and_fallback_spillover():
+    """验证多时间段加权随机排程：
+    1. 正常情况下全部落入主时段，相邻间距严格 >= 3 分钟
+    2. 主时段剩余时间不足时自动溢出到备用（其他）时间段，且主/备交界间距也 >= 3 分钟
+    3. 单人多轮超出主时段 60 分钟跨度容量时自动溢出到备用时段
+    4. 主+备均不足时绝不越界，多余轮次记入 unscheduled_count
+    """
+    import random
+    from datetime import datetime
+
+    # 场景 1：充裕主时段 06:00-10:00 & 14:00-16:00，排 10 轮
+    cfg1 = {
+        "time_windows": [{"start": "06:00", "end": "10:00"}, {"start": "14:00", "end": "16:00"}],
+        "fallback_windows": [{"start": "10:00", "end": "12:00"}],
+        "min_slot_gap_min": 3,
+        "between_owners_interval_min": 5,
+        "same_account_min_interval_min": 60,
+    }
+    res1 = tb._plan_daily_time_slots(
+        "2026-12-28",
+        datetime(2026, 12, 28, 5, 30, 0),
+        [3, 3, 2, 2],
+        cfg1,
+        rng=random.Random(123),
+    )
+    assert res1["total_needed"] == 10
+    assert res1["primary_count"] == 10
+    assert res1["fallback_count"] == 0
+    assert res1["unscheduled_count"] == 0
+    times1 = [datetime.fromisoformat(s["scheduled_at"]) for s in res1["slots"]]
+    for t in times1:
+        in_w, wtype = tb._is_time_in_allowed_windows(t, cfg1)
+        assert in_w and wtype == "primary"
+    for a, b in zip(times1, times1[1:]):
+        assert (b - a).total_seconds() >= 180
+
+    # 场景 2：09:50 启动，主时段 06:00-10:00 仅剩 10 分钟，需发 6 轮 -> 主时段最多放 4 轮(间距3分)，其余溢出到备用 10:00-12:00
+    cfg2 = {
+        "time_windows": [{"start": "06:00", "end": "10:00"}],
+        "fallback_windows": [{"start": "10:00", "end": "12:00"}],
+        "min_slot_gap_min": 3,
+        "between_owners_interval_min": 5,
+        "same_account_min_interval_min": 0,
+    }
+    res2 = tb._plan_daily_time_slots(
+        "2026-12-28",
+        datetime(2026, 12, 28, 9, 50, 0),
+        [2, 2, 2],
+        cfg2,
+        rng=random.Random(99),
+    )
+    assert res2["primary_count"] == 4
+    assert res2["fallback_count"] == 2
+    assert res2["unscheduled_count"] == 0
+    times2 = [datetime.fromisoformat(s["scheduled_at"]) for s in res2["slots"]]
+    for a, b in zip(times2, times2[1:]):
+        assert (b - a).total_seconds() >= 180
+    assert any(s["window_type"] == "fallback" for s in res2["slots"])
+
+    # 场景 3：仅 1 位人员今日需发 3 轮，09:00 启动，主时段仅剩 1 小时（单人 60 分钟跨度仅够 1 轮），其余 2 轮溢出到 10:00-12:00 备用时段
+    cfg3 = {
+        "time_windows": [{"start": "06:00", "end": "10:00"}],
+        "fallback_windows": [{"start": "10:00", "end": "12:00"}],
+        "min_slot_gap_min": 3,
+        "between_owners_interval_min": 5,
+        "same_account_min_interval_min": 60,
+    }
+    res3 = tb._plan_daily_time_slots(
+        "2026-12-28",
+        datetime(2026, 12, 28, 9, 0, 0),
+        [3],
+        cfg3,
+        rng=random.Random(7),
+    )
+    assert res3["primary_count"] == 1
+    assert res3["fallback_count"] == 2
+    assert res3["unscheduled_count"] == 0
+
+    # 场景 4：11:55 启动，主时段已过，备用时段仅剩 5 分钟（最多放 2 轮）却需 5 轮 -> 不越界，unscheduled_count == 3
+    res4 = tb._plan_daily_time_slots(
+        "2026-12-28",
+        datetime(2026, 12, 28, 11, 55, 0),
+        [3, 2],
+        cfg2,
+        rng=random.Random(5),
+    )
+    assert res4["primary_count"] == 0
+    assert res4["fallback_count"] == 2
+    assert res4["unscheduled_count"] == 3
+
+
+def test_autopilot_same_account_60min_cooldown_from_finished_at(tmp_path, monkeypatch):
+    """验证同一账号发完一篇后必须满 60 分钟（按 finished_at 计算）才能发第二篇：
+    - 队首人员冷却中时，FIFO 自动先调度下一位未冷却的人员
+    - 全员都在冷却中时，返回 reason='account_cooldown' 及最早解禁时间 ready_at
+    - 到达 finished_at + 60 分钟后自动解禁
+    """
+    from datetime import datetime
+
+    db_file = tmp_path / "test_cd.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    _init_xhs_dual_pool_db(
+        db_file,
+        owners_spec=[(1, "张晓宁", "personal", 1), (2, "李四", "personal", 2)],
+        accs_spec=[
+            (11, 3, "a1.json", "张抖音", 1, 1),
+            (21, 3, "b1.json", "李抖音", 1, 2),
+        ],
+    )
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    today = "2026-12-28"
+    img = [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}]
+    rows = [
+        {"code": "C1", "title": "T1", "content": "内容1", "topics_raw": "#t", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+        {"code": "C2", "title": "T2", "content": "内容2", "topics_raw": "#t", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+        {"code": "C3", "title": "T3", "content": "内容3", "topics_raw": "#t", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+    ]
+    cfg = {
+        "platforms": ["douyin"],
+        "quota_mode": "fixed",
+        "daily_limit": 3,
+        "same_account_min_interval_min": 60,
+    }
+
+    with tb._connect() as conn:
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('r1', ?, 0, 'done')",
+            (sheet_url,),
+        )
+        # 张晓宁 08:05:00 发完 C1
+        conn.execute(
+            "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, account_name, account_file, owner_id, owner_name, status, started_at, finished_at) VALUES ('t1', 'r1', ?, 'C1', 'douyin', 11, '张抖音', 'a1.json', 1, '张晓宁', 'success', ?, ?)",
+            (sheet_url, f"{today}T08:00:00", f"{today}T08:05:00"),
+        )
+        conn.commit()
+
+        # 08:30:00 时：张晓宁刚发完 25 分钟（未满 60 分），即使在队首也应跳过，转给李四
+        p1 = tb._pick_next_autopilot_round(
+            conn, sheet_url, rows, cfg, today_str=today, now_dt=datetime(2026, 12, 28, 8, 30, 0)
+        )
+        assert p1["found"] is True
+        assert p1["owner_name"] == "李四"
+        assert p1["row_code"] == "C2"
+
+        # 李四于 08:35:00 发完 C2
+        conn.execute(
+            "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, account_name, account_file, owner_id, owner_name, status, started_at, finished_at) VALUES ('t2', 'r1', ?, 'C2', 'douyin', 21, '李抖音', 'b1.json', 2, '李四', 'success', ?, ?)",
+            (sheet_url, f"{today}T08:31:00", f"{today}T08:35:00"),
+        )
+        conn.commit()
+
+        # 09:04:00 时：张晓宁距 08:05:00 仅 59 分钟（按 finished_at 算未满 60 分钟！）、李四仅 29 分钟 -> 全员冷却
+        p2 = tb._pick_next_autopilot_round(
+            conn, sheet_url, rows, cfg, today_str=today, now_dt=datetime(2026, 12, 28, 9, 4, 0)
+        )
+        assert p2["found"] is False
+        assert p2["reason"] == "account_cooldown"
+        assert p2["ready_at"] == "2026-12-28T09:05:00"
+
+        # 09:05:00 时：张晓宁正好满 60 分钟 -> 解禁领取 C3
+        p3 = tb._pick_next_autopilot_round(
+            conn, sheet_url, rows, cfg, today_str=today, now_dt=datetime(2026, 12, 28, 9, 5, 0)
+        )
+        assert p3["found"] is True
+        assert p3["owner_name"] == "张晓宁"
+        assert p3["row_code"] == "C3"
+
+
+def test_autopilot_config_defaults_jitter_and_schedule_regenerate(tmp_path, monkeypatch):
+    """验证默认参数、不同人 5+3 分钟浮动、旧配置平滑升级及今日时间表重排保留已完成槽位。"""
+    import random
+    from datetime import datetime
+
+    default_cfg = tb._default_autopilot_config()
+    assert default_cfg["schedule_mode"] == "time_windows"
+    assert default_cfg["quota_mode"] == "ramp"
+    assert default_cfg["min_slot_gap_min"] == 3
+    assert default_cfg["same_owner_interval_min"] == 1
+    assert default_cfg["same_owner_jitter_min"] == 1
+    assert default_cfg["between_owners_interval_min"] == 5
+    assert default_cfg["between_owners_jitter_min"] == 3
+    assert default_cfg["same_account_min_interval_min"] == 60
+
+    # 旧版仅存了 between_owners_interval_min=60 且无 schedule_mode 的配置，自动平滑升级到 5+3 分钟与时间段模式
+    upgraded = tb._normalize_autopilot_config({"daily_limit": 2, "between_owners_interval_min": 60})
+    assert upgraded["schedule_mode"] == "time_windows"
+    assert upgraded["between_owners_interval_min"] == 5
+    assert upgraded["between_owners_jitter_min"] == 3
+
+    # 不同人冷却采样应严格落在 [5*60, 8*60] 秒区间内且具随机性
+    rng = random.Random(2026)
+    samples = [tb._sample_between_owners_cooldown_sec(default_cfg, rng=rng) for _ in range(40)]
+    assert all(300.0 <= s <= 480.0 for s in samples)
+    assert len({round(s, 2) for s in samples}) > 10
+
+    # 验证今日时间表重排只刷新 pending 槽，保留 done 槽
+    db_file = tmp_path / "test_sched.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    _init_xhs_dual_pool_db(
+        db_file,
+        owners_spec=[(1, "P1", "personal", 1)],
+        accs_spec=[(11, 3, "a1.json", "P1抖音", 1, 1)],
+    )
+    tb.ensure_tables()
+    cfg = tb._normalize_autopilot_config(
+        {
+            "schedule_mode": "time_windows",
+            "quota_mode": "fixed",
+            "daily_limit": 3,
+            "time_windows": [{"start": "06:00", "end": "10:00"}, {"start": "14:00", "end": "16:00"}],
+            "fallback_windows": [{"start": "10:00", "end": "12:00"}],
+            "platforms": ["douyin"],
+        }
+    )
+    now = datetime(2026, 12, 28, 7, 0, 0)
+    with tb._connect() as conn:
+        s1 = tb._ensure_today_schedule(conn, cfg, now_dt=now, force_regenerate=True, rng=random.Random(1))
+        assert s1["summary"]["total"] == 3
+        first_id = s1["slots"][0]["id"]
+        conn.execute(
+            "UPDATE tencent_autopilot_daily_slots SET status = 'done', row_code = 'LYTW001', owner_name = 'P1' WHERE id = ?",
+            (first_id,),
+        )
+        # 模拟 1 条已正式成功，剩余配额变 2
+        conn.execute("INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('r1', 'u', 0, 'done')")
+        conn.execute(
+            "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES ('t1', 'r1', 'u', 'LYTW001', 'douyin', 11, 'success', '2026-12-28T07:05:00')"
+        )
+        conn.commit()
+
+        s2 = tb._ensure_today_schedule(
+            conn, cfg, now_dt=datetime(2026, 12, 28, 7, 10, 0), force_regenerate=True, rng=random.Random(2)
+        )
+        assert s2["summary"]["done"] == 1
+        assert s2["summary"]["pending"] == 2
+        assert any(sl["id"] == first_id and sl["status"] == "done" for sl in s2["slots"])
+
+
+def test_retry_single_task_endpoint(tmp_path, monkeypatch):
+    """验证单条失败任务重试接口：仅重入队目标任务、不影响同批次其他失败任务，并正确处理冲突与边界。"""
+    from flask import Flask
+
+    db_file = tmp_path / "test_single_retry.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    monkeypatch.setattr(tb, "_initialized", True)
+    tb.ensure_tables()
+
+    enqueued: list[str] = []
+    monkeypatch.setattr(tb, "_enqueue_run", lambda run_id: enqueued.append(run_id))
+
+    app = Flask(__name__)
+    app.register_blueprint(tb.tencent_batch_bp)
+    client = app.test_client()
+
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    with tb._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO tencent_batch_runs
+                (id, sheet_url, status, total_tasks, success_count, failed_count, finished_at)
+            VALUES ('run-1', ?, 'done', 3, 1, 2, '2026-12-28T10:00:00')
+            """,
+            (sheet_url,),
+        )
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, platform, account_id, status, error_message, started_at, finished_at)
+            VALUES (?, 'run-1', ?, ?, ?, ?, ?, ?, '2026-12-28T09:58:00', '2026-12-28T09:59:00')
+            """,
+            [
+                ("t-ok", sheet_url, "C1", "douyin", 1, "success", ""),
+                ("t-fail-1", sheet_url, "C1", "xiaohongshu", 2, "failed", "上传超时"),
+                ("t-fail-2", sheet_url, "C1", "zhihu", 3, "failed", "登录失效"),
+            ],
+        )
+        conn.commit()
+
+    # 1) 不存在的批次或任务返回 404
+    assert client.post("/api/tencent-batch/runs/no-run/tasks/t-fail-1/retry").status_code == 404
+    assert client.post("/api/tencent-batch/runs/run-1/tasks/no-task/retry").status_code == 404
+
+    # 2) 非失败/取消任务返回 400
+    resp_ok = client.post("/api/tencent-batch/runs/run-1/tasks/t-ok/retry")
+    assert resp_ok.status_code == 400
+    assert enqueued == []
+
+    # 3) 重试单条失败任务 t-fail-1：仅该条变为 pending，另一条 t-fail-2 仍保持 failed
+    resp = client.post("/api/tencent-batch/runs/run-1/tasks/t-fail-1/retry")
+    assert resp.status_code == 200
+    payload = resp.get_json()
+    assert payload["code"] == 200
+    assert payload["data"] == {"run_id": "run-1", "task_id": "t-fail-1", "retried": 1}
+    assert enqueued == ["run-1"]
+
+    with tb._connect() as conn:
+        t_ok = conn.execute("SELECT status FROM tencent_batch_tasks WHERE id = 't-ok'").fetchone()
+        t1 = conn.execute(
+            "SELECT status, error_message, started_at, finished_at FROM tencent_batch_tasks WHERE id = 't-fail-1'"
+        ).fetchone()
+        t2 = conn.execute(
+            "SELECT status, error_message FROM tencent_batch_tasks WHERE id = 't-fail-2'"
+        ).fetchone()
+        run_row = conn.execute(
+            "SELECT status, success_count, failed_count, finished_at FROM tencent_batch_runs WHERE id = 'run-1'"
+        ).fetchone()
+
+    assert t_ok["status"] == "success"
+    assert dict(t1) == {"status": "pending", "error_message": "", "started_at": "", "finished_at": ""}
+    assert dict(t2) == {"status": "failed", "error_message": "登录失效"}
+    assert dict(run_row) == {"status": "queued", "success_count": 1, "failed_count": 1, "finished_at": ""}
+
+    # 4) 当前已有 queued/running 批次时再重试另一条任务返回 409
+    resp_conflict = client.post("/api/tencent-batch/runs/run-1/tasks/t-fail-2/retry")
+    assert resp_conflict.status_code == 409
+    assert enqueued == ["run-1"]
+
+
 
 
 

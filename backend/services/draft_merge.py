@@ -30,8 +30,9 @@ def _get_account_by_id(account_id):
     user_info schema: (id, type INTEGER, filePath TEXT, userName TEXT, status, avatar)
     `type` 是数字平台 id（1-10），需要映射到字符串 key。
     """
+    import db as _db
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH) as conn:
             row = conn.execute(
                 "SELECT id, type, filePath FROM user_info WHERE id = ?",
                 (account_id,),
@@ -46,7 +47,7 @@ def _get_account_by_id(account_id):
         account.platform = platform_key
         account.file_path = row[2]
         return account
-    except sqlite3.Error:
+    except _db.DatabaseError:
         return None
 
 

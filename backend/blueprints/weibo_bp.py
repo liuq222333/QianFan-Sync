@@ -31,13 +31,15 @@ _WEIBO_UPLOAD_URL = "https://weibo.com/upload/channel"
 
 
 def _get_cookie_path(cookie_file: str) -> str:
-    return str(Path(BASE_DIR / "cookiesFile" / cookie_file))
+    import db as _db
+    return str(_db.ensure_cookie_file(cookie_file))
 
 
 def _get_account_cookie_file(account_id):
     """从 user_info 表查微博账号(type=11)的 cookie 文件名。"""
+    import db as _db
     db_path = BASE_DIR / "db" / "database.db"
-    conn = sqlite3.connect(str(db_path))
+    conn = _db.connect(db_path)
     try:
         cursor = conn.cursor()
         if account_id:

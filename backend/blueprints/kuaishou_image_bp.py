@@ -24,11 +24,13 @@ kuaishou_image_bp = Blueprint('kuaishou_image', __name__, url_prefix='/api/kuais
 
 
 def _get_cookie_path(cookie_file: str) -> str:
-    return str(Path(BASE_DIR / "cookiesFile" / cookie_file))
+    import db as _db
+    return str(_db.ensure_cookie_file(cookie_file))
 
 
 def _get_account_cookie_file(account_id: str) -> str | None:
-    conn = sqlite3.connect(str(Path(BASE_DIR / "db" / "database.db")))
+    import db as _db
+    conn = _db.connect(BASE_DIR / "db" / "database.db")
     cursor = conn.cursor()
     if account_id:
         cursor.execute("SELECT filePath FROM user_info WHERE id = ? AND type = 4", (account_id,))

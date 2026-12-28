@@ -1811,15 +1811,105 @@ class ZhihuPlatform(BasePlatform):
             return str(p)
         raise RuntimeError(f"[文章][知乎] 无法解析正文图片 src: {src}")
 
+    @staticmethod
+    async def _clear_zhihu_editor(page, max_rounds: int = 5) -> bool:
+        """可靠清空知乎 Draft.js 正文编辑器（含图片 atomic block），校验 img 归零。"""
+        for round_idx in range(max_rounds):
+            state = await page.evaluate(
+                """() => {
+                  const ed = document.querySelector('.public-DraftEditor-content');
+                  if (!ed) return { imgs: 0, textLen: 0 };
+                  const imgs = ed.querySelectorAll('img').length;
+                  const textLen = (ed.innerText || '').replace(/[\\u200B-\\u200D\\uFEFF\\s]/g, '').length;
+                  return { imgs, textLen };
+                }"""
+            )
+            if state.get("imgs", 0) == 0 and state.get("textLen", 0) == 0:
+                return True
+
+            # 1) 若存在图片原子块，点击图片并优先点悬浮工具栏「删除」，否则按 Backspace/Delete
+            if state.get("imgs", 0) > 0:
+                try:
+                    img_loc = page.locator(
+                        ".public-DraftEditor-content figure, .public-DraftEditor-content img"
+                    ).first
+                    if await img_loc.count() > 0:
+                        await img_loc.click(timeout=3000)
+                        await asyncio.sleep(0.25)
+                        del_clicked = await page.evaluate(
+                            """() => {
+                              const vis = (el) => {
+                                const r = el.getBoundingClientRect();
+                                return r.width > 0 && r.height > 0;
+                              };
+                              const sels = [
+                                'button[aria-label*="删除"]',
+                                'button[title*="删除"]',
+                                '[data-tooltip*="删除"]',
+                                '.Editable-imageToolbar button:last-child',
+                              ];
+                              for (const sel of sels) {
+                                const btn = [...document.querySelectorAll(sel)].find(vis);
+                                if (btn) {
+                                  btn.click();
+                                  return sel;
+                                }
+                              }
+                              return null;
+                            }"""
+                        )
+                        if not del_clicked:
+                            await page.keyboard.press("Backspace")
+                            await asyncio.sleep(0.15)
+                            await page.keyboard.press("Delete")
+                        await asyncio.sleep(0.35)
+                except Exception:
+                    pass
+
+            # 2) 用 JS 聚焦编辑器（避免 click 误点进图片/图注），再全选 + Backspace + Delete
+            try:
+                await page.evaluate(
+                    """() => {
+                      const ed = document.querySelector('.public-DraftEditor-content');
+                      if (!ed) return;
+                      ed.focus();
+                      const sel = window.getSelection();
+                      if (sel) {
+                        const range = document.createRange();
+                        range.selectNodeContents(ed);
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                      }
+                    }"""
+                )
+                await asyncio.sleep(0.15)
+                await page.keyboard.press("Control+a")
+                await asyncio.sleep(0.15)
+                await page.keyboard.press("Backspace")
+                await asyncio.sleep(0.15)
+                await page.keyboard.press("Delete")
+                if round_idx >= 2:
+                    await page.evaluate("() => { try { document.execCommand('delete'); } catch (e) {} }")
+                await asyncio.sleep(0.45)
+            except Exception:
+                pass
+
+        remain = await page.evaluate(
+            """() => document.querySelectorAll('.public-DraftEditor-content img').length"""
+        )
+        if remain:
+            logger.warning("[文章][知乎] 清空编辑器后仍有 %d 张残留图片", remain)
+            return False
+        return True
+
     async def _upload_article_images_to_zhihu(self, page, local_paths):
         """逐张通过编辑器图片通道上传本地图片,收集知乎图床 URL。
 
         每张: set_input_files → 轮询编辑器出现新增 http src 的 img
-        (blob: 是上传中,http 才是完成)→ 记录 URL → Ctrl+A+Delete 清空
-        编辑器(为下一张腾光标;图已在图床,URL 仍有效)。
+        (blob: 是上传中,http 才是完成)→ 记录 URL → 可靠清空编辑器并校验
+        img 归零(避免后续粘贴 HTML 时产生重复图片)。
         任一张超时/失败 → 抛异常终止。
         """
-        focus = page.locator(".public-DraftEditor-content").first
         img_input = page.locator(_ARTICLE_IMG_INPUT).first
         urls = []
         loop = asyncio.get_event_loop()
@@ -1874,13 +1964,8 @@ class ZhihuPlatform(BasePlatform):
                 "[文章][知乎] 图片 %d/%d 已上传图床: %s",
                 i + 1, len(local_paths), new_src[:80],
             )
-            # 清空编辑器(全选 + 删除)
-            await focus.click()
-            await asyncio.sleep(0.3)
-            await page.keyboard.press("Control+a")
-            await asyncio.sleep(0.2)
-            await page.keyboard.press("Delete")
-            await asyncio.sleep(1)
+            # 可靠清空编辑器并确认 img 归零，避免残留导致正文重复出图
+            await self._clear_zhihu_editor(page)
         return urls
 
     @staticmethod
@@ -1889,8 +1974,9 @@ class ZhihuPlatform(BasePlatform):
 
         实测解析: h1-h2/strong/em/ul/blockquote 正确;img 必须是知乎
         图床 URL(base64/外域 URL 会「图片导入失败」)。
-        粘贴后校验正文非空。
+        粘贴前兜底确保编辑器已清空，粘贴后校验正文非空。
         """
+        await ZhihuPlatform._clear_zhihu_editor(page)
         length = await page.evaluate(
             """(html) => {
                 const ed = document.querySelector('.public-DraftEditor-content');
@@ -3467,12 +3553,12 @@ def _get_video_orientation(file_path: str) -> str:
     未查到，调用方兜底用前端 videoFormat。
     """
     import sqlite3
+    import db as _db
     try:
         db_path = Path(BASE_DIR) / "db" / "database.db"
         # 文件名通常是 <material_id>.mp4，直接用 id 查更快；同时兜底 stored_path
         m = _re_module.search(r'([a-f0-9-]{36})', file_path or '')
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with _db.connect(db_path, row_factory=sqlite3.Row) as conn:
             if m:
                 row = conn.execute(
                     "SELECT orientation FROM materials WHERE id = ?",

@@ -28,6 +28,9 @@ export const tencentBatchApi = {
   retryRun(runId) {
     return http.post(`/api/tencent-batch/runs/${runId}/retry`)
   },
+  retryTask(runId, taskId) {
+    return http.post(`/api/tencent-batch/runs/${runId}/tasks/${taskId}/retry`)
+  },
   checkAuth(sheetUrl) {
     return http.get('/api/tencent-batch/auth/status', { sheet_url: sheetUrl })
   },
@@ -51,5 +54,8 @@ export const tencentBatchApi = {
   },
   triggerAutopilotNow() {
     return http.post('/api/tencent-batch/autopilot/trigger-now')
+  },
+  regenerateAutopilotSchedule() {
+    return http.post('/api/tencent-batch/autopilot/regenerate')
   }
 }

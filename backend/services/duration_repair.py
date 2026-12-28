@@ -111,13 +111,13 @@ def repair_zero_durations() -> None:
 
     try:
         from conf import BASE_DIR
+        import db as _db
         db_path = BASE_DIR / "db" / "database.db"
-        if not db_path.exists():
+        if not _db.is_postgres() and not db_path.exists():
             logger.info("[DurationRepair] 数据库不存在，跳过时长补全")
             return
 
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
+        conn = _db.connect(db_path, row_factory=sqlite3.Row)
 
         rows = conn.execute(
             "SELECT id, stored_path, original_filename "
@@ -243,13 +243,13 @@ def repair_missing_orientation() -> None:
 
     try:
         from conf import BASE_DIR
+        import db as _db
         db_path = BASE_DIR / "db" / "database.db"
-        if not db_path.exists():
+        if not _db.is_postgres() and not db_path.exists():
             logger.info("[OrientationRepair] 数据库不存在，跳过 orientation 补全")
             return
 
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
+        conn = _db.connect(db_path, row_factory=sqlite3.Row)
 
         rows = conn.execute(
             "SELECT id, stored_path, original_filename, file_type "
@@ -364,13 +364,13 @@ def ensure_duration_or_probe(stored_path: str, current_duration: float) -> float
         return current_duration
 
     from conf import BASE_DIR
+    import db as _db
     db_path = BASE_DIR / "db" / "database.db"
-    if not db_path.exists() or not stored_path:
+    if (not _db.is_postgres() and not db_path.exists()) or not stored_path:
         return 0.0
 
     # 通过 stored_path 反查 material_id（草稿/历史恢复场景带的是 stored_path）
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    conn = _db.connect(db_path, row_factory=sqlite3.Row)
     try:
         row = conn.execute(
             "SELECT id, duration FROM materials "

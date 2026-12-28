@@ -43,12 +43,14 @@ _KS_POI_SEARCH_URL_KEYWORD = "/rest/zt/location/wi/poi/search"
 
 
 def _get_cookie_path(cookie_file: str) -> str:
-    return str(Path(BASE_DIR / "cookiesFile" / cookie_file))
+    import db as _db
+    return str(_db.ensure_cookie_file(cookie_file))
 
 
 def _get_account_cookie_file(account_id: str) -> str | None:
     """从数据库按账号 id 取 cookie 文件名;account_id 为空则取任意快手账号。"""
-    conn = sqlite3.connect(str(Path(BASE_DIR / "db" / "database.db")))
+    import db as _db
+    conn = _db.connect(BASE_DIR / "db" / "database.db")
     cursor = conn.cursor()
     if account_id:
         cursor.execute("SELECT filePath FROM user_info WHERE id = ? AND type = 4", (account_id,))
@@ -56,7 +58,7 @@ def _get_account_cookie_file(account_id: str) -> str | None:
         conn.close()
         if row:
             return row[0]
-        conn = sqlite3.connect(str(Path(BASE_DIR / "db" / "database.db")))
+        conn = _db.connect(BASE_DIR / "db" / "database.db")
     # fallback：任意一个可用的快手账号(type=4)
     cursor = conn.cursor()
     cursor.execute("SELECT filePath FROM user_info WHERE type = 4 LIMIT 1")

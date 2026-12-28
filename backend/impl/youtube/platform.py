@@ -131,12 +131,13 @@ class YoutubePlatform(BasePlatform):
                 user_name = f"YouTube{int(asyncio.get_event_loop().time())}"
 
             # Save storage state manually (persistent context)
+            import db as _db
             cookies_dir = Path(BASE_DIR / "cookiesFile")
             cookies_dir.mkdir(exist_ok=True)
             db_path = Path(BASE_DIR / "db" / "database.db")
 
             if account_id:
-                with sqlite3.connect(db_path) as conn:
+                with _db.connect(db_path) as conn:
                     row = conn.execute(
                         'SELECT filePath FROM user_info WHERE id = ?', (account_id,)
                     ).fetchone()
@@ -152,7 +153,7 @@ class YoutubePlatform(BasePlatform):
             logger.info(_msg(f"cookie saved as {cookie_filename}"))
 
             # Write to database
-            with sqlite3.connect(db_path) as conn:
+            with _db.connect(db_path) as conn:
                 if account_id:
                     conn.execute(
                         """
@@ -166,11 +167,14 @@ class YoutubePlatform(BasePlatform):
                     cursor.execute(
                         """
                         INSERT INTO user_info (type, filePath, userName, status, avatar)
-                        VALUES (?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?) RETURNING id
                         """,
                         (8, cookie_filename, user_name, 1, avatar_url),
                     )
+                    account_id = cursor.fetchone()[0]
                 conn.commit()
+            _db.save_cookie_to_db(cookie_filename, account_id=account_id, db_path=db_path)
+            _db.bind_account_workspace(account_id, db_path=db_path)
             logger.info(_msg("user record saved to DB"))
 
             # Send SSE status

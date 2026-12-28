@@ -25,8 +25,9 @@ def manual_review_enabled() -> bool:
     读取失败一律按自动提交处理。
     """
     try:
+        import db as _db
         db = Path(BASE_DIR) / "db" / "database.db"
-        with sqlite3.connect(str(db)) as conn:
+        with _db.connect(db) as conn:
             row = conn.execute(
                 "SELECT value FROM settings WHERE key='manualReview'"
             ).fetchone()

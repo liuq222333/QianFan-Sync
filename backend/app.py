@@ -44,6 +44,7 @@ from conf import (
     FEEDBACK_APP_SECRET,
     FEEDBACK_API_TIMEOUT,
 )
+import db as _db
 from util._logger import get_channel_logger
 
 logger = get_channel_logger("backend")
@@ -52,21 +53,26 @@ logger = get_channel_logger("backend")
 def _ensure_materials_table():
     """服务启动时确保 materials 表存在"""
     DB_PATH = BASE_DIR / "db" / "database.db"
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.execute("""
+    ts_default = (
+        "TIMESTAMP(0) DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"
+        if _db.is_postgres()
+        else "DATETIME DEFAULT CURRENT_TIMESTAMP"
+    )
+    conn = _db.connect(DB_PATH)
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS materials (
             id TEXT PRIMARY KEY,
             original_filename TEXT NOT NULL,
             stored_path TEXT NOT NULL,
             file_type TEXT NOT NULL,
             mime_type TEXT,
-            file_size INTEGER DEFAULT 0,
+            file_size BIGINT DEFAULT 0,
             storage_type TEXT NOT NULL DEFAULT 'local',
             width INTEGER DEFAULT 0,
             height INTEGER DEFAULT 0,
             duration REAL DEFAULT 0,
             thumbnail_path TEXT DEFAULT '',
-            upload_time DATETIME DEFAULT CURRENT_TIMESTAMP
+            upload_time {ts_default}
         )
     """)
     conn.commit()
@@ -85,7 +91,71 @@ from services import publish_executor as _publish_exec
 from services.work_stats_sync import start_work_stats_sync
 
 app = Flask(__name__)
-CORS(app)
+CORS(app, allow_headers=["Content-Type", "Authorization", "X-Workspace-User"])
+
+
+@app.before_request
+def _bind_workspace_user():
+    """从请求头 X-Workspace-User（URL 编码兼容中文）或 query 参数 workspace_user 绑定当前请求工作区用户。"""
+    from urllib.parse import unquote
+    raw = request.headers.get("X-Workspace-User") or request.args.get("workspace_user") or ""
+    _db.set_workspace_user(unquote(raw).strip() if raw else "")
+
+
+@app.teardown_request
+def _clear_workspace_user(_exc=None):
+    _db.clear_workspace_user()
+
+
+# ── Workspace user login (username-only isolation) ──────────
+
+@app.route("/api/workspace/current", methods=["GET"])
+def workspace_current():
+    """获取当前电脑已记住的登录用户名与所有可选用户名列表。"""
+    saved = _db.get_saved_workspace_user()
+    users = _db.list_app_users(_get_db_path())
+    return jsonify({
+        "code": 200,
+        "msg": "ok",
+        "data": {
+            "username": saved,
+            "users": users,
+            "db_mode": _db.get_db_mode(),
+        },
+    })
+
+
+@app.route("/api/workspace/login", methods=["POST"])
+def workspace_login():
+    """轻量用户名登录（无密码）：若用户名不存在则自动创建并绑定为本机当前用户。"""
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username") or "").strip()
+    if not username:
+        return jsonify({"code": 400, "msg": "用户名不能为空"}), 400
+    if len(username) > 40:
+        return jsonify({"code": 400, "msg": "用户名不能超过 40 个字符"}), 400
+    try:
+        is_new = _db.upsert_app_user(username, _get_db_path())
+        _db.save_local_workspace_user(username)
+        users = _db.list_app_users(_get_db_path())
+        return jsonify({
+            "code": 200,
+            "msg": "欢迎，首次用户名已创建" if is_new else "登录成功",
+            "data": {
+                "username": username,
+                "is_new": is_new,
+                "users": users,
+            },
+        })
+    except Exception as e:
+        return jsonify({"code": 500, "msg": f"登录失败: {e}"}), 500
+
+
+@app.route("/api/workspace/logout", methods=["POST"])
+def workspace_logout():
+    """清除本机已记住的登录用户名（用于切换用户）。"""
+    _db.save_local_workspace_user("")
+    return jsonify({"code": 200, "msg": "已退出当前用户", "data": None})
 # 视频/图片上传不限大小（用户 2026-06-10 明确要求）
 # 警告：当前 materials_bp.py:125 用 file.read() 一次性读入内存，超大文件会 OOM
 # 如未来需要处理 ≥10GB 文件，应改为流式写入（request.stream → storage.save_stream）
@@ -259,8 +329,7 @@ PLATFORM_ID_TO_KEY = {
 
 
 def _get_account_record(account_id):
-    with sqlite3.connect(str(DB_PATH)) as conn:
-        conn.row_factory = sqlite3.Row
+    with _db.connect(DB_PATH, row_factory=sqlite3.Row) as conn:
         cursor = conn.cursor()
         cursor.execute('SELECT * FROM user_info WHERE id = ?', (account_id,))
         row = cursor.fetchone()
@@ -289,7 +358,7 @@ def _resolve_video_format_from_db(file_list_raw):
     if not isinstance(first, str) or not first:
         return ''
     try:
-        conn = sqlite3.connect(str(DB_PATH))
+        conn = _db.connect(DB_PATH)
         row = conn.execute(
             "SELECT orientation FROM materials WHERE stored_path = ?",
             (first,),
@@ -311,10 +380,18 @@ def _resolve_video_format_from_db(file_list_raw):
 @app.route("/getAccounts", methods=['GET'])
 def getAccounts():
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
-            conn.row_factory = sqlite3.Row
+        ws_user = _db.get_workspace_user()
+        with _db.connect(DB_PATH, row_factory=sqlite3.Row) as conn:
             cursor = conn.cursor()
-            cursor.execute('SELECT * FROM user_info')
+            if ws_user and _db.table_exists(conn, "account_workspaces"):
+                cursor.execute(
+                    "SELECT u.* FROM user_info u "
+                    "JOIN account_workspaces w ON w.account_id = u.id "
+                    "WHERE w.username = ?",
+                    (ws_user,),
+                )
+            else:
+                cursor.execute('SELECT * FROM user_info')
             rows = cursor.fetchall()
             rows_list = [list(row) for row in rows]
 
@@ -345,10 +422,18 @@ def getValidAccounts():
         if ids_param:
             wanted_ids = {int(x) for x in ids_param.split(',') if x.strip().isdigit()}
 
-        with sqlite3.connect(str(DB_PATH)) as conn:
-            conn.row_factory = sqlite3.Row
+        ws_user = _db.get_workspace_user()
+        with _db.connect(DB_PATH, row_factory=sqlite3.Row) as conn:
             cursor = conn.cursor()
-            cursor.execute('SELECT * FROM user_info')
+            if ws_user and _db.table_exists(conn, "account_workspaces"):
+                cursor.execute(
+                    "SELECT u.* FROM user_info u "
+                    "JOIN account_workspaces w ON w.account_id = u.id "
+                    "WHERE w.username = ?",
+                    (ws_user,),
+                )
+            else:
+                cursor.execute('SELECT * FROM user_info')
             rows = cursor.fetchall()
             rows_list = [list(row) for row in rows]
 
@@ -357,16 +442,17 @@ def getValidAccounts():
                 continue
             platform = get_platform(row[1])
             if platform:
+                _db.ensure_cookie_file(row[2], DB_PATH)
                 try:
                     valid = asyncio.run(platform.check_cookie(row[2]))
                 except Exception:
                     valid = False
                 new_status = 1 if valid else 0
                 row[4] = new_status
-                with sqlite3.connect(str(DB_PATH)) as conn:
+                with _db.connect(DB_PATH) as conn:
                     conn.execute('UPDATE user_info SET status = ? WHERE id = ?', (new_status, row[0]))
 
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH, row_factory=sqlite3.Row) as conn:
             for row in rows_list:
                 tags = conn.execute('''
                     SELECT t.id, t.name, t.color FROM tags t
@@ -388,8 +474,7 @@ def delete_account():
 
     account_id = int(account_id)
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
-            conn.row_factory = sqlite3.Row
+        with _db.connect(DB_PATH, row_factory=sqlite3.Row) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM user_info WHERE id = ?", (account_id,))
             record = cursor.fetchone()
@@ -407,10 +492,12 @@ def delete_account():
                         logger.info(f"[WARN] 删除Cookie文件失败: {e}")
 
             cursor.execute("DELETE FROM user_info WHERE id = ?", (account_id,))
-            try:
+            if _db.table_exists(conn, "account_owner_bindings"):
                 cursor.execute("DELETE FROM account_owner_bindings WHERE account_id = ?", (account_id,))
-            except sqlite3.OperationalError:
-                pass
+            if _db.table_exists(conn, "account_workspaces"):
+                cursor.execute("DELETE FROM account_workspaces WHERE account_id = ?", (account_id,))
+            if record.get('filePath') and _db.table_exists(conn, "account_cookies"):
+                cursor.execute("DELETE FROM account_cookies WHERE file_path = ?", (record['filePath'],))
             conn.commit()
 
         return jsonify({"code": 200, "msg": "account deleted successfully", "data": None}), 200
@@ -425,7 +512,7 @@ def updateUserinfo():
     type_ = data.get('type')
     userName = data.get('userName')
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH) as conn:
             conn.execute(
                 'UPDATE user_info SET type = ?, userName = ? WHERE id = ?',
                 (type_, userName, user_id)
@@ -441,9 +528,15 @@ def updateUserinfo():
 @app.route('/api/tags', methods=['GET'])
 def get_tags():
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute('SELECT * FROM tags ORDER BY name').fetchall()
+        ws_user = _db.get_workspace_user()
+        with _db.connect(DB_PATH, row_factory=sqlite3.Row) as conn:
+            if ws_user and "workspace_user" in _db.get_table_columns(conn, "tags"):
+                rows = conn.execute(
+                    'SELECT * FROM tags WHERE workspace_user = ? ORDER BY name',
+                    (ws_user,),
+                ).fetchall()
+            else:
+                rows = conn.execute('SELECT * FROM tags ORDER BY name').fetchall()
         return jsonify({"code": 200, "data": [dict(r) for r in rows]})
     except Exception as e:
         return jsonify({"code": 500, "msg": str(e)}), 500
@@ -460,13 +553,22 @@ def create_tag():
     ])
     if not name:
         return jsonify({"code": 400, "msg": "标签名不能为空"}), 400
+    ws_user = _db.get_workspace_user()
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
-            conn.execute('INSERT INTO tags (name, color) VALUES (?, ?)', (name, color))
-            tag_id = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+        with _db.connect(DB_PATH) as conn:
+            if "workspace_user" in _db.get_table_columns(conn, "tags"):
+                tag_id = conn.execute(
+                    'INSERT INTO tags (name, color, workspace_user) VALUES (?, ?, ?) RETURNING id',
+                    (name, color, ws_user),
+                ).fetchone()[0]
+            else:
+                tag_id = conn.execute(
+                    'INSERT INTO tags (name, color) VALUES (?, ?) RETURNING id',
+                    (name, color),
+                ).fetchone()[0]
             conn.commit()
         return jsonify({"code": 200, "data": {"id": tag_id, "name": name, "color": color}})
-    except sqlite3.IntegrityError:
+    except _db.IntegrityError:
         return jsonify({"code": 409, "msg": "标签名已存在"}), 409
     except Exception as e:
         return jsonify({"code": 500, "msg": str(e)}), 500
@@ -475,7 +577,7 @@ def create_tag():
 @app.route('/api/tags/<int:tag_id>', methods=['DELETE'])
 def delete_tag(tag_id):
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH) as conn:
             # SQLite 默认不强制外键,需要先清关联行
             conn.execute('DELETE FROM account_tags WHERE tag_id = ?', (tag_id,))
             conn.execute('DELETE FROM tags WHERE id = ?', (tag_id,))
@@ -490,7 +592,7 @@ def set_account_tags(account_id):
     data = request.get_json()
     tag_ids = data.get('tag_ids', [])
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH) as conn:
             conn.execute('DELETE FROM account_tags WHERE account_id = ?', (account_id,))
             for tid in tag_ids:
                 conn.execute('INSERT OR IGNORE INTO account_tags (account_id, tag_id) VALUES (?, ?)', (account_id, tid))
@@ -509,7 +611,7 @@ def set_batch_account_tags():
     if not account_ids:
         return jsonify({"code": 400, "msg": "请选择至少一个账号"}), 400
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH) as conn:
             for account_id in account_ids:
                 for tid in tag_ids:
                     conn.execute('INSERT OR IGNORE INTO account_tags (account_id, tag_id) VALUES (?, ?)', (account_id, tid))
@@ -522,8 +624,7 @@ def set_batch_account_tags():
 @app.route('/api/accounts/<int:account_id>/tags', methods=['GET'])
 def get_account_tags(account_id):
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
-            conn.row_factory = sqlite3.Row
+        with _db.connect(DB_PATH, row_factory=sqlite3.Row) as conn:
             rows = conn.execute('''
                 SELECT t.* FROM tags t
                 JOIN account_tags at ON t.id = at.tag_id
@@ -553,8 +654,7 @@ def upload_cookie():
         if not account_id or not platform:
             return jsonify({"code": 400, "msg": "缺少账号ID或平台信息", "data": None}), 400
 
-        with sqlite3.connect(str(DB_PATH)) as conn:
-            conn.row_factory = sqlite3.Row
+        with _db.connect(DB_PATH, row_factory=sqlite3.Row) as conn:
             cursor = conn.cursor()
             cursor.execute('SELECT filePath FROM user_info WHERE id = ?', (account_id,))
             result = cursor.fetchone()
@@ -565,6 +665,7 @@ def upload_cookie():
         cookie_file_path = Path(BASE_DIR / "cookiesFile" / result['filePath'])
         cookie_file_path.parent.mkdir(parents=True, exist_ok=True)
         file.save(str(cookie_file_path))
+        _db.save_cookie_to_db(result['filePath'], account_id=int(account_id), db_path=DB_PATH)
 
         return jsonify({"code": 200, "msg": "Cookie文件上传成功", "data": None}), 200
     except Exception as e:
@@ -583,6 +684,7 @@ def download_cookie():
 
         if not cookie_file_path.is_relative_to(base_path):
             return jsonify({"code": 400, "msg": "非法文件路径", "data": None}), 400
+        _db.ensure_cookie_file(file_path, DB_PATH)
         if not cookie_file_path.exists():
             return jsonify({"code": 404, "msg": "Cookie文件不存在", "data": None}), 404
 
@@ -611,9 +713,10 @@ def check_account():
     if not platform:
         return jsonify({"code": 400, "msg": "不支持的平台类型"}), 400
 
+    _db.ensure_cookie_file(record['filePath'], DB_PATH)
     valid = asyncio.run(platform.check_cookie(record['filePath']))
     new_status = 1 if valid else 0
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with _db.connect(DB_PATH) as conn:
         conn.execute('UPDATE user_info SET status = ? WHERE id = ?', (new_status, record['id']))
 
     msg = "Cookie 有效" if valid else "Cookie 已失效，请重新登录"
@@ -634,6 +737,7 @@ def sync_profile():
     if not platform:
         return jsonify({"code": 400, "msg": "不支持的平台类型", "data": None}), 400
 
+    _db.ensure_cookie_file(record['filePath'], DB_PATH)
     # sync_profile 新约定:返回 dict{name, avatar, stats}
     # 兼容旧实现:返回 2 元组 (name, avatar) 时 stats 为 []
     result = asyncio.run(platform.sync_profile(record['filePath']))
@@ -652,7 +756,7 @@ def sync_profile():
 
     if name or avatar:
         stats_json = json.dumps(stats, ensure_ascii=False)
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH) as conn:
             if name:
                 conn.execute(
                     'UPDATE user_info SET userName = ?, avatar = ?, stats = ? WHERE id = ?',
@@ -708,6 +812,7 @@ def open_creator_center():
     if not platform:
         return jsonify({"code": 400, "msg": "不支持的平台类型"}), 400
 
+    _db.ensure_cookie_file(record['filePath'], DB_PATH)
     thread = threading.Thread(
         target=lambda: asyncio.run(platform.open_creator_center(record['filePath'])),
         daemon=True
@@ -734,12 +839,17 @@ def login():
     def _cleanup():
         active_queues.pop(id_str, None)
 
+    ws_user = _db.get_workspace_user()
+
     def _run_login():
+        _db.set_workspace_user(ws_user)
         try:
             asyncio.run(platform.login(id_str, status_queue, account_id=account_id))
         except asyncio.CancelledError:
             logger.info(f"[login] 用户关闭了浏览器，{platform.platform_name} 登录取消")
             status_queue.put(json.dumps({"status": "error", "msg": "用户关闭了浏览器"}))
+        finally:
+            _db.clear_workspace_user()
 
     thread = threading.Thread(
         target=_run_login,
@@ -842,7 +952,10 @@ def import_account_start():
     def _cleanup():
         import_active_queues.pop(task_id, None)
 
+    ws_user = _db.get_workspace_user()
+
     def _run_import():
+        _db.set_workspace_user(ws_user)
         try:
             asyncio.run(platform.import_cookie(
                 cookie_str, status_queue, account_id=account_id,
@@ -860,6 +973,8 @@ def import_account_start():
                 }))
             except Exception:
                 pass
+        finally:
+            _db.clear_workspace_user()
 
     thread = threading.Thread(target=_run_import, daemon=True)
     thread.start()
@@ -920,8 +1035,7 @@ def _validate_publish_video(type_id, file_list):
     # 在读 DB 拿到 duration 后，若仍 <=0 则同步补全，确保校验拿到真实时长。
     # 与原查询合并为一次 DB 访问，避免重复连接；表缺失/异常一律降级跳过。
     try:
-        conn = sqlite3.connect(str(DB_PATH))
-        conn.row_factory = sqlite3.Row
+        conn = _db.connect(DB_PATH, row_factory=sqlite3.Row)
         row = conn.execute(
             "SELECT duration, file_size FROM materials WHERE stored_path = ?",
             (first_file,),
@@ -935,8 +1049,7 @@ def _validate_publish_video(type_id, file_list):
                 ensure_duration_or_probe(first_file, row["duration"])
             except Exception as _e:
                 logger.debug("提交前时长兜底失败（不影响后续校验）: %s", str(_e))
-            conn = sqlite3.connect(str(DB_PATH))
-            conn.row_factory = sqlite3.Row
+            conn = _db.connect(DB_PATH, row_factory=sqlite3.Row)
             row = conn.execute(
                 "SELECT duration, file_size FROM materials WHERE stored_path = ?",
                 (first_file,),
@@ -1382,26 +1495,61 @@ def _record_publish(batch_id, detail_id, platform, account_name, account_id,
                     portrait_cover_material_id=''):
     """插 1 行 publish_batches（如果不存在）+ 1 行 publish_details"""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
-            # batch 用 INSERT OR IGNORE，多次同 batchId 调用只插一次
-            conn.execute(
-                """INSERT OR IGNORE INTO publish_batches
-                   (id, type, title, description, video_material_id,
-                    landscape_cover_material_id, portrait_cover_material_id,
-                    account_count, status, created_at, updated_at)
-                   VALUES (?, 'video', ?, ?, ?, ?, ?, 0, 'pending', ?, ?)""",
-                (batch_id, title, description, video_material_id,
-                 landscape_cover_material_id, portrait_cover_material_id,
-                 started_at, started_at)
-            )
-            conn.execute(
-                """INSERT INTO publish_details
-                   (id, batch_id, account_id, account_name, platform, account_configs,
-                    status, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (detail_id, batch_id, account_id, account_name, platform,
-                 json.dumps(account_configs, ensure_ascii=False), status, started_at)
-            )
+        ws_user = _db.get_workspace_user()
+        with _db.connect(DB_PATH) as conn:
+            batch_cols = _db.get_table_columns(conn, "publish_batches")
+            if "workspace_user" in batch_cols:
+                conn.execute(
+                    """INSERT OR IGNORE INTO publish_batches
+                       (id, type, title, description, video_material_id,
+                        landscape_cover_material_id, portrait_cover_material_id,
+                        account_count, status, created_at, updated_at, workspace_user)
+                       VALUES (?, 'video', ?, ?, ?, ?, ?, 0, 'pending', ?, ?, ?)""",
+                    (batch_id, title, description, video_material_id,
+                     landscape_cover_material_id, portrait_cover_material_id,
+                     started_at, started_at, ws_user)
+                )
+            else:
+                conn.execute(
+                    """INSERT OR IGNORE INTO publish_batches
+                       (id, type, title, description, video_material_id,
+                        landscape_cover_material_id, portrait_cover_material_id,
+                        account_count, status, created_at, updated_at)
+                       VALUES (?, 'video', ?, ?, ?, ?, ?, 0, 'pending', ?, ?)""",
+                    (batch_id, title, description, video_material_id,
+                     landscape_cover_material_id, portrait_cover_material_id,
+                     started_at, started_at)
+                )
+            detail_cols = _db.get_table_columns(conn, "publish_details")
+            if "worker_id" in detail_cols and "workspace_user" in detail_cols:
+                conn.execute(
+                    """INSERT INTO publish_details
+                       (id, batch_id, account_id, account_name, platform, account_configs,
+                        status, created_at, worker_id, workspace_user)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (detail_id, batch_id, account_id, account_name, platform,
+                     json.dumps(account_configs, ensure_ascii=False), status, started_at,
+                     _db.get_node_id(), ws_user)
+                )
+            elif "worker_id" in detail_cols:
+                conn.execute(
+                    """INSERT INTO publish_details
+                       (id, batch_id, account_id, account_name, platform, account_configs,
+                        status, created_at, worker_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (detail_id, batch_id, account_id, account_name, platform,
+                     json.dumps(account_configs, ensure_ascii=False), status, started_at,
+                     _db.get_node_id())
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO publish_details
+                       (id, batch_id, account_id, account_name, platform, account_configs,
+                        status, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (detail_id, batch_id, account_id, account_name, platform,
+                     json.dumps(account_configs, ensure_ascii=False), status, started_at)
+                )
     except Exception as e:
         logger.info(f"[History] 记录发布失败: {e}")
 
@@ -1409,7 +1557,7 @@ def _record_publish(batch_id, detail_id, platform, account_name, account_id,
 def _update_publish_result(detail_id, status, finished_at, error_message=""):
     """更新 1 行 publish_details + 聚合 publish_batches 状态"""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH) as conn:
             conn.execute(
                 "UPDATE publish_details SET status=?, finished_at=?, error_message=? WHERE id=?",
                 (status, finished_at, error_message, detail_id)
@@ -1450,17 +1598,35 @@ def _update_publish_result(detail_id, status, finished_at, error_message=""):
         logger.info(f"[History] 更新发布结果失败: {e}")
 
 
+_pg_db_ensured = False
+
+
 @app.before_request
 def _ensure_db():
+    global _pg_db_ensured
+    if _db.is_postgres():
+        if _pg_db_ensured:
+            return
+        try:
+            with _db.connect() as _c:
+                if not _db.table_exists(_c, "user_info"):
+                    from init_db import init_database, migrate_database
+                    init_database()
+                    migrate_database()
+            _pg_db_ensured = True
+        except Exception as e:
+            logger.info(f"[DB] Failed to ensure PostgreSQL database: {e}")
+        return
+
     db_path = _get_db_path()
     need_init = False
     if not db_path.exists():
         need_init = True
     else:
         try:
-            with sqlite3.connect(str(db_path)) as _c:
+            with _db.connect(db_path) as _c:
                 _c.execute("SELECT 1 FROM user_info LIMIT 1")
-        except sqlite3.OperationalError:
+        except _db.OperationalError:
             need_init = True
     if need_init:
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1575,10 +1741,10 @@ def _after_publish(response):
 
 @app.route("/api/health", methods=['GET'])
 def health_check():
-    import sqlite3 as _sqlite
     diag = {
         "sau_data_dir": os.environ.get("SAU_DATA_DIR"),
         "base_dir": str(BASE_DIR),
+        "db": _db.get_db_status_summary(),
         "db_path": str(_get_db_path()),
         "db_exists": _get_db_path().exists(),
         "python": sys.executable,
@@ -1586,7 +1752,7 @@ def health_check():
         "sys_base_prefix": sys.base_prefix,
     }
     try:
-        with _sqlite.connect(str(_get_db_path())) as _conn:
+        with _db.connect(_get_db_path()) as _conn:
             count = _conn.execute("SELECT COUNT(*) FROM user_info").fetchone()[0]
             diag["db_user_count"] = count
             diag["db_ok"] = True
@@ -1745,92 +1911,106 @@ if __name__ == "__main__":
     logger.info("[Startup] Database initialized OK")
 
     try:
-        import sqlite3 as _sqlite
-        _test_path = _get_db_path()
-        logger.info(f"[Startup] DB path: {_test_path} (exists={_test_path.exists()})")
-        with _sqlite.connect(str(_test_path)) as _conn:
+        _db_info = _db.get_db_status_summary()
+        logger.info(f"[Startup] DB config: {_db_info}")
+        with _db.connect(_get_db_path()) as _conn:
             _conn.execute("SELECT 1 FROM user_info LIMIT 1")
         logger.info("[Startup] DB verification OK")
     except Exception as _e:
         logger.info(f"[Startup] DB verification FAILED: {_e}")
         logger.info(f"[Startup] SAU_DATA_DIR={os.environ.get('SAU_DATA_DIR')}")
 
-    # 启动后台任务：补全存量视频素材 duration=0 的数据，以及缺失 orientation 的数据
-    # （草稿/历史恢复走 DB 直读，绕过了「素材库选中→probe」，
-    #  导致历史 duration=0 的数据漏识别，发布校验被跳过）
-    try:
-        from services.duration_repair import start_repair_in_background
-        start_repair_in_background()
-    except Exception as _e:
-        logger.warning("[Startup] 补全任务启动失败（不影响主服务）: %s", _e)
+    # 启动后台任务（多机连 PG 时可通过 SAU_ENABLE_SCHEDULER=0 在从节点关闭；默认开启并配合 PG 分布式锁防重）
+    if _db.is_scheduler_enabled():
+        # 启动后台任务：补全存量视频素材 duration=0 的数据，以及缺失 orientation 的数据
+        try:
+            from services.duration_repair import start_repair_in_background
+            start_repair_in_background()
+        except Exception as _e:
+            logger.warning("[Startup] 补全任务启动失败（不影响主服务）: %s", _e)
 
-    # 启动后台任务：作品回链绑定协调器（快速拍）+ 数据统计定时同步（同步拍）
-    # （设计 spec：docs/superpowers/specs/2026-11-01-work-link-and-stats-sync-design.md）
-    try:
-        start_work_stats_sync()
-    except Exception as _e:
-        logger.warning("[Startup] 作品数据同步任务启动失败（不影响主服务）: %s", _e)
+        # 启动后台任务：作品回链绑定协调器（快速拍）+ 数据统计定时同步（同步拍）
+        try:
+            start_work_stats_sync()
+        except Exception as _e:
+            logger.warning("[Startup] 作品数据同步任务启动失败（不影响主服务）: %s", _e)
 
-    # 启动腾讯文档批量图文后台自动补写线程（抓回发布链接后自动补写，不等页面打开）
-    try:
-        from blueprints.tencent_image_batch import start_tencent_auto_writeback
-        start_tencent_auto_writeback()
-    except Exception as _e:
-        logger.warning("[Startup] 腾讯文档自动补写线程启动失败（不影响主服务）: %s", _e)
+        # 启动腾讯文档批量图文后台自动补写线程（抓回发布链接后自动补写，不等页面打开）
+        try:
+            from blueprints.tencent_image_batch import start_tencent_auto_writeback
+            start_tencent_auto_writeback()
+        except Exception as _e:
+            logger.warning("[Startup] 腾讯文档自动补写线程启动失败（不影响主服务）: %s", _e)
+    else:
+        logger.info("[Startup] SAU_ENABLE_SCHEDULER=0，跳过本节点后台定时任务")
 
     # 账号登录状态检查机制:如果设置为「启动时检测」,后台异步检测所有账号 cookie
     try:
         _check_mode = "pre-publish"
         try:
-            with _sqlite.connect(str(_get_db_path())) as _c:
+            with _db.connect(_get_db_path()) as _c:
                 _row = _c.execute("SELECT value FROM settings WHERE key='accountCheckMode'").fetchone()
                 if _row:
                     _check_mode = _row[0]
         except Exception:
             pass
-        if _check_mode == "startup":
+        if _check_mode == "startup" and _db.is_scheduler_enabled():
             logger.info("[Startup] 账号检查模式=启动时检测,开始后台异步检测所有账号...")
             import threading as _threading
 
             def _check_all_accounts():
                 import asyncio as _asyncio
-                import sqlite3 as _sqlite
                 try:
-                    db_path = _get_db_path()
-                    with _sqlite.connect(str(db_path)) as conn:
-                        rows = conn.execute(
-                            "SELECT id, type, filePath, userName FROM user_info"
-                        ).fetchall()
-                    logger.info(f"[Startup] 共 {len(rows)} 个账号待检测")
-                    from impl.registry import get_platform
-                    for row in rows:
-                        acc_id, acc_type, cookie_file, nick = row
-                        try:
-                            platform = get_platform(acc_type)
-                            if not platform:
-                                continue
-                            cookie_path = str(Path(BASE_DIR / "cookiesFile" / cookie_file))
-                            if not Path(cookie_path).exists():
-                                with _sqlite.connect(str(db_path)) as conn:
+                    with _db.advisory_lock("startup_account_check") as _locked:
+                        if not _locked:
+                            logger.info("[Startup] 已有其他节点正在执行启动账号检测，本节点跳过")
+                            return
+                        db_path = _get_db_path()
+                        saved_ws = _db.get_saved_workspace_user()
+                        with _db.connect(db_path) as conn:
+                            if saved_ws and _db.table_exists(conn, "account_workspaces"):
+                                rows = conn.execute(
+                                    "SELECT u.id, u.type, u.filePath, u.userName FROM user_info u "
+                                    "JOIN account_workspaces w ON w.account_id = u.id "
+                                    "WHERE w.username = ?",
+                                    (saved_ws,),
+                                ).fetchall()
+                            else:
+                                rows = conn.execute(
+                                    "SELECT id, type, filePath, userName FROM user_info"
+                                ).fetchall()
+                        logger.info(f"[Startup] 共 {len(rows)} 个账号待检测")
+                        from impl.registry import get_platform
+                        for row in rows:
+                            acc_id, acc_type, cookie_file, nick = row
+                            try:
+                                platform = get_platform(acc_type)
+                                if not platform:
+                                    continue
+                                cookie_path = _db.ensure_cookie_file(cookie_file, db_path)
+                                if not cookie_path.exists():
+                                    # PG 模式下本地无 cookie 且库中也无同步记录，不覆盖其他电脑上的有效状态
+                                    if not _db.is_postgres():
+                                        with _db.connect(db_path) as conn:
+                                            conn.execute(
+                                                "UPDATE user_info SET status=0 WHERE id=?",
+                                                (acc_id,),
+                                            )
+                                            conn.commit()
+                                    logger.info(f"[Startup] 账号 {nick}(id={acc_id}) cookie 文件不存在,跳过检测")
+                                    continue
+                                ok = _asyncio.run(platform.check_cookie(cookie_file))
+                                new_status = 1 if ok else 0
+                                with _db.connect(db_path) as conn:
                                     conn.execute(
-                                        "UPDATE user_info SET status=0 WHERE id=?",
-                                        (acc_id,),
+                                        "UPDATE user_info SET status=? WHERE id=?",
+                                        (new_status, acc_id),
                                     )
                                     conn.commit()
-                                logger.info(f"[Startup] 账号 {nick}(id={acc_id}) cookie 文件不存在,标记无效")
-                                continue
-                            ok = _asyncio.run(platform.check_cookie(cookie_file))
-                            new_status = 1 if ok else 0
-                            with _sqlite.connect(str(db_path)) as conn:
-                                conn.execute(
-                                    "UPDATE user_info SET status=? WHERE id=?",
-                                    (new_status, acc_id),
-                                )
-                                conn.commit()
-                            logger.info(f"[Startup] 账号 {nick}(id={acc_id}) 检测完成: {'有效' if ok else '无效'}")
-                        except Exception as e:
-                            logger.info(f"[Startup] 账号 {nick}(id={acc_id}) 检测异常: {e}")
-                    logger.info("[Startup] 所有账号检测完成")
+                                logger.info(f"[Startup] 账号 {nick}(id={acc_id}) 检测完成: {'有效' if ok else '无效'}")
+                            except Exception as e:
+                                logger.info(f"[Startup] 账号 {nick}(id={acc_id}) 检测异常: {e}")
+                        logger.info("[Startup] 所有账号检测完成")
                 except Exception as e:
                     logger.info(f"[Startup] 账号检测线程异常: {e}")
 
@@ -1838,7 +2018,7 @@ if __name__ == "__main__":
             _t.start()
             logger.info("[Startup] 账号检测后台线程已启动")
         else:
-            logger.info("[Startup] 账号检查模式=发布前检测,跳过启动时检测")
+            logger.info("[Startup] 账号检查模式=发布前检测或已禁用调度,跳过启动时检测")
     except Exception as _e:
         logger.warning("[Startup] 账号检查模式读取失败（不影响主服务）: %s", _e)
 
@@ -1851,82 +2031,95 @@ if __name__ == "__main__":
         while True:
             time.sleep(INTERVAL)
             try:
-                db_path = _get_db_path()
-                with sqlite3.connect(str(db_path)) as conn:
-                    rows = conn.execute(
-                        "SELECT id, filePath, userName FROM user_info"
-                        " WHERE type = 2 AND status = 1"
-                    ).fetchall()
-                if not rows:
-                    continue
-                from impl.registry import get_platform as _gp
-                platform = _gp(2)  # 2 = 视频号 channels
-                if not platform:
-                    continue
-
-                # 发布进行中的账号本轮跳过：发布与保活同时开浏览器
-                # 操作同一 cookie 会话，避免并发冲突
-                try:
-                    from ext_api.task_queue import get_task_queue as _gtq
-                    _busy_cookies = {
-                        t.account_cookie_path
-                        for t in list(_gtq().running.values())
-                    }
-                except Exception:
-                    _busy_cookies = set()
-
-                logger.info(
-                    f"[ChannelsKeepAlive] 开始同步 {len(rows)} 个视频号账号"
-                )
-                for acc_id, cookie_file, nick in rows:
-                    if cookie_file in _busy_cookies:
-                        logger.info(
-                            f"[ChannelsKeepAlive] 账号 {nick}(id={acc_id})"
-                            " 有发布任务进行中，本轮跳过"
-                        )
+                with _db.advisory_lock("channels_keepalive") as _locked:
+                    if not _locked:
                         continue
+                    db_path = _get_db_path()
+                    saved_ws = _db.get_saved_workspace_user()
+                    with _db.connect(db_path) as conn:
+                        if saved_ws and _db.table_exists(conn, "account_workspaces"):
+                            rows = conn.execute(
+                                "SELECT u.id, u.filePath, u.userName FROM user_info u "
+                                "JOIN account_workspaces w ON w.account_id = u.id "
+                                "WHERE u.type = 2 AND u.status = 1 AND w.username = ?",
+                                (saved_ws,),
+                            ).fetchall()
+                        else:
+                            rows = conn.execute(
+                                "SELECT id, filePath, userName FROM user_info"
+                                " WHERE type = 2 AND status = 1"
+                            ).fetchall()
+                    if not rows:
+                        continue
+                    from impl.registry import get_platform as _gp
+                    platform = _gp(2)  # 2 = 视频号 channels
+                    if not platform:
+                        continue
+
+                    # 发布进行中的账号本轮跳过：发布与保活同时开浏览器
+                    # 操作同一 cookie 会话，避免并发冲突
                     try:
-                        cookie_path = str(Path(BASE_DIR / "cookiesFile" / cookie_file))
-                        if not Path(cookie_path).exists():
+                        from ext_api.task_queue import get_task_queue as _gtq
+                        _busy_cookies = {
+                            t.account_cookie_path
+                            for t in list(_gtq().running.values())
+                        }
+                    except Exception:
+                        _busy_cookies = set()
+
+                    logger.info(
+                        f"[ChannelsKeepAlive] 开始同步 {len(rows)} 个视频号账号"
+                    )
+                    for acc_id, cookie_file, nick in rows:
+                        if cookie_file in _busy_cookies:
+                            logger.info(
+                                f"[ChannelsKeepAlive] 账号 {nick}(id={acc_id})"
+                                " 有发布任务进行中，本轮跳过"
+                            )
                             continue
-                        # 与 /syncProfile 路由同一约定：dict{name, avatar, stats}
-                        result = asyncio.run(platform.sync_profile(cookie_file))
-                        if isinstance(result, dict):
-                            name = result.get('name', '') or ''
-                            avatar = result.get('avatar', '') or ''
-                            stats = result.get('stats', []) or []
-                            if not isinstance(stats, list):
-                                stats = []
-                            if name or avatar:
-                                stats_json = json.dumps(stats, ensure_ascii=False)
-                                with sqlite3.connect(str(db_path)) as conn:
-                                    if name:
-                                        conn.execute(
-                                            'UPDATE user_info SET userName = ?,'
-                                            ' avatar = ?, stats = ? WHERE id = ?',
-                                            (name, avatar, stats_json, acc_id),
-                                        )
-                                    else:
-                                        conn.execute(
-                                            'UPDATE user_info SET avatar = ?,'
-                                            ' stats = ? WHERE id = ?',
-                                            (avatar, stats_json, acc_id),
-                                        )
-                        logger.info(
-                            f"[ChannelsKeepAlive] 账号 {nick}(id={acc_id}) 同步完成"
-                        )
-                    except Exception as e:
-                        logger.info(
-                            f"[ChannelsKeepAlive] 账号 {nick}(id={acc_id}) 同步异常: {e}"
-                        )
-                logger.info("[ChannelsKeepAlive] 本轮同步完成")
+                        try:
+                            cookie_path = _db.ensure_cookie_file(cookie_file, db_path)
+                            if not cookie_path.exists():
+                                continue
+                            # 与 /syncProfile 路由同一约定：dict{name, avatar, stats}
+                            result = asyncio.run(platform.sync_profile(cookie_file))
+                            if isinstance(result, dict):
+                                name = result.get('name', '') or ''
+                                avatar = result.get('avatar', '') or ''
+                                stats = result.get('stats', []) or []
+                                if not isinstance(stats, list):
+                                    stats = []
+                                if name or avatar:
+                                    stats_json = json.dumps(stats, ensure_ascii=False)
+                                    with _db.connect(db_path) as conn:
+                                        if name:
+                                            conn.execute(
+                                                'UPDATE user_info SET userName = ?,'
+                                                ' avatar = ?, stats = ? WHERE id = ?',
+                                                (name, avatar, stats_json, acc_id),
+                                            )
+                                        else:
+                                            conn.execute(
+                                                'UPDATE user_info SET avatar = ?,'
+                                                ' stats = ? WHERE id = ?',
+                                                (avatar, stats_json, acc_id),
+                                            )
+                            logger.info(
+                                f"[ChannelsKeepAlive] 账号 {nick}(id={acc_id}) 同步完成"
+                            )
+                        except Exception as e:
+                            logger.info(
+                                f"[ChannelsKeepAlive] 账号 {nick}(id={acc_id}) 同步异常: {e}"
+                            )
+                    logger.info("[ChannelsKeepAlive] 本轮同步完成")
             except Exception as e:
                 logger.info(f"[ChannelsKeepAlive] 保活线程异常: {e}")
 
-    threading.Thread(
-        target=_channels_keepalive_loop, daemon=True, name="channels-keepalive"
-    ).start()
-    logger.info("[Startup] 视频号保活线程已启动（每 30 分钟同步一次全部视频号账号）")
+    if _db.is_scheduler_enabled():
+        threading.Thread(
+            target=_channels_keepalive_loop, daemon=True, name="channels-keepalive"
+        ).start()
+        logger.info("[Startup] 视频号保活线程已启动（每 30 分钟同步一次全部视频号账号）")
 
     port = int(os.environ.get("SAU_PORT", "5409"))
     if port == 5409:

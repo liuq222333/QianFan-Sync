@@ -21,6 +21,7 @@ from typing import Optional
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from conf import BASE_DIR
+import db as _db
 from util._logger import get_channel_logger
 from impl.registry import get_platform
 
@@ -64,11 +65,20 @@ def _cleanup_orphaned_tasks() -> int:
     """
     now = datetime.now().isoformat()
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
-            rows = conn.execute(
-                "SELECT id, batch_id FROM publish_details"
-                " WHERE status IN ('running', 'queued')"
-            ).fetchall()
+        with _db.connect(DB_PATH) as conn:
+            if getattr(conn, "is_postgres", False):
+                # 多机共享 PG17 时，只回收本机节点的孤儿任务，绝不误杀其他电脑正在执行的发布任务
+                rows = conn.execute(
+                    "SELECT id, batch_id FROM publish_details"
+                    " WHERE status IN ('running', 'queued')"
+                    " AND (COALESCE(worker_id, '') = '' OR worker_id = ?)",
+                    (_db.get_node_id(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, batch_id FROM publish_details"
+                    " WHERE status IN ('running', 'queued')"
+                ).fetchall()
             if not rows:
                 return 0
             ids = [r[0] for r in rows]
@@ -101,7 +111,7 @@ def _get_interval_minutes() -> float:
     if now - _interval_cache["fetched_at"] < 30:
         return _interval_cache["value"]
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with _db.connect(DB_PATH) as conn:
             row = conn.execute(
                 "SELECT value FROM settings WHERE key = 'batchTaskInterval'"
             ).fetchone()
@@ -198,6 +208,7 @@ class PublishTask:
 
     # 草稿批量发布溯源字段（Task 10 扩展）
     source: str = ''                # '' | 'draft' | 'normal'
+    workspace_user: str = field(default_factory=lambda: _db.get_workspace_user())
     draft_id: int = 0
     account_id: int = 0
     detail_id: str = ''            # publish_details.id
@@ -345,7 +356,7 @@ class TaskQueue:
 
     def _finish_batch_row(self, batch_id: str, status: str) -> None:
         try:
-            with sqlite3.connect(str(DB_PATH)) as conn:
+            with _db.connect(DB_PATH) as conn:
                 conn.execute(
                     "UPDATE publish_batches SET status=?, finished_at=?, updated_at=?"
                     " WHERE id=?",
@@ -364,7 +375,7 @@ class TaskQueue:
         interval=0 时直接置 now（立即可被调度器入队）。
         """
         try:
-            with sqlite3.connect(str(DB_PATH)) as conn:
+            with _db.connect(DB_PATH) as conn:
                 row = conn.execute(
                     "SELECT interval_minutes, next_batch_id FROM publish_batches"
                     " WHERE id=?",
@@ -406,20 +417,32 @@ class TaskQueue:
         """调度一轮：到点的待发布视频入队；断链（重启丢暂存）标 failed 提示重发。"""
         try:
             now_iso = datetime.now().isoformat()
-            with sqlite3.connect(str(DB_PATH)) as conn:
-                rows = conn.execute(
-                    "SELECT id FROM publish_batches"
-                    " WHERE status='pending' AND scheduled_at != ''"
-                    " AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 10",
-                    (now_iso,),
-                ).fetchall()
+            with _db.connect(DB_PATH) as conn:
+                if getattr(conn, "is_postgres", False):
+                    # 多机共享 PG17 时，仅调度本机暂存或归属本机节点的待发布批次
+                    rows = conn.execute(
+                        "SELECT DISTINCT b.id FROM publish_batches b"
+                        " LEFT JOIN publish_details d ON d.batch_id = b.id"
+                        " WHERE b.status='pending' AND b.scheduled_at != ''"
+                        " AND b.scheduled_at <= ?"
+                        " AND (d.worker_id IS NULL OR d.worker_id = '' OR d.worker_id = ?)"
+                        " LIMIT 10",
+                        (now_iso, _db.get_node_id()),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT id FROM publish_batches"
+                        " WHERE status='pending' AND scheduled_at != ''"
+                        " AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 10",
+                        (now_iso,),
+                    ).fetchall()
             for (bid,) in rows:
                 with self._pending_lock:
                     tasks = self._pending_batches.pop(bid, None)
                 if not tasks:
                     # 重启断链：暂存任务丢失，无法继续发布，明确标记让用户重发
                     self._finish_batch_row(bid, 'failed')
-                    with sqlite3.connect(str(DB_PATH)) as conn:
+                    with _db.connect(DB_PATH) as conn:
                         conn.execute(
                             "UPDATE publish_details SET status='failed',"
                             " error_message='服务重启导致发布链中断，请重新发布',"
@@ -576,6 +599,9 @@ class TaskQueue:
                     f"{task.platform} 暂不支持发布到平台官方草稿箱,"
                     "请改用「直接发布」模式"
                 )
+            # 多机共享 PG17 时，发布前自动从服务器同步最新账号 Cookie 到本地
+            if task.account_cookie_path:
+                _db.ensure_cookie_file(Path(task.account_cookie_path).name, DB_PATH)
             publish_fn = platform.publish_video
             if asyncio.iscoroutinefunction(publish_fn):
                 return await publish_fn(**task.payload)
@@ -704,7 +730,7 @@ class TaskQueue:
         """孤儿任务兜底取消:DB 里仍是 running/queued/pending 但内存无此任务。"""
         now = datetime.now().isoformat()
         try:
-            with sqlite3.connect(str(DB_PATH)) as conn:
+            with _db.connect(DB_PATH) as conn:
                 row = conn.execute(
                     "SELECT batch_id FROM publish_details"
                     " WHERE id=? AND status IN ('running', 'queued', 'pending')",
@@ -769,7 +795,7 @@ class TaskQueue:
     def _insert_db(self, task: PublishTask):
         """插 1 行 publish_batches（如果不存在）+ 1 行 publish_details"""
         try:
-            with sqlite3.connect(str(DB_PATH)) as conn:
+            with _db.connect(DB_PATH) as conn:
                 # 素材 dict → id（cover 可能是抽帧封面，不在 materials 表，id 仅为溯源）
                 def _mat_id(m):
                     return m.get('id', '') if isinstance(m, dict) else ''
@@ -778,19 +804,36 @@ class TaskQueue:
                 cover_p_id = _mat_id(task.cover_portrait)
                 # batch 插一次，多次同 batch_id 跳过
                 # 草稿批量发布时填 source='draft' + draft_id 溯源到草稿
-                conn.execute(
-                    """INSERT OR IGNORE INTO publish_batches
-                       (id, type, title, description, video_material_id,
-                        landscape_cover_material_id, portrait_cover_material_id,
-                        account_count, status, created_at, updated_at,
-                        source, draft_id)
-                       VALUES (?, 'video', ?, ?, ?, ?, ?, 0, 'pending', ?, ?,
-                               ?, ?)""",
-                    (task.batch_id or task.id, task.title, task.description,
-                     video_mat_id, cover_l_id, cover_p_id,
-                     task.created_at, task.created_at,
-                     task.source or '', task.draft_id or 0)
-                )
+                ws_user = task.workspace_user or _db.get_workspace_user()
+                batch_cols = _db.get_table_columns(conn, "publish_batches")
+                if "workspace_user" in batch_cols:
+                    conn.execute(
+                        """INSERT OR IGNORE INTO publish_batches
+                           (id, type, title, description, video_material_id,
+                            landscape_cover_material_id, portrait_cover_material_id,
+                            account_count, status, created_at, updated_at,
+                            source, draft_id, workspace_user)
+                           VALUES (?, 'video', ?, ?, ?, ?, ?, 0, 'pending', ?, ?,
+                                   ?, ?, ?)""",
+                        (task.batch_id or task.id, task.title, task.description,
+                         video_mat_id, cover_l_id, cover_p_id,
+                         task.created_at, task.created_at,
+                         task.source or '', task.draft_id or 0, ws_user)
+                    )
+                else:
+                    conn.execute(
+                        """INSERT OR IGNORE INTO publish_batches
+                           (id, type, title, description, video_material_id,
+                            landscape_cover_material_id, portrait_cover_material_id,
+                            account_count, status, created_at, updated_at,
+                            source, draft_id)
+                           VALUES (?, 'video', ?, ?, ?, ?, ?, 0, 'pending', ?, ?,
+                                   ?, ?)""",
+                        (task.batch_id or task.id, task.title, task.description,
+                         video_mat_id, cover_l_id, cover_p_id,
+                         task.created_at, task.created_at,
+                         task.source or '', task.draft_id or 0)
+                    )
                 # 同 batch 后续任务带上了素材 ID 而首任务没有时补写（INSERT OR IGNORE 跳过行）
                 conn.execute(
                     """UPDATE publish_batches
@@ -801,22 +844,46 @@ class TaskQueue:
                 )
                 # account_configs：把 task 字段打包成 JSON
                 cfg = _build_account_configs(task)
-                conn.execute(
-                    """INSERT INTO publish_details
-                       (id, batch_id, account_id, account_name, platform, account_configs,
-                        status, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (task.id, task.batch_id or task.id, task.account_id or None,
-                     task.account_name, task.platform,
-                     json.dumps(cfg, ensure_ascii=False), task.status, task.created_at)
-                )
+                detail_cols = _db.get_table_columns(conn, "publish_details")
+                if "worker_id" in detail_cols and "workspace_user" in detail_cols:
+                    conn.execute(
+                        """INSERT INTO publish_details
+                           (id, batch_id, account_id, account_name, platform, account_configs,
+                            status, created_at, worker_id, workspace_user)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (task.id, task.batch_id or task.id, task.account_id or None,
+                         task.account_name, task.platform,
+                         json.dumps(cfg, ensure_ascii=False), task.status, task.created_at,
+                         _db.get_node_id(), ws_user)
+                    )
+                elif "worker_id" in detail_cols:
+                    conn.execute(
+                        """INSERT INTO publish_details
+                           (id, batch_id, account_id, account_name, platform, account_configs,
+                            status, created_at, worker_id)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (task.id, task.batch_id or task.id, task.account_id or None,
+                         task.account_name, task.platform,
+                         json.dumps(cfg, ensure_ascii=False), task.status, task.created_at,
+                         _db.get_node_id())
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO publish_details
+                           (id, batch_id, account_id, account_name, platform, account_configs,
+                            status, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (task.id, task.batch_id or task.id, task.account_id or None,
+                         task.account_name, task.platform,
+                         json.dumps(cfg, ensure_ascii=False), task.status, task.created_at)
+                    )
         except Exception as e:
             logger.info(f"[TaskQueue] 插入数据库失败: {e}")
 
     def _update_db(self, task: PublishTask):
         """更新 1 行 publish_details + 聚合 publish_batches 状态"""
         try:
-            with sqlite3.connect(str(DB_PATH)) as conn:
+            with _db.connect(DB_PATH) as conn:
                 conn.execute(
                     """UPDATE publish_details
                        SET status=?, retry_count=?, error_message=?, publish_url=?,

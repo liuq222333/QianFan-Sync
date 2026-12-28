@@ -17,10 +17,9 @@ materials_bp = Blueprint("materials", __name__, url_prefix="/api/materials")
 
 def _get_db():
     from conf import BASE_DIR
+    import db as _db
     DB_PATH = BASE_DIR / "db" / "database.db"
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
-    return conn
+    return _db.connect(DB_PATH, row_factory=sqlite3.Row)
 
 
 def _guess_file_type(mime_type, filename=""):
@@ -194,13 +193,23 @@ def upload():
         print(f"[materials] 写入完成: {file_size} bytes")
 
         # 写 DB
+        import db as _db
+        ws_user = _db.get_workspace_user()
         conn = _get_db()
-        conn.execute(
-            """INSERT INTO materials
-               (id, original_filename, stored_path, file_type, mime_type, file_size, storage_type)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (file_id, file.filename, relative_path, file_type, mime_type, file_size, storage.type),
-        )
+        if "workspace_user" in _db.get_table_columns(conn, "materials"):
+            conn.execute(
+                """INSERT INTO materials
+                   (id, original_filename, stored_path, file_type, mime_type, file_size, storage_type, workspace_user)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (file_id, file.filename, relative_path, file_type, mime_type, file_size, storage.type, ws_user),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO materials
+                   (id, original_filename, stored_path, file_type, mime_type, file_size, storage_type)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (file_id, file.filename, relative_path, file_type, mime_type, file_size, storage.type),
+            )
         conn.commit()
         conn.close()
         print(f"[materials] 数据库写入成功")
@@ -439,8 +448,15 @@ def list_files():
         page_size = 24
     page_size = max(1, min(page_size, 96))
 
+    import db as _db
+    ws_user = _db.get_workspace_user()
+    conn = _get_db()
+
     where_clauses = []
     params = []
+    if ws_user and "workspace_user" in _db.get_table_columns(conn, "materials"):
+        where_clauses.append("workspace_user = ?")
+        params.append(ws_user)
     if file_type in ("video", "image"):
         where_clauses.append("file_type = ?")
         params.append(file_type)
@@ -449,7 +465,6 @@ def list_files():
         params.append(f"%{keyword}%")
     where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
-    conn = _get_db()
     total = conn.execute(
         f"SELECT COUNT(*) AS n FROM materials{where_sql}", params
     ).fetchone()["n"]

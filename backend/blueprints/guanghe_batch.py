@@ -126,9 +126,18 @@ def start():
 
 @batch_bp.get('/runs')
 def runs():
+    import db as _db
+    ws_user = _db.get_workspace_user()
     with ledger.connect() as db:
-        return ok([dict(r) for r in db.execute("""SELECT id,created,status FROM guanghe_runs
-                    ORDER BY rowid DESC LIMIT 100""")])
+        order_col = 'seq' if getattr(db, 'is_postgres', False) else 'rowid'
+        if ws_user and 'workspace_user' in _db.get_table_columns(db, 'guanghe_runs'):
+            rows = db.execute(
+                f"SELECT id,created,status FROM guanghe_runs WHERE workspace_user=? ORDER BY {order_col} DESC LIMIT 100",
+                (ws_user,),
+            )
+        else:
+            rows = db.execute(f"SELECT id,created,status FROM guanghe_runs ORDER BY {order_col} DESC LIMIT 100")
+        return ok([dict(r) for r in rows])
 
 
 @batch_bp.get('/runs/<rid>')

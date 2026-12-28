@@ -29,8 +29,9 @@ _UPLOAD_URL = "https://channels.weixin.qq.com/platform/post/create"
 def _get_cookie_path_by_account_id(account_id: str) -> str | None:
     if not account_id:
         return None
-    db_path = str(Path(BASE_DIR / "db" / "database.db"))
-    conn = sqlite3.connect(db_path)
+    import db as _db
+    db_path = Path(BASE_DIR / "db" / "database.db")
+    conn = _db.connect(db_path)
     try:
         cur = conn.cursor()
         cur.execute("SELECT filePath FROM user_info WHERE id = ?", (account_id,))
@@ -41,7 +42,8 @@ def _get_cookie_path_by_account_id(account_id: str) -> str | None:
 
 
 def _resolve_cookie_path(cookie_filename: str) -> Path:
-    return Path(BASE_DIR / "cookiesFile") / cookie_filename
+    import db as _db
+    return _db.ensure_cookie_file(cookie_filename)
 
 
 class ChannelsDramaPickerSession:

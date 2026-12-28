@@ -144,11 +144,43 @@ async def create_context(
     user_agent: str | None = None,
 ):
     """异步入口：创建 browser context（no_viewport，跟随窗口自适应）。"""
-    return await browser.new_context(
+    from pathlib import Path
+    import db as _db
+    from conf import BASE_DIR
+    cookies_dir = Path(BASE_DIR / "cookiesFile").resolve()
+
+    if isinstance(storage_state, str) and storage_state:
+        try:
+            st_path = Path(storage_state).resolve()
+            if st_path.is_relative_to(cookies_dir):
+                _db.ensure_cookie_file(st_path.name)
+        except Exception:
+            pass
+
+    context = await browser.new_context(
         storage_state=storage_state,
         user_agent=user_agent,
         no_viewport=True,
     )
+
+    # 统一拦截 context.storage_state(path=...)：任何平台发布/同步刷新 Cookie 落盘后，
+    # 自动回写 PG17 的 account_cookies，保证多台电脑始终拿到最新登录态。
+    _orig_storage_state = context.storage_state
+
+    async def _synced_storage_state(*args, **kwargs):
+        result = await _orig_storage_state(*args, **kwargs)
+        path_arg = kwargs.get("path")
+        if path_arg:
+            try:
+                p = Path(path_arg).resolve()
+                if p.is_relative_to(cookies_dir) and _db.is_postgres():
+                    _db.save_cookie_to_db(p.name)
+            except Exception:
+                pass
+        return result
+
+    context.storage_state = _synced_storage_state
+    return context
 
 
 async def close_browser(browser, is_close_by_code: bool = True) -> None:

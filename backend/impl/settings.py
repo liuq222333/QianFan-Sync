@@ -9,14 +9,13 @@ import sqlite3
 from datetime import datetime
 
 from conf import BASE_DIR
+import db as _db
 
 DB_PATH = BASE_DIR / "db" / "database.db"
 
 
 def _db_conn():
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
-    return conn
+    return _db.connect(DB_PATH, row_factory=sqlite3.Row)
 
 
 def read_settings() -> dict:
@@ -39,7 +38,8 @@ def read_settings() -> dict:
 def write_setting(key: str, value):
     conn = _db_conn()
     conn.execute(
-        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+        """INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
         (key, json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value), datetime.now().isoformat()),
     )
     conn.commit()

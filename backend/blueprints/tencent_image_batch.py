@@ -15,17 +15,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
+import re
 import sqlite3
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from flask import Blueprint, Response, jsonify, request
 
 from conf import BASE_DIR
+import db as _db
 from impl.registry import get_platform
 from services import publish_executor
 from services.article_cover import prepare_article_cover
@@ -61,6 +64,8 @@ DEFAULT_SHEET_URL = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
 _DRY_RUN_SENTINEL = "演练模式未实际发布"
 _AUTO_WRITEBACK_POLL_SECONDS = 90
 _AUTOPILOT_MAX_FAILS_PER_DAY = 2
+_RAMP_DAYS_PER_WEEK = 6
+_TIME_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 # 当前项目支持图文/文章发布的全部 11 个平台
 SUPPORTED_PLATFORMS: dict[str, dict[str, Any]] = {
@@ -193,6 +198,8 @@ _autopilot_state: dict[str, Any] = {
     "running": False,
     "phase": "stopped",
     "next_run_at": "",
+    "between_owners_ready_at": "",
+    "force_next_now": False,
     "last_run_id": "",
     "last_row_code": "",
     "last_owner_name": "",
@@ -201,15 +208,15 @@ _autopilot_state: dict[str, Any] = {
 }
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), timeout=15)
-    conn.row_factory = sqlite3.Row
-    return conn
+def _connect():
+    return _db.connect(DB_PATH, timeout=15, row_factory=sqlite3.Row)
 
 
 def ensure_tables() -> None:
-    """幂等创建腾讯文档批量图文发布所需的轻量 SQLite 账本表。"""
+    """幂等创建腾讯文档批量图文发布所需的轻量账本表（兼容 SQLite 与 PG17）。"""
     with _connect() as conn:
+        is_pg = getattr(conn, "is_postgres", False)
+        seq_col = "seq BIGSERIAL," if is_pg else ""
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS tencent_image_assets (
@@ -240,13 +247,15 @@ def ensure_tables() -> None:
                 skipped_count INTEGER NOT NULL DEFAULT 0,
                 message TEXT DEFAULT '',
                 created_at TEXT DEFAULT '',
-                finished_at TEXT DEFAULT ''
+                finished_at TEXT DEFAULT '',
+                worker_id TEXT DEFAULT ''
             )
             """
         )
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS tencent_batch_tasks (
+                {seq_col}
                 id TEXT PRIMARY KEY,
                 run_id TEXT NOT NULL,
                 sheet_url TEXT NOT NULL,
@@ -279,19 +288,54 @@ def ensure_tables() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tbt_code_platform ON tencent_batch_tasks(row_code, platform, account_id)"
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tencent_account_daily_quotas (
+                day TEXT NOT NULL,
+                account_id INTEGER NOT NULL,
+                sent_days INTEGER NOT NULL DEFAULT 0,
+                week_stage INTEGER NOT NULL DEFAULT 1,
+                min_limit INTEGER NOT NULL DEFAULT 1,
+                max_limit INTEGER NOT NULL DEFAULT 3,
+                daily_limit INTEGER NOT NULL DEFAULT 2,
+                created_at TEXT DEFAULT '',
+                PRIMARY KEY (day, account_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tencent_autopilot_daily_slots (
+                id TEXT PRIMARY KEY,
+                day TEXT NOT NULL,
+                slot_index INTEGER NOT NULL DEFAULT 0,
+                scheduled_at TEXT NOT NULL,
+                window_type TEXT NOT NULL DEFAULT 'primary',
+                status TEXT NOT NULL DEFAULT 'pending',
+                run_id TEXT DEFAULT '',
+                row_code TEXT DEFAULT '',
+                owner_name TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                created_at TEXT DEFAULT '',
+                executed_at TEXT DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tads_day ON tencent_autopilot_daily_slots(day, scheduled_at)"
+        )
         # 存量库平滑迁移
-        for tbl, col_sql in (
-            ("tencent_batch_runs", "dispatch_mode TEXT NOT NULL DEFAULT 'auto_fifo'"),
-            ("tencent_batch_tasks", "owner_id INTEGER"),
-            ("tencent_batch_tasks", "owner_name TEXT DEFAULT ''"),
-            ("tencent_batch_tasks", "owner_type TEXT DEFAULT ''"),
-            ("tencent_batch_tasks", "content_category TEXT DEFAULT ''"),
-            ("tencent_batch_tasks", "assign_source TEXT DEFAULT ''"),
+        for tbl, col_name, col_def in (
+            ("tencent_batch_runs", "dispatch_mode", "TEXT NOT NULL DEFAULT 'auto_fifo'"),
+            ("tencent_batch_runs", "interval_jitter_seconds", "INTEGER NOT NULL DEFAULT 0"),
+            ("tencent_batch_runs", "worker_id", "TEXT DEFAULT ''"),
+            ("tencent_batch_tasks", "owner_id", "INTEGER"),
+            ("tencent_batch_tasks", "owner_name", "TEXT DEFAULT ''"),
+            ("tencent_batch_tasks", "owner_type", "TEXT DEFAULT ''"),
+            ("tencent_batch_tasks", "content_category", "TEXT DEFAULT ''"),
+            ("tencent_batch_tasks", "assign_source", "TEXT DEFAULT ''"),
         ):
-            try:
-                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_sql}")
-            except sqlite3.OperationalError:
-                pass
+            _db.add_column_if_missing(conn, tbl, col_name, col_def)
         conn.commit()
 
 
@@ -299,22 +343,61 @@ def _recover_interrupted_runs() -> None:
     """服务重启后将中断的 queued/running 批次标记为 failed，防止锁死新批次。"""
     now = datetime.now().isoformat()
     with _connect() as conn:
-        conn.execute(
-            """
-            UPDATE tencent_batch_tasks
-            SET status = 'failed', error_message = '服务重启导致任务中断', finished_at = ?
-            WHERE status IN ('pending', 'running')
-            """,
-            (now,),
-        )
-        conn.execute(
-            """
-            UPDATE tencent_batch_runs
-            SET status = 'failed', message = '服务重启导致批次中断', finished_at = ?
-            WHERE status IN ('queued', 'running')
-            """,
-            (now,),
-        )
+        if getattr(conn, "is_postgres", False):
+            node_id = _db.get_node_id()
+            run_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM tencent_batch_runs"
+                    " WHERE status IN ('queued', 'running')"
+                    " AND (COALESCE(worker_id, '') = '' OR worker_id = ?)",
+                    (node_id,),
+                ).fetchall()
+            ]
+            if run_ids:
+                ph = ",".join("?" * len(run_ids))
+                conn.execute(
+                    f"UPDATE tencent_batch_tasks"
+                    f" SET status = 'failed', error_message = '服务重启导致任务中断', finished_at = ?"
+                    f" WHERE run_id IN ({ph}) AND status IN ('pending', 'running')",
+                    (now, *run_ids),
+                )
+                conn.execute(
+                    f"UPDATE tencent_batch_runs"
+                    f" SET status = 'failed', message = '服务重启导致批次中断', finished_at = ?"
+                    f" WHERE id IN ({ph})",
+                    (now, *run_ids),
+                )
+                conn.execute(
+                    f"UPDATE tencent_autopilot_daily_slots"
+                    f" SET status = 'skipped', note = '服务重启导致任务中断'"
+                    f" WHERE status = 'running' AND run_id IN ({ph})",
+                    run_ids,
+                )
+        else:
+            conn.execute(
+                """
+                UPDATE tencent_batch_tasks
+                SET status = 'failed', error_message = '服务重启导致任务中断', finished_at = ?
+                WHERE status IN ('pending', 'running')
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                UPDATE tencent_batch_runs
+                SET status = 'failed', message = '服务重启导致批次中断', finished_at = ?
+                WHERE status IN ('queued', 'running')
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                UPDATE tencent_autopilot_daily_slots
+                SET status = 'skipped', note = '服务重启导致任务中断'
+                WHERE status = 'running'
+                """
+            )
         conn.commit()
 
 
@@ -357,10 +440,10 @@ def _save_sheet_url(conn: sqlite3.Connection, url: str) -> None:
     )
 
 
-def _read_setting_json(conn: sqlite3.Connection, key: str, default: Any) -> Any:
+def _read_setting_json(conn, key: str, default: Any) -> Any:
     try:
         row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-    except sqlite3.OperationalError:
+    except _db.OperationalError:
         return default
     if not row or not row["value"]:
         return default
@@ -525,16 +608,15 @@ def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str
     placeholders = ",".join("?" * len(pids))
 
     # 兼容尚未初始化 owners 表的场景
-    has_owner_tables = bool(
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_owner_bindings'"
-        ).fetchone()
-    )
+    ws_user = _db.get_workspace_user()
+    use_ws = bool(ws_user) and _db.table_exists(conn, "account_workspaces")
+    ws_join = " JOIN account_workspaces w ON w.account_id = u.id " if use_ws else ""
+    ws_cond = " AND w.username = ?" if use_ws else ""
+    query_params = (*pids, ws_user) if use_ws else pids
+
+    has_owner_tables = _db.table_exists(conn, "account_owner_bindings")
     if has_owner_tables:
-        owner_cols = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(account_owners)").fetchall()
-        }
+        owner_cols = _db.get_table_columns(conn, "account_owners")
         owner_type_expr = (
             "COALESCE(NULLIF(o.owner_type, ''), 'personal')"
             if "owner_type" in owner_cols
@@ -546,23 +628,25 @@ def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str
                    b.owner_id, o.name AS owner_name, {owner_type_expr} AS owner_type,
                    o.color AS owner_color
             FROM user_info u
+            {ws_join}
             LEFT JOIN account_owner_bindings b ON b.account_id = u.id
             LEFT JOIN account_owners o ON o.id = b.owner_id
-            WHERE u.type IN ({placeholders})
+            WHERE u.type IN ({placeholders}){ws_cond}
             ORDER BY u.status DESC, u.id ASC
             """,
-            pids,
+            query_params,
         ).fetchall()
     else:
         rows = conn.execute(
             f"""
-            SELECT id, type, filePath, userName, status, avatar,
+            SELECT u.id, u.type, u.filePath, u.userName, u.status, u.avatar,
                    NULL AS owner_id, NULL AS owner_name, '' AS owner_type, NULL AS owner_color
-            FROM user_info
-            WHERE type IN ({placeholders})
-            ORDER BY status DESC, id ASC
+            FROM user_info u
+            {ws_join}
+            WHERE u.type IN ({placeholders}){ws_cond}
+            ORDER BY u.status DESC, u.id ASC
             """,
-            pids,
+            query_params,
         ).fetchall()
 
     for r in rows:
@@ -591,28 +675,28 @@ def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str
 
 def _list_owners_summary(conn: sqlite3.Connection, accounts_by_platform: dict[str, list[dict[str, Any]]]) -> tuple[list[dict[str, Any]], int]:
     """返回人员列表及当前 4 平台下的账号统计，供批量图文发布页面按人筛选。"""
-    has_table = bool(
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_owners'"
-        ).fetchone()
-    )
+    has_table = _db.table_exists(conn, "account_owners")
     all_accs = [a for accs in accounts_by_platform.values() for a in accs]
     unbound_count = sum(1 for a in all_accs if a.get("owner_id") is None)
     if not has_table:
         return [], unbound_count
 
-    owner_cols = {
-        row["name"]
-        for row in conn.execute("PRAGMA table_info(account_owners)").fetchall()
-    }
+    owner_cols = _db.get_table_columns(conn, "account_owners")
     owner_type_expr = (
         "COALESCE(NULLIF(owner_type, ''), 'personal')"
         if "owner_type" in owner_cols
         else "'personal'"
     )
-    owner_rows = conn.execute(
-        f"SELECT id, name, {owner_type_expr} AS owner_type, remark, color FROM account_owners ORDER BY sort_order ASC, id ASC"
-    ).fetchall()
+    ws_user = _db.get_workspace_user()
+    if ws_user and "workspace_user" in owner_cols:
+        owner_rows = conn.execute(
+            f"SELECT id, name, {owner_type_expr} AS owner_type, remark, color FROM account_owners WHERE workspace_user = ? ORDER BY sort_order ASC, id ASC",
+            (ws_user,),
+        ).fetchall()
+    else:
+        owner_rows = conn.execute(
+            f"SELECT id, name, {owner_type_expr} AS owner_type, remark, color FROM account_owners ORDER BY sort_order ASC, id ASC"
+        ).fetchall()
     out: list[dict[str, Any]] = []
     for o in owner_rows:
         oid = int(o["id"])
@@ -937,7 +1021,8 @@ def _execute_single_task(
                 err_msg = f"演练通过（{pcfg['name']} 演练模式跳过实际提交）"
         else:
             cover_local = ""
-            if local_paths:
+            # 知乎仅 1 张配图时不重复设置文章封面（避免标题上方封面大图与正文唯一配图重复）
+            if local_paths and not (pkey == "zhihu" and len(local_paths) <= 1):
                 cover_local = prepare_article_cover(resolve_material_path(local_paths[0]), pkey)
             publish_kwargs = {
                 "title": eff_title,
@@ -1069,11 +1154,7 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
 
         # 兜底：若存量旧任务 owner_name 为空，实时从 account_owner_bindings 补齐
         acc_owner_map: dict[int, str] = {}
-        has_owner_tbl = bool(
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_owner_bindings'"
-            ).fetchone()
-        )
+        has_owner_tbl = _db.table_exists(conn, "account_owner_bindings")
         if has_owner_tbl:
             for br in conn.execute(
                 """
@@ -1283,16 +1364,93 @@ def start_tencent_auto_writeback() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 连续自动托管调度器（Auto-Pilot：每日单账号上限 + 同人平台间隔 + 不同人轮次间隔）
+# 连续自动托管调度器（Auto-Pilot：6天阶梯随机配额 + 主/备用时间段随机定时 + 三层防风控间隔）
 # ---------------------------------------------------------------------------
+
+def _parse_hhmm_to_sec(text: str) -> int:
+    s = str(text or "").strip()
+    m = _TIME_HHMM_RE.match(s)
+    if not m:
+        raise ValueError(f"时间格式不正确：{s}（应为 HH:MM，如 06:00）")
+    hh = int(m.group(1))
+    mm = int(m.group(2))
+    if hh == 24 and mm == 0:
+        return 24 * 3600
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError(f"时间超出范围：{s}")
+    return hh * 3600 + mm * 60
+
+
+def _fmt_sec_to_hhmm(sec: int) -> str:
+    sec = max(0, min(24 * 3600, int(sec)))
+    if sec == 24 * 3600:
+        return "24:00"
+    hh = sec // 3600
+    mm = (sec % 3600) // 60
+    return f"{hh:02d}:{mm:02d}"
+
+
+def _normalize_time_windows(
+    raw: Any,
+    allow_empty: bool = False,
+    label: str = "时间段",
+) -> list[dict[str, str]]:
+    """校验、排序并合并重叠的时间段列表。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"{label}必须为数组")
+    intervals: list[tuple[int, int]] = []
+    for item in raw:
+        if isinstance(item, str) and "-" in item:
+            s_str, e_str = item.split("-", 1)
+        elif isinstance(item, dict):
+            s_str = item.get("start", "")
+            e_str = item.get("end", "")
+        else:
+            raise ValueError(f"{label}条目格式不正确")
+        s_sec = _parse_hhmm_to_sec(s_str)
+        e_sec = _parse_hhmm_to_sec(e_str)
+        if e_sec <= s_sec:
+            raise ValueError(f"{label}结束时间必须晚于开始时间（{s_str} - {e_str}）")
+        intervals.append((s_sec, e_sec))
+
+    if not intervals:
+        if allow_empty:
+            return []
+        raise ValueError(f"请至少配置一个有效的{label}")
+
+    intervals.sort(key=lambda x: (x[0], x[1]))
+    merged: list[tuple[int, int]] = [intervals[0]]
+    for s, e in intervals[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return [{"start": _fmt_sec_to_hhmm(s), "end": _fmt_sec_to_hhmm(e)} for s, e in merged]
+
 
 def _default_autopilot_config(sheet_url: str = "") -> dict[str, Any]:
     return {
         "sheet_url": sheet_url or DEFAULT_SHEET_URL,
         "platforms": list(SUPPORTED_PLATFORMS.keys()),
+        "schedule_mode": "time_windows",
+        "time_windows": [
+            {"start": "06:00", "end": "10:00"},
+            {"start": "14:00", "end": "16:00"},
+        ],
+        "fallback_windows": [
+            {"start": "10:00", "end": "12:00"},
+        ],
+        "min_slot_gap_min": 3,
+        "quota_mode": "ramp",
         "daily_limit": 2,
         "same_owner_interval_min": 1,
-        "between_owners_interval_min": 60,
+        "same_owner_jitter_min": 1,
+        "between_owners_interval_min": 5,
+        "between_owners_jitter_min": 3,
+        "same_account_min_interval_min": 60,
         "idle_poll_interval_min": 10,
         "html_layout": "interleave",
         "dry_run": False,
@@ -1308,17 +1466,50 @@ def _normalize_autopilot_config(raw: dict[str, Any] | None, fallback_url: str = 
     plats = [p for p in (raw.get("platforms") or base["platforms"]) if p in SUPPORTED_PLATFORMS]
     if not plats:
         plats = list(SUPPORTED_PLATFORMS.keys())
+
+    # 兼容旧版未保存 schedule_mode 的存量配置：平滑升级到新版默认值
+    is_legacy_saved = "schedule_mode" not in raw and "time_windows" not in raw
+    schedule_mode = raw.get("schedule_mode") if raw.get("schedule_mode") in ("time_windows", "fixed_interval") else base["schedule_mode"]
+    quota_mode = raw.get("quota_mode") if raw.get("quota_mode") in ("ramp", "fixed") else base["quota_mode"]
+
+    raw_tw = raw.get("time_windows") if "time_windows" in raw else base["time_windows"]
+    time_windows = _normalize_time_windows(
+        raw_tw,
+        allow_empty=(schedule_mode != "time_windows"),
+        label="主发送时间段",
+    )
+    raw_fw = raw.get("fallback_windows") if "fallback_windows" in raw else base["fallback_windows"]
+    fallback_windows = _normalize_time_windows(
+        raw_fw,
+        allow_empty=True,
+        label="备用（其他）时间段",
+    )
+
+    min_slot_gap_min = max(3, min(120, int(raw.get("min_slot_gap_min", base["min_slot_gap_min"]))))
     daily_limit = max(1, min(50, int(raw.get("daily_limit", base["daily_limit"]))))
     same_min = max(0, min(120, int(raw.get("same_owner_interval_min", base["same_owner_interval_min"]))))
-    between_min = max(1, min(1440, int(raw.get("between_owners_interval_min", base["between_owners_interval_min"]))))
+    same_jitter = max(0, min(30, int(raw.get("same_owner_jitter_min", base["same_owner_jitter_min"]))))
+    default_between = base["between_owners_interval_min"]
+    between_min_raw = default_between if is_legacy_saved else raw.get("between_owners_interval_min", default_between)
+    between_min = max(1, min(1440, int(between_min_raw)))
+    between_jitter = max(0, min(60, int(raw.get("between_owners_jitter_min", base["between_owners_jitter_min"]))))
+    same_acc_min = max(0, min(1440, int(raw.get("same_account_min_interval_min", base["same_account_min_interval_min"]))))
     idle_min = max(1, min(240, int(raw.get("idle_poll_interval_min", base["idle_poll_interval_min"]))))
     html_layout = raw.get("html_layout") if raw.get("html_layout") in ("interleave", "bottom") else "interleave"
     return {
         "sheet_url": sheet_url,
         "platforms": plats,
+        "schedule_mode": schedule_mode,
+        "time_windows": time_windows,
+        "fallback_windows": fallback_windows,
+        "min_slot_gap_min": min_slot_gap_min,
+        "quota_mode": quota_mode,
         "daily_limit": daily_limit,
         "same_owner_interval_min": same_min,
+        "same_owner_jitter_min": same_jitter,
         "between_owners_interval_min": between_min,
+        "between_owners_jitter_min": between_jitter,
+        "same_account_min_interval_min": same_acc_min,
         "idle_poll_interval_min": idle_min,
         "html_layout": html_layout,
         "dry_run": bool(raw.get("dry_run", False)),
@@ -1338,7 +1529,141 @@ def _save_autopilot_config(conn: sqlite3.Connection, cfg: dict[str, Any]) -> dic
     return norm
 
 
-def _get_today_account_usage(conn: sqlite3.Connection, today_str: str | None = None) -> tuple[dict[int, int], dict[tuple[str, str, int], int]]:
+def _compute_ramp_stage(sent_days: int) -> tuple[int, int, int]:
+    """按 6 个活跃发送天为 1 周计算账号阶段与每日随机篇数区间 (week_stage, min_limit, max_limit)。"""
+    days = max(0, int(sent_days))
+    week_stage = (days // _RAMP_DAYS_PER_WEEK) + 1
+    if week_stage == 1:
+        return 1, 1, 3
+    if week_stage == 2:
+        return 2, 3, 4
+    return week_stage, 4, 5
+
+
+def _get_account_sent_days_before(
+    conn: sqlite3.Connection,
+    today_str: str,
+) -> dict[int, int]:
+    """统计每个账号在 today_str 之前实际有正式发布成功记录的不同自然日天数。"""
+    days_by_acc: dict[int, int] = {}
+    for r in conn.execute(
+        """
+        SELECT t.account_id,
+               COUNT(DISTINCT substr(COALESCE(NULLIF(t.finished_at, ''), t.created_at), 1, 10)) AS days_cnt
+        FROM tencent_batch_tasks t
+        JOIN tencent_batch_runs r ON r.id = t.run_id
+        WHERE r.dry_run = 0
+          AND t.status = 'success'
+          AND length(substr(COALESCE(NULLIF(t.finished_at, ''), t.created_at), 1, 10)) = 10
+          AND substr(COALESCE(NULLIF(t.finished_at, ''), t.created_at), 1, 10) < ?
+        GROUP BY t.account_id
+        """,
+        (today_str,),
+    ).fetchall():
+        days_by_acc[int(r["account_id"])] = int(r["days_cnt"] or 0)
+    return days_by_acc
+
+
+def _get_or_create_daily_account_quotas(
+    conn: sqlite3.Connection,
+    account_ids: list[int],
+    today_str: str,
+    rng: random.Random | None = None,
+) -> dict[int, dict[str, Any]]:
+    """读取或首次随机生成并锁定今日各账号的阶梯养号每日配额。"""
+    if not account_ids:
+        return {}
+    uniq_ids = sorted({int(aid) for aid in account_ids})
+    existing: dict[int, dict[str, Any]] = {}
+    placeholders = ",".join("?" * len(uniq_ids))
+    for r in conn.execute(
+        f"""
+        SELECT account_id, sent_days, week_stage, min_limit, max_limit, daily_limit
+        FROM tencent_account_daily_quotas
+        WHERE day = ? AND account_id IN ({placeholders})
+        """,
+        (today_str, *uniq_ids),
+    ).fetchall():
+        existing[int(r["account_id"])] = {
+            "sent_days": int(r["sent_days"]),
+            "week_stage": int(r["week_stage"]),
+            "min_limit": int(r["min_limit"]),
+            "max_limit": int(r["max_limit"]),
+            "daily_limit": int(r["daily_limit"]),
+        }
+
+    missing = [aid for aid in uniq_ids if aid not in existing]
+    if missing:
+        sent_days_map = _get_account_sent_days_before(conn, today_str)
+        rand = rng or random
+        now_iso = datetime.now().isoformat()
+        for aid in missing:
+            sent_days = sent_days_map.get(aid, 0)
+            week_stage, min_lim, max_lim = _compute_ramp_stage(sent_days)
+            drawn = rand.randint(min_lim, max_lim)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO tencent_account_daily_quotas
+                    (day, account_id, sent_days, week_stage, min_limit, max_limit, daily_limit, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (today_str, aid, sent_days, week_stage, min_lim, max_lim, drawn, now_iso),
+            )
+        conn.commit()
+        for r in conn.execute(
+            f"""
+            SELECT account_id, sent_days, week_stage, min_limit, max_limit, daily_limit
+            FROM tencent_account_daily_quotas
+            WHERE day = ? AND account_id IN ({placeholders})
+            """,
+            (today_str, *uniq_ids),
+        ).fetchall():
+            existing[int(r["account_id"])] = {
+                "sent_days": int(r["sent_days"]),
+                "week_stage": int(r["week_stage"]),
+                "min_limit": int(r["min_limit"]),
+                "max_limit": int(r["max_limit"]),
+                "daily_limit": int(r["daily_limit"]),
+            }
+    return existing
+
+
+def _uses_ramp_quota(cfg: dict[str, Any]) -> bool:
+    if "quota_mode" in cfg:
+        return cfg.get("quota_mode") == "ramp"
+    # 兼容旧测试/旧调用：未显式传 quota_mode 但传了 daily_limit 时走固定上限
+    return "daily_limit" not in cfg
+
+
+def _resolve_account_quotas(
+    conn: sqlite3.Connection,
+    account_ids: list[int],
+    cfg: dict[str, Any],
+    today_str: str,
+    rng: random.Random | None = None,
+) -> dict[int, dict[str, Any]]:
+    if _uses_ramp_quota(cfg):
+        return _get_or_create_daily_account_quotas(conn, account_ids, today_str, rng=rng)
+    fixed_limit = max(1, int(cfg.get("daily_limit") or 2))
+    sent_days_map = _get_account_sent_days_before(conn, today_str)
+    out: dict[int, dict[str, Any]] = {}
+    for aid in account_ids:
+        sent_days = sent_days_map.get(int(aid), 0)
+        week_stage, _, _ = _compute_ramp_stage(sent_days)
+        out[int(aid)] = {
+            "sent_days": sent_days,
+            "week_stage": week_stage,
+            "min_limit": fixed_limit,
+            "max_limit": fixed_limit,
+            "daily_limit": fixed_limit,
+        }
+    return out
+
+
+def _get_today_account_usage(
+    conn: sqlite3.Connection,
+    today_str: str | None = None,
+) -> tuple[dict[int, int], dict[tuple[str, str, int], int]]:
     """统计今日各账号正式发布成功数，以及今日每条任务失败次数（用于防死循环）。"""
     day = today_str or datetime.now().strftime("%Y-%m-%d")
     succ_by_acc: dict[int, int] = {}
@@ -1349,7 +1674,7 @@ def _get_today_account_usage(conn: sqlite3.Connection, today_str: str | None = N
         JOIN tencent_batch_runs r ON r.id = t.run_id
         WHERE r.dry_run = 0
           AND t.status = 'success'
-          AND substr(COALESCE(t.finished_at, t.created_at), 1, 10) = ?
+          AND substr(COALESCE(NULLIF(t.finished_at, ''), t.created_at), 1, 10) = ?
         GROUP BY t.account_id
         """,
         (day,),
@@ -1362,7 +1687,7 @@ def _get_today_account_usage(conn: sqlite3.Connection, today_str: str | None = N
         SELECT t.row_code, t.platform, t.account_id, COUNT(*) AS cnt
         FROM tencent_batch_tasks t
         WHERE t.status = 'failed'
-          AND substr(COALESCE(t.finished_at, t.created_at), 1, 10) = ?
+          AND substr(COALESCE(NULLIF(t.finished_at, ''), t.created_at), 1, 10) = ?
         GROUP BY t.row_code, t.platform, t.account_id
         """,
         (day,),
@@ -1372,34 +1697,433 @@ def _get_today_account_usage(conn: sqlite3.Connection, today_str: str | None = N
     return succ_by_acc, fails_by_triple
 
 
-def _build_today_quota_view(
+def _get_account_last_finished_map(
     conn: sqlite3.Connection,
-    daily_limit: int,
-    today_str: str | None = None,
-) -> list[dict[str, Any]]:
-    """生成前端配额看板：按归属人展示其各平台账号今日已发数 / 上限。"""
+    today_str: str,
+) -> dict[int, datetime]:
+    """获取每个账号截至 today_str 最近一次正式发布成功时的发完时间（finished_at）。"""
+    out: dict[int, datetime] = {}
+    for r in conn.execute(
+        """
+        SELECT t.account_id, MAX(t.finished_at) AS last_finished
+        FROM tencent_batch_tasks t
+        JOIN tencent_batch_runs r ON r.id = t.run_id
+        WHERE r.dry_run = 0
+          AND t.status = 'success'
+          AND COALESCE(t.finished_at, '') != ''
+          AND substr(t.finished_at, 1, 10) <= ?
+        GROUP BY t.account_id
+        """,
+        (today_str,),
+    ).fetchall():
+        raw = str(r["last_finished"] or "").strip()
+        if not raw:
+            continue
+        try:
+            out[int(r["account_id"])] = datetime.fromisoformat(raw)
+        except ValueError:
+            continue
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 多时间段加权随机排程器（支持最小间距 ≥3 分钟 + 主时段不足溢出至备用时段）
+# ---------------------------------------------------------------------------
+
+def _clip_windows_to_segments(
+    windows: list[dict[str, str]],
+    day_str: str,
+    now_dt: datetime,
+) -> list[tuple[int, int]]:
+    """把 HH:MM 时间段按当前时刻裁剪为当日剩余的秒级区间列表 [(start_sec, end_sec), ...]。"""
+    now_day = now_dt.strftime("%Y-%m-%d")
+    if day_str < now_day:
+        return []
+    cur_sec = (
+        now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+        if day_str == now_day
+        else 0
+    )
+    segs: list[tuple[int, int]] = []
+    for w in windows or []:
+        s_sec = _parse_hhmm_to_sec(w["start"])
+        e_sec = _parse_hhmm_to_sec(w["end"])
+        eff_s = max(s_sec, cur_sec)
+        if e_sec > eff_s:
+            segs.append((eff_s, e_sec))
+    segs.sort()
+    return segs
+
+
+def _subtract_intervals(
+    segs: list[tuple[int, int]],
+    forbidden: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """从区间列表 segs 中减去若干禁止区间 forbidden。"""
+    if not segs or not forbidden:
+        return list(segs)
+    cur = list(segs)
+    for fs, fe in forbidden:
+        if fe <= fs:
+            continue
+        nxt: list[tuple[int, int]] = []
+        for s, e in cur:
+            if fe <= s or fs >= e:
+                nxt.append((s, e))
+            else:
+                if fs > s:
+                    nxt.append((s, fs))
+                if fe < e:
+                    nxt.append((fe, e))
+        cur = nxt
+        if not cur:
+            break
+    return cur
+
+
+def _max_slots_in_segs(segs: list[tuple[int, int]], min_gap_sec: int) -> int:
+    total = sum(e - s for s, e in segs)
+    if total <= 0:
+        return 0
+    g = max(1, int(min_gap_sec))
+    return int((total - 1) // g) + 1
+
+
+def _offset_to_sec(segs: list[tuple[int, int]], offset: int) -> int:
+    rem = offset
+    for s, e in segs:
+        dur = e - s
+        if rem < dur:
+            return s + rem
+        rem -= dur
+    return segs[-1][1] - 1
+
+
+def _sample_spaced_times_in_segs(
+    segs: list[tuple[int, int]],
+    count: int,
+    min_gap_sec: int,
+    rng: random.Random | None = None,
+) -> list[int]:
+    """在多段可用区间内按时长比例无偏均匀随机抽取 count 个秒级时间点，严格保证相邻间隔 >= min_gap_sec。"""
+    if count <= 0 or not segs:
+        return []
+    total = sum(e - s for s, e in segs)
+    if total <= 0:
+        return []
+    g = max(1, int(min_gap_sec))
+    max_k = _max_slots_in_segs(segs, g)
+    k = min(count, max_k)
+    if k <= 0:
+        return []
+    rand = rng or random
+    free_span = (total - 1) - (k - 1) * g
+    if free_span <= 0:
+        offsets = [i * g for i in range(k)]
+    else:
+        picks = sorted(rand.randint(0, free_span) for _ in range(k))
+        offsets = [picks[i] + i * g for i in range(k)]
+    return [_offset_to_sec(segs, off) for off in offsets]
+
+
+def _sec_to_day_iso(day_str: str, sec: int) -> str:
+    base = datetime.strptime(day_str, "%Y-%m-%d")
+    dt = base + timedelta(seconds=max(0, min(24 * 3600 - 1, int(sec))))
+    return dt.isoformat(timespec="seconds")
+
+
+def _plan_daily_time_slots(
+    day_str: str,
+    now_dt: datetime,
+    owner_rounds_list: list[int],
+    cfg: dict[str, Any],
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """将今日各归属人所需轮次优先随机分配到主时间段，容量或单人1小时跨度不足时溢出到备用（其他）时间段。"""
+    total_needed = sum(max(0, int(r)) for r in owner_rounds_list)
+    if total_needed <= 0:
+        return {
+            "slots": [],
+            "total_needed": 0,
+            "primary_count": 0,
+            "fallback_count": 0,
+            "unscheduled_count": 0,
+        }
+
+    min_gap_sec = max(180, int(cfg.get("min_slot_gap_min", 3)) * 60)
+    pref_gap_sec = max(min_gap_sec, int(cfg.get("between_owners_interval_min", 5)) * 60)
+    same_acc_sec = max(0, int(cfg.get("same_account_min_interval_min", 60)) * 60)
+
+    primary_segs = _clip_windows_to_segments(cfg.get("time_windows") or [], day_str, now_dt)
+    fallback_segs_raw = _clip_windows_to_segments(cfg.get("fallback_windows") or [], day_str, now_dt)
+    fallback_segs = _subtract_intervals(fallback_segs_raw, primary_segs)
+
+    # 1) 计算主时段容量（同时受「最小槽间距」与「单人发完后 60 分钟跨度」约束）
+    cap_primary_gap = _max_slots_in_segs(primary_segs, min_gap_sec)
+    if primary_segs and same_acc_sec > 0:
+        p_span = primary_segs[-1][1] - primary_segs[0][0]
+        max_per_owner_primary = int(max(0, p_span - 1) // same_acc_sec) + 1
+        primary_need_by_span = sum(min(r, max_per_owner_primary) for r in owner_rounds_list)
+    elif primary_segs:
+        primary_need_by_span = total_needed
+    else:
+        primary_need_by_span = 0
+
+    n_primary = min(total_needed, cap_primary_gap, primary_need_by_span)
+    gap_p = pref_gap_sec if n_primary <= _max_slots_in_segs(primary_segs, pref_gap_sec) else min_gap_sec
+    primary_secs = _sample_spaced_times_in_segs(primary_segs, n_primary, gap_p, rng=rng)
+
+    # 2) 主时段排不下的溢出轮次分配到备用（其他）时间段，并保证与主时段槽位间距仍 >= min_gap_sec
+    overflow = total_needed - len(primary_secs)
+    fallback_secs: list[int] = []
+    if overflow > 0 and fallback_segs:
+        buffered = _subtract_intervals(
+            fallback_segs,
+            [(t - min_gap_sec + 1, t + min_gap_sec) for t in primary_secs],
+        )
+        cap_fb = _max_slots_in_segs(buffered, min_gap_sec)
+        n_fallback = min(overflow, cap_fb)
+        gap_f = pref_gap_sec if n_fallback <= _max_slots_in_segs(buffered, pref_gap_sec) else min_gap_sec
+        fallback_secs = _sample_spaced_times_in_segs(buffered, n_fallback, gap_f, rng=rng)
+
+    combined = (
+        [(sec, "primary") for sec in primary_secs]
+        + [(sec, "fallback") for sec in fallback_secs]
+    )
+    combined.sort(key=lambda x: x[0])
+
+    slots = [
+        {
+            "scheduled_at": _sec_to_day_iso(day_str, sec),
+            "window_type": wtype,
+        }
+        for sec, wtype in combined
+    ]
+    unscheduled = max(0, total_needed - len(slots))
+    return {
+        "slots": slots,
+        "total_needed": total_needed,
+        "primary_count": len(primary_secs),
+        "fallback_count": len(fallback_secs),
+        "unscheduled_count": unscheduled,
+    }
+
+
+def _is_time_in_allowed_windows(dt: datetime, cfg: dict[str, Any]) -> tuple[bool, str]:
+    """判断给定时刻是否落在主时段或备用时段内，返回 (in_window, 'primary'|'fallback'|'')。"""
+    sec = dt.hour * 3600 + dt.minute * 60 + dt.second
+    for w in cfg.get("time_windows") or []:
+        if _parse_hhmm_to_sec(w["start"]) <= sec < _parse_hhmm_to_sec(w["end"]):
+            return True, "primary"
+    for w in cfg.get("fallback_windows") or []:
+        if _parse_hhmm_to_sec(w["start"]) <= sec < _parse_hhmm_to_sec(w["end"]):
+            return True, "fallback"
+    return False, ""
+
+
+def _next_window_start_after(now_dt: datetime, cfg: dict[str, Any]) -> datetime | None:
+    """查找 now_dt 之后最近一个主时段或备用时段的开始时间（今天剩余或明天首个）。"""
+    all_w = list(cfg.get("time_windows") or []) + list(cfg.get("fallback_windows") or [])
+    if not all_w:
+        return None
+    cur_sec = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+    today_base = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_starts = sorted(
+        _parse_hhmm_to_sec(w["start"])
+        for w in all_w
+        if _parse_hhmm_to_sec(w["start"]) > cur_sec
+    )
+    if today_starts:
+        return today_base + timedelta(seconds=today_starts[0])
+    # 明天优先取主时段最早开始时间
+    primary_starts = sorted(_parse_hhmm_to_sec(w["start"]) for w in (cfg.get("time_windows") or all_w))
+    return today_base + timedelta(days=1, seconds=primary_starts[0])
+
+
+def _compute_owner_remaining_rounds(
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any],
+    today_str: str,
+    rng: random.Random | None = None,
+) -> list[int]:
+    """计算当前所有有剩余配额的归属人今日分别还需发送的轮数列表。"""
+    valid_platforms = set(p for p in (cfg.get("platforms") or []) if p in SUPPORTED_PLATFORMS)
     accounts_by_plat = _list_platform_accounts(conn)
     owners, _ = _list_owners_summary(conn, accounts_by_plat)
+    all_accs = [
+        a
+        for pkey, accs in accounts_by_plat.items()
+        if pkey in valid_platforms
+        for a in accs
+        if a.get("valid") and a.get("owner_id") is not None
+    ]
+    if not all_accs:
+        return []
+    quotas = _resolve_account_quotas(conn, [a["id"] for a in all_accs], cfg, today_str, rng=rng)
     succ_by_acc, _ = _get_today_account_usage(conn, today_str=today_str)
 
+    by_owner: dict[int, list[dict[str, Any]]] = {}
+    for a in all_accs:
+        by_owner.setdefault(int(a["owner_id"]), []).append(a)
+
+    rounds_list: list[int] = []
+    for o in owners:
+        owned = by_owner.get(o["id"]) or []
+        if not owned:
+            continue
+        rem = max(
+            (max(0, quotas[a["id"]]["daily_limit"] - succ_by_acc.get(a["id"], 0)) for a in owned),
+            default=0,
+        )
+        if rem > 0:
+            rounds_list.append(rem)
+    return rounds_list
+
+
+def _load_today_slots(conn: sqlite3.Connection, today_str: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT id, day, slot_index, scheduled_at, window_type, status,
+               run_id, row_code, owner_name, note, created_at, executed_at
+        FROM tencent_autopilot_daily_slots
+        WHERE day = ?
+        ORDER BY scheduled_at ASC, slot_index ASC
+        """,
+        (today_str,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _ensure_today_schedule(
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any],
+    now_dt: datetime | None = None,
+    force_regenerate: bool = False,
+    rebalance_stale: bool = False,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """确保今日定时时间槽表已生成（或按需重排剩余未执行槽位），返回今日计划表视图。"""
+    now = now_dt or datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    existing = _load_today_slots(conn, today_str)
+
+    stale_pending = False
+    if rebalance_stale and existing:
+        cutoff = (now - timedelta(minutes=2)).isoformat(timespec="seconds")
+        stale_pending = any(
+            s["status"] == "pending" and s["scheduled_at"] < cutoff
+            for s in existing
+        )
+
+    unscheduled_count = 0
+    if cfg.get("schedule_mode", "time_windows") == "time_windows" and (
+        force_regenerate or stale_pending or not existing
+    ):
+        running_cnt = sum(1 for s in existing if s["status"] == "running")
+        owner_rounds = _compute_owner_remaining_rounds(conn, cfg, today_str, rng=rng)
+        # 扣除当前正在运行中的轮次，避免重复排槽
+        adj_rounds = list(owner_rounds)
+        for _ in range(running_cnt):
+            if adj_rounds:
+                idx_max = max(range(len(adj_rounds)), key=lambda i: adj_rounds[i])
+                adj_rounds[idx_max] = max(0, adj_rounds[idx_max] - 1)
+                adj_rounds = [r for r in adj_rounds if r > 0]
+
+        plan = _plan_daily_time_slots(today_str, now, adj_rounds, cfg, rng=rng)
+        unscheduled_count = plan["unscheduled_count"]
+
+        conn.execute(
+            "DELETE FROM tencent_autopilot_daily_slots WHERE day = ? AND status = 'pending'",
+            (today_str,),
+        )
+        max_idx_row = conn.execute(
+            "SELECT COALESCE(MAX(slot_index), 0) AS mx FROM tencent_autopilot_daily_slots WHERE day = ?",
+            (today_str,),
+        ).fetchone()
+        base_idx = int(max_idx_row["mx"] or 0)
+        now_iso = now.isoformat(timespec="seconds")
+        for i, sl in enumerate(plan["slots"], start=1):
+            conn.execute(
+                """
+                INSERT INTO tencent_autopilot_daily_slots
+                    (id, day, slot_index, scheduled_at, window_type, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    today_str,
+                    base_idx + i,
+                    sl["scheduled_at"],
+                    sl["window_type"],
+                    now_iso,
+                ),
+            )
+        conn.commit()
+        existing = _load_today_slots(conn, today_str)
+
+    summary = {
+        "total": len(existing),
+        "pending": sum(1 for s in existing if s["status"] == "pending"),
+        "running": sum(1 for s in existing if s["status"] == "running"),
+        "done": sum(1 for s in existing if s["status"] == "done"),
+        "skipped": sum(1 for s in existing if s["status"] == "skipped"),
+        "primary_count": sum(1 for s in existing if s["window_type"] == "primary"),
+        "fallback_count": sum(1 for s in existing if s["window_type"] == "fallback"),
+        "unscheduled_count": unscheduled_count,
+    }
+    return {"day": today_str, "slots": existing, "summary": summary}
+
+
+def _build_today_quota_view(
+    conn: sqlite3.Connection,
+    cfg_or_limit: dict[str, Any] | int,
+    today_str: str | None = None,
+    now_dt: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """生成前端配额看板：按归属人展示各账号的已发天数、周阶段、今日随机上限、已发数及 60 分钟冷却状态。"""
+    now = now_dt or datetime.now()
+    day = today_str or now.strftime("%Y-%m-%d")
+    cfg = cfg_or_limit if isinstance(cfg_or_limit, dict) else {"quota_mode": "fixed", "daily_limit": int(cfg_or_limit)}
+    same_acc_min = max(0, int(cfg.get("same_account_min_interval_min", 60)))
+
+    accounts_by_plat = _list_platform_accounts(conn)
+    owners, _ = _list_owners_summary(conn, accounts_by_plat)
     all_accs = [a for accs in accounts_by_plat.values() for a in accs]
+    quotas = _resolve_account_quotas(conn, [a["id"] for a in all_accs], cfg, day)
+    succ_by_acc, _ = _get_today_account_usage(conn, today_str=day)
+    last_fin_map = _get_account_last_finished_map(conn, day)
+
     out: list[dict[str, Any]] = []
     for o in owners:
         oid = o["id"]
         owned = [a for a in all_accs if a.get("owner_id") == oid]
         acc_views = []
         for a in owned:
-            used = succ_by_acc.get(a["id"], 0)
+            aid = a["id"]
+            qinfo = quotas[aid]
+            used = succ_by_acc.get(aid, 0)
+            limit = qinfo["daily_limit"]
+            cooldown_until = ""
+            last_dt = last_fin_map.get(aid)
+            if last_dt and same_acc_min > 0 and last_dt <= now:
+                ready_dt = last_dt + timedelta(minutes=same_acc_min)
+                if ready_dt > now:
+                    cooldown_until = ready_dt.isoformat(timespec="seconds")
             acc_views.append(
                 {
-                    "account_id": a["id"],
+                    "account_id": aid,
                     "platform": a["platform"],
                     "platform_name": a["platform_name"],
                     "account_name": a["name"],
                     "valid": a["valid"],
                     "used": used,
-                    "limit": daily_limit,
-                    "remaining": max(0, daily_limit - used),
+                    "limit": limit,
+                    "remaining": max(0, limit - used),
+                    "sent_days": qinfo["sent_days"],
+                    "week_stage": qinfo["week_stage"],
+                    "min_limit": qinfo["min_limit"],
+                    "max_limit": qinfo["max_limit"],
+                    "cooldown_until": cooldown_until,
                 }
             )
         out.append(
@@ -1420,13 +2144,15 @@ def _pick_next_autopilot_round(
     rows: list[dict[str, Any]],
     cfg: dict[str, Any],
     today_str: str | None = None,
+    now_dt: datetime | None = None,
 ) -> dict[str, Any]:
-    """按每日单账号上限 + 软广/硬广双 FIFO 队列，选出下一轮要发的 1 条内容与 1 位归属人。
+    """按账号阶梯随机上限 + 发完后 60 分钟防连发冷却 + 软广/硬广双 FIFO 队列，选出下一轮 1 条内容与 1 位归属人。
 
     返回:
         {
             "found": bool,
-            "reason": "ok" | "quota_full" | "no_content",
+            "reason": "ok" | "account_cooldown" | "quota_full" | "no_content",
+            "ready_at": str,  # reason == "account_cooldown" 时返回最早解禁时间
             "message": str,
             "row_code": str,
             "owner_name": str,
@@ -1438,21 +2164,32 @@ def _pick_next_autopilot_round(
     if not valid_platforms:
         return {"found": False, "reason": "no_content", "message": "未配置任何目标平台", "items": []}
 
-    daily_limit = max(1, int(cfg.get("daily_limit") or 2))
+    eff_now = now_dt or datetime.now()
+    day = today_str or eff_now.strftime("%Y-%m-%d")
+    same_acc_min = max(0, int(cfg.get("same_account_min_interval_min", 60)))
+    # 仅在传入显式 now_dt 或真实处于当天时启用发完后冷却校验，避免旧测试模拟历史日期被系统时钟误拦
+    enforce_cooldown = same_acc_min > 0 and (
+        now_dt is not None or day == eff_now.strftime("%Y-%m-%d")
+    )
+
     all_accounts_by_plat = _list_platform_accounts(conn)
     owners, _ = _list_owners_summary(conn, all_accounts_by_plat)
     owner_by_id = {o["id"]: o for o in owners}
     owner_by_name = {o["name"].strip(): o for o in owners if o.get("name")}
-    succ_by_acc, fails_by_triple = _get_today_account_usage(conn, today_str=today_str)
+    succ_by_acc, fails_by_triple = _get_today_account_usage(conn, today_str=day)
+    last_fin_map = _get_account_last_finished_map(conn, day) if enforce_cooldown else {}
 
     # 索引：owner_id -> platform -> [valid accounts]
     owner_plat_accs: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    all_valid_acc_ids: list[int] = []
     for pkey in valid_platforms:
         for acc in all_accounts_by_plat.get(pkey, []):
             oid = acc.get("owner_id")
             if oid is not None and acc.get("valid"):
                 owner_plat_accs.setdefault(int(oid), {}).setdefault(pkey, []).append(acc)
+                all_valid_acc_ids.append(int(acc["id"]))
 
+    quotas_by_acc = _resolve_account_quotas(conn, all_valid_acc_ids, cfg, day)
     queues = _load_fifo_queues(conn, owners)
     work_queues = {
         "personal": list(queues["personal"]),
@@ -1474,21 +2211,46 @@ def _pick_next_autopilot_round(
     ).fetchall():
         done_code_plat.add((r["row_code"], r["platform"]))
 
-    def _eligible_accounts(oid: int, code: str, needed_plats: list[str]) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
-        """返回 (可用(platform, account)列表, 是否因今日配额已满被拦截)。"""
+    def _acc_limit(acc_id: int) -> int:
+        info = quotas_by_acc.get(int(acc_id))
+        return info["daily_limit"] if info else max(1, int(cfg.get("daily_limit") or 2))
+
+    def _eligible_accounts(
+        oid: int,
+        code: str,
+        needed_plats: list[str],
+    ) -> tuple[list[tuple[str, dict[str, Any]]], bool, datetime | None]:
+        """返回 (可用(platform, account)列表, 是否因今日配额已满被拦截, 本人全部冷却解禁时间)。
+
+        若该归属人在待发平台中有剩余配额的账号仍处于发完后 60 分钟冷却内，
+        整体等待本人全部冷却解禁（让同条文案各平台保持同步上线，并允许 FIFO 先调度下一位就绪人员）。
+        """
         plat_map = owner_plat_accs.get(oid, {})
-        picked: list[tuple[str, dict[str, Any]]] = []
+        candidates: list[tuple[str, dict[str, Any]]] = []
         blocked_by_quota = False
+        owner_cooldown_until: datetime | None = None
+
         for pkey in needed_plats:
             for acc in plat_map.get(pkey, []):
-                used = succ_by_acc.get(acc["id"], 0)
-                if used >= daily_limit:
+                aid = int(acc["id"])
+                used = succ_by_acc.get(aid, 0)
+                if used >= _acc_limit(aid):
                     blocked_by_quota = True
                     continue
-                if fails_by_triple.get((code, pkey, acc["id"]), 0) >= _AUTOPILOT_MAX_FAILS_PER_DAY:
+                if fails_by_triple.get((code, pkey, aid), 0) >= _AUTOPILOT_MAX_FAILS_PER_DAY:
                     continue
-                picked.append((pkey, acc))
-        return picked, blocked_by_quota
+                if enforce_cooldown:
+                    last_dt = last_fin_map.get(aid)
+                    if last_dt and last_dt <= eff_now:
+                        ready_dt = last_dt + timedelta(minutes=same_acc_min)
+                        if ready_dt > eff_now:
+                            if owner_cooldown_until is None or ready_dt > owner_cooldown_until:
+                                owner_cooldown_until = ready_dt
+                candidates.append((pkey, acc))
+
+        if owner_cooldown_until is not None:
+            return [], blocked_by_quota, owner_cooldown_until
+        return candidates, blocked_by_quota, None
 
     def _promote_then_tail(qtype: str, oid: int) -> None:
         q = work_queues.setdefault(qtype, [])
@@ -1614,6 +2376,12 @@ def _pick_next_autopilot_round(
                 category_order.append(req_type)
 
     any_blocked_by_quota = False
+    earliest_cooldown_ready: datetime | None = None
+
+    def _record_cooldown(dt: datetime | None) -> None:
+        nonlocal earliest_cooldown_ready
+        if dt is not None and (earliest_cooldown_ready is None or dt < earliest_cooldown_ready):
+            earliest_cooldown_ready = dt
 
     # 1) 优先处理表格已明确指定「对接销售」的待发内容（强行提队首，完成后移队尾）
     for cand in designated_cands:
@@ -1623,9 +2391,10 @@ def _pick_next_autopilot_round(
         matched_type = matched.get("owner_type") or "personal"
         if cand["req_type"] and matched_type != cand["req_type"]:
             continue
-        pairs, q_blocked = _eligible_accounts(matched["id"], cand["code"], cand["needed_platforms"])
-        if q_blocked and not pairs:
+        pairs, q_blocked, cd_until = _eligible_accounts(matched["id"], cand["code"], cand["needed_platforms"])
+        if q_blocked and not pairs and cd_until is None:
             any_blocked_by_quota = True
+        _record_cooldown(cd_until)
         if not pairs:
             continue
         _promote_then_tail(matched_type, matched["id"])
@@ -1641,7 +2410,7 @@ def _pick_next_autopilot_round(
             plat_map = owner_plat_accs.get(oid, {})
             xhs_accs = plat_map.get("xiaohongshu") or []
             has_xhs_cap = ("xiaohongshu" in valid_platforms) and any(
-                succ_by_acc.get(a["id"], 0) < daily_limit for a in xhs_accs
+                succ_by_acc.get(a["id"], 0) < _acc_limit(a["id"]) for a in xhs_accs
             )
             xhs_used = max((succ_by_acc.get(a["id"], 0) for a in xhs_accs), default=0)
             other_used = max(
@@ -1662,19 +2431,28 @@ def _pick_next_autopilot_round(
 
             for bucket in (pref_bucket, alt_bucket):
                 for cand in pools[req_type][bucket]:
-                    pairs, q_blocked = _eligible_accounts(oid, cand["code"], cand["needed_platforms"])
-                    if q_blocked and not pairs:
+                    pairs, q_blocked, cd_until = _eligible_accounts(oid, cand["code"], cand["needed_platforms"])
+                    if q_blocked and not pairs and cd_until is None:
                         any_blocked_by_quota = True
+                    _record_cooldown(cd_until)
                     if pairs:
                         _promote_then_tail(req_type, oid)
                         owner_last_bucket[oid] = cand["xhs_bucket"]
                         return _build_round_result(cand, owner_obj, pairs, f"fifo_{req_type}")
 
+    if earliest_cooldown_ready is not None:
+        return {
+            "found": False,
+            "reason": "account_cooldown",
+            "ready_at": earliest_cooldown_ready.isoformat(timespec="seconds"),
+            "message": f"当前有配额账号均处于发完后 {same_acc_min} 分钟防连发冷却中，最早解禁时间 {earliest_cooldown_ready.strftime('%H:%M:%S')}",
+            "items": [],
+        }
     if any_blocked_by_quota:
         return {
             "found": False,
             "reason": "quota_full",
-            "message": f"所有待发内容对应的可用账号今日均已达上限（{daily_limit} 条/天），等待次日配额刷新",
+            "message": "所有待发内容对应的可用账号今日均已达上限，等待次日配额刷新",
             "items": [],
         }
     return {
@@ -1697,28 +2475,29 @@ def _autopilot_wait_run_finish(run_id: str) -> str:
         time.sleep(3)
 
 
+def _sample_between_owners_cooldown_sec(cfg: dict[str, Any], rng: random.Random | None = None) -> float:
+    base_min = max(1, int(cfg.get("between_owners_interval_min", 5)))
+    jitter_min = max(0, int(cfg.get("between_owners_jitter_min", 3)))
+    rand = rng or random
+    return base_min * 60.0 + (rand.uniform(0.0, jitter_min * 60.0) if jitter_min > 0 else 0.0)
+
+
 def _autopilot_loop() -> None:
-    """连续自动托管主循环：事件唤醒 + 轮次冷却 + 实时拉表 + 单轮串行执行。"""
+    """连续自动托管主循环：支持「主/备用时间段随机定时」与「固定间隔」，并严格执行三层间隔护栏。"""
     while True:
         with _autopilot_lock:
             is_running = bool(_autopilot_state["running"])
             next_at_str = _autopilot_state["next_run_at"]
+            between_ready_str = _autopilot_state.get("between_owners_ready_at") or ""
+            force_now = bool(_autopilot_state.get("force_next_now"))
 
         if not is_running:
             _autopilot_wakeup.wait(timeout=30)
             _autopilot_wakeup.clear()
             continue
 
-        # 检查是否仍在冷却倒计时中
-        if next_at_str:
-            try:
-                wait_sec = (datetime.fromisoformat(next_at_str) - datetime.now()).total_seconds()
-            except ValueError:
-                wait_sec = 0
-            if wait_sec > 0.5:
-                _autopilot_wakeup.wait(timeout=min(wait_sec, 15))
-                _autopilot_wakeup.clear()
-                continue
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
 
         # 1) 检查是否已有手动/自动批次在运行，避免并发冲突
         with _connect() as conn:
@@ -1735,6 +2514,108 @@ def _autopilot_loop() -> None:
             _autopilot_wakeup.clear()
             continue
 
+        active_slot: dict[str, Any] | None = None
+        if cfg.get("schedule_mode", "time_windows") == "time_windows":
+            # 确保今日时间槽已生成（跨天会自动生成新一天计划）
+            with _connect() as conn:
+                sched = _ensure_today_schedule(conn, cfg, now_dt=now)
+                pending_slots = [s for s in sched["slots"] if s["status"] == "pending"]
+                rem_rounds = _compute_owner_remaining_rounds(conn, cfg, today)
+
+            if not pending_slots:
+                if not rem_rounds:
+                    nxt_dt = _next_window_start_after(
+                        now.replace(hour=23, minute=59, second=59, microsecond=0), cfg
+                    )
+                    nxt_iso = nxt_dt.isoformat(timespec="seconds") if nxt_dt else ""
+                    with _autopilot_lock:
+                        if _autopilot_state["running"]:
+                            _autopilot_state["phase"] = "quota_full"
+                            _autopilot_state["next_run_at"] = nxt_iso
+                            _autopilot_state["message"] = "今日所有账号配额已发完，等待次日首个时间段自动重新规划"
+                else:
+                    # 还有剩余配额但今日时间段已耗尽（或刚新增账号但当前仍在窗内）
+                    in_win, _ = _is_time_in_allowed_windows(now, cfg)
+                    has_more_today = bool(
+                        _clip_windows_to_segments(cfg.get("time_windows") or [], today, now)
+                        or _clip_windows_to_segments(cfg.get("fallback_windows") or [], today, now)
+                    )
+                    if in_win or has_more_today:
+                        with _connect() as conn:
+                            _ensure_today_schedule(conn, cfg, now_dt=now, force_regenerate=True)
+                        continue
+                    nxt_dt = _next_window_start_after(now, cfg)
+                    nxt_iso = nxt_dt.isoformat(timespec="seconds") if nxt_dt else ""
+                    with _autopilot_lock:
+                        if _autopilot_state["running"]:
+                            _autopilot_state["phase"] = "waiting_tomorrow"
+                            _autopilot_state["next_run_at"] = nxt_iso
+                            _autopilot_state["message"] = "今日主时段与备用时段均已结束，等待次日自动生成新计划"
+                _autopilot_wakeup.wait(timeout=30)
+                _autopilot_wakeup.clear()
+                continue
+
+            active_slot = pending_slots[0]
+            slot_dt = datetime.fromisoformat(active_slot["scheduled_at"])
+            target_dt = slot_dt
+            if between_ready_str:
+                try:
+                    br_dt = datetime.fromisoformat(between_ready_str)
+                    if br_dt > target_dt:
+                        target_dt = br_dt
+                except ValueError:
+                    pass
+
+            if not force_now:
+                # 若顺延后的触发时间已经超出今日全部允许时段，则将今日剩余槽位标记跳过并等待次日
+                in_win, _ = _is_time_in_allowed_windows(target_dt, cfg)
+                if not in_win and target_dt.strftime("%Y-%m-%d") == today:
+                    rem_any = (
+                        _clip_windows_to_segments(cfg.get("time_windows") or [], today, target_dt)
+                        or _clip_windows_to_segments(cfg.get("fallback_windows") or [], today, target_dt)
+                    )
+                    if not rem_any:
+                        with _connect() as conn:
+                            conn.execute(
+                                """
+                                UPDATE tencent_autopilot_daily_slots
+                                SET status = 'skipped', note = '已超出今日主/备用发送时间段，留待次日'
+                                WHERE day = ? AND status = 'pending'
+                                """,
+                                (today,),
+                            )
+                            conn.commit()
+                        continue
+
+                wait_sec = (target_dt - now).total_seconds()
+                if wait_sec > 0.5:
+                    win_label = "备用时段" if active_slot["window_type"] == "fallback" else "主时段"
+                    with _autopilot_lock:
+                        if _autopilot_state["running"]:
+                            _autopilot_state["phase"] = "waiting_slot"
+                            _autopilot_state["next_run_at"] = target_dt.isoformat(timespec="seconds")
+                            _autopilot_state["message"] = (
+                                f"等待下一发送槽（{win_label} · {target_dt.strftime('%H:%M:%S')}），"
+                                f"今日剩余 {len(pending_slots)} 轮"
+                            )
+                    _autopilot_wakeup.wait(timeout=min(wait_sec, 15))
+                    _autopilot_wakeup.clear()
+                    continue
+        else:
+            # 固定间隔兼容模式：检查冷却倒计时
+            if not force_now and next_at_str:
+                try:
+                    wait_sec = (datetime.fromisoformat(next_at_str) - now).total_seconds()
+                except ValueError:
+                    wait_sec = 0
+                if wait_sec > 0.5:
+                    _autopilot_wakeup.wait(timeout=min(wait_sec, 15))
+                    _autopilot_wakeup.clear()
+                    continue
+
+        with _autopilot_lock:
+            _autopilot_state["force_next_now"] = False
+
         # 2) 实时拉取最新腾讯文档并挑选下一轮 1 行内容 + 1 位归属人
         try:
             clean_url, _, _ = normalize_sheet_url(cfg["sheet_url"])
@@ -1747,34 +2628,95 @@ def _autopilot_loop() -> None:
                     sheet_url=clean_url,
                     rows=parsed["rows"],
                     cfg=cfg,
+                    today_str=today,
+                    now_dt=datetime.now(),
                 )
         except Exception as exc:
             logger.warning("[tencent_batch][autopilot] 拉表或选稿异常: %s", exc)
             idle_min = max(1, int(cfg.get("idle_poll_interval_min") or 10))
-            next_ts = datetime.fromtimestamp(time.time() + idle_min * 60).isoformat(timespec="seconds")
+            retry_dt = datetime.now() + timedelta(minutes=idle_min)
+            if active_slot:
+                with _connect() as conn:
+                    conn.execute(
+                        "UPDATE tencent_autopilot_daily_slots SET scheduled_at = ?, note = ? WHERE id = ?",
+                        (retry_dt.isoformat(timespec="seconds"), f"拉表异常推迟重试: {exc}", active_slot["id"]),
+                    )
+                    conn.commit()
             with _autopilot_lock:
                 if _autopilot_state["running"]:
                     _autopilot_state["phase"] = "error"
-                    _autopilot_state["next_run_at"] = next_ts
+                    _autopilot_state["next_run_at"] = retry_dt.isoformat(timespec="seconds")
                     _autopilot_state["message"] = f"拉表异常：{exc}（{idle_min} 分钟后自动重试）"
+            _autopilot_wakeup.wait(timeout=15)
+            _autopilot_wakeup.clear()
             continue
 
         if not picked.get("found"):
+            reason = picked.get("reason") or "no_content"
+            if reason == "account_cooldown" and picked.get("ready_at"):
+                ready_iso = picked["ready_at"]
+                if active_slot:
+                    with _connect() as conn:
+                        conn.execute(
+                            "UPDATE tencent_autopilot_daily_slots SET scheduled_at = ?, note = ? WHERE id = ?",
+                            (ready_iso, picked.get("message", "同账号 60 分钟冷却顺延"), active_slot["id"]),
+                        )
+                        conn.commit()
+                with _autopilot_lock:
+                    if _autopilot_state["running"]:
+                        _autopilot_state["phase"] = "account_cooldown"
+                        _autopilot_state["next_run_at"] = ready_iso
+                        _autopilot_state["message"] = picked.get("message") or "同账号冷却中"
+                _autopilot_wakeup.wait(timeout=15)
+                _autopilot_wakeup.clear()
+                continue
+
+            if reason == "quota_full":
+                if active_slot:
+                    with _connect() as conn:
+                        conn.execute(
+                            "UPDATE tencent_autopilot_daily_slots SET status = 'skipped', note = '今日配额已全部发完' WHERE day = ? AND status = 'pending'",
+                            (today,),
+                        )
+                        conn.commit()
+                nxt_dt = _next_window_start_after(
+                    now.replace(hour=23, minute=59, second=59, microsecond=0), cfg
+                )
+                with _autopilot_lock:
+                    if _autopilot_state["running"]:
+                        _autopilot_state["phase"] = "quota_full"
+                        _autopilot_state["next_run_at"] = nxt_dt.isoformat(timespec="seconds") if nxt_dt else ""
+                        _autopilot_state["message"] = picked.get("message") or "今日配额已满"
+                _autopilot_wakeup.wait(timeout=30)
+                _autopilot_wakeup.clear()
+                continue
+
+            # no_content：推迟 idle_poll_interval_min 后再巡检
             idle_min = max(1, int(cfg.get("idle_poll_interval_min") or 10))
-            next_ts = datetime.fromtimestamp(time.time() + idle_min * 60).isoformat(timespec="seconds")
+            next_dt = datetime.now() + timedelta(minutes=idle_min)
+            if active_slot:
+                with _connect() as conn:
+                    conn.execute(
+                        "UPDATE tencent_autopilot_daily_slots SET scheduled_at = ?, note = ? WHERE id = ?",
+                        (next_dt.isoformat(timespec="seconds"), "暂无可发新稿，稍后自动巡检", active_slot["id"]),
+                    )
+                    conn.commit()
             with _autopilot_lock:
                 if _autopilot_state["running"]:
-                    _autopilot_state["phase"] = picked.get("reason") or "no_content"
-                    _autopilot_state["next_run_at"] = next_ts
+                    _autopilot_state["phase"] = reason
+                    _autopilot_state["next_run_at"] = next_dt.isoformat(timespec="seconds")
                     _autopilot_state["message"] = picked.get("message") or "暂无待发任务"
+            _autopilot_wakeup.wait(timeout=15)
+            _autopilot_wakeup.clear()
             continue
 
-        # 3) 创建单轮批次（同人各平台间隔 = same_owner_interval_min * 60 秒）并串行执行
+        # 3) 创建单轮批次（同人各平台间隔 = 基础值 + 0~1 分钟随机浮动）并串行执行
         run_id = str(uuid.uuid4())
         now_iso = datetime.now().isoformat()
         dry_run = bool(cfg.get("dry_run", False))
         auto_wb = bool(cfg.get("auto_writeback", True))
         same_owner_sec = max(0, int(cfg.get("same_owner_interval_min", 1)) * 60)
+        same_owner_jitter_sec = max(0, int(cfg.get("same_owner_jitter_min", 1)) * 60)
 
         with _state_lock:
             with _connect() as conn:
@@ -1784,9 +2726,9 @@ def _autopilot_loop() -> None:
                     """
                     INSERT INTO tencent_batch_runs
                         (id, sheet_url, sheet_title, dispatch_mode, strategy, html_layout, dry_run,
-                         auto_writeback, interval_seconds, status, total_tasks,
-                         skipped_count, message, created_at)
-                    VALUES (?, ?, ?, 'auto_fifo', 'autopilot', ?, ?, ?, ?, 'queued', ?, 0, ?, ?)
+                         auto_writeback, interval_seconds, interval_jitter_seconds, status, total_tasks,
+                         skipped_count, message, created_at, worker_id)
+                    VALUES (?, ?, ?, 'auto_fifo', 'autopilot', ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)
                     """,
                     (
                         run_id,
@@ -1796,9 +2738,11 @@ def _autopilot_loop() -> None:
                         1 if dry_run else 0,
                         1 if auto_wb else 0,
                         same_owner_sec,
+                        same_owner_jitter_sec,
                         len(picked["items"]),
                         f"自动托管：{picked['row_code']} → {picked['owner_name']}",
                         now_iso,
+                        _db.get_node_id(),
                     ),
                 )
                 for item in picked["items"]:
@@ -1833,6 +2777,15 @@ def _autopilot_loop() -> None:
                             now_iso,
                         ),
                     )
+                if active_slot:
+                    conn.execute(
+                        """
+                        UPDATE tencent_autopilot_daily_slots
+                        SET status = 'running', run_id = ?, row_code = ?, owner_name = ?, executed_at = ?, note = ''
+                        WHERE id = ?
+                        """,
+                        (run_id, picked["row_code"], picked["owner_name"], now_iso, active_slot["id"]),
+                    )
                 if not dry_run and picked.get("next_queue_ids"):
                     _save_fifo_queues(conn, picked["next_queue_ids"])
                 if not dry_run and picked.get("next_owner_last_bucket"):
@@ -1846,23 +2799,42 @@ def _autopilot_loop() -> None:
             _autopilot_state["last_row_code"] = picked["row_code"]
             _autopilot_state["last_owner_name"] = picked["owner_name"]
             _autopilot_state["next_run_at"] = ""
-            _autopilot_state["message"] = f"正在自动发布 {picked['row_code']}（{picked['owner_name']}，{len(picked['items'])} 个平台，平台间隔 {cfg['same_owner_interval_min']} 分钟）"
+            jitter_txt = f"+0~{cfg['same_owner_jitter_min']}分浮动" if cfg.get("same_owner_jitter_min") else ""
+            _autopilot_state["message"] = (
+                f"正在自动发布 {picked['row_code']}（{picked['owner_name']}，"
+                f"{len(picked['items'])} 个平台，平台间隔 {cfg['same_owner_interval_min']}分{jitter_txt}）"
+            )
 
         _enqueue_run(run_id)
-        _autopilot_wait_run_finish(run_id)
+        run_final_status = _autopilot_wait_run_finish(run_id)
 
-        # 4) 本轮执行完毕 -> 进入「不同人 / 下一轮」冷却倒计时（默认 60 分钟）
-        between_min = max(1, int(cfg.get("between_owners_interval_min") or 60))
-        finished_iso = datetime.now().isoformat(timespec="seconds")
-        next_ts = datetime.fromtimestamp(time.time() + between_min * 60).isoformat(timespec="seconds")
+        if active_slot:
+            with _connect() as conn:
+                conn.execute(
+                    "UPDATE tencent_autopilot_daily_slots SET status = ?, note = ? WHERE id = ?",
+                    (
+                        "done" if run_final_status == "done" else "skipped",
+                        "" if run_final_status == "done" else f"批次状态: {run_final_status}",
+                        active_slot["id"],
+                    ),
+                )
+                conn.commit()
+
+        # 4) 本轮执行完毕 -> 计算不同人员之间冷却（默认 5 分钟 + 0~3 分钟随机浮动）
+        cooldown_sec = _sample_between_owners_cooldown_sec(cfg)
+        finished_dt = datetime.now()
+        finished_iso = finished_dt.isoformat(timespec="seconds")
+        ready_dt = finished_dt + timedelta(seconds=cooldown_sec)
+        ready_iso = ready_dt.isoformat(timespec="seconds")
         with _autopilot_lock:
             _autopilot_state["last_finished_at"] = finished_iso
+            _autopilot_state["between_owners_ready_at"] = ready_iso
             if _autopilot_state["running"]:
                 _autopilot_state["phase"] = "cooling"
-                _autopilot_state["next_run_at"] = next_ts
+                _autopilot_state["next_run_at"] = ready_iso
                 _autopilot_state["message"] = (
                     f"已完成 {picked['row_code']}（{picked['owner_name']}），"
-                    f"冷却 {between_min} 分钟后自动进入下一轮"
+                    f"不同人冷却约 {round(cooldown_sec / 60, 1)} 分钟后等待下一槽"
                 )
 
 
@@ -1892,10 +2864,11 @@ def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
             "UPDATE tencent_batch_runs SET status = 'running', message = '执行中' WHERE id = ?",
             (run_id,),
         )
+        order_col = "seq" if getattr(conn, "is_postgres", False) else "rowid"
         tasks = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM tencent_batch_tasks WHERE run_id = ? AND status = 'pending' ORDER BY rowid ASC",
+                f"SELECT * FROM tencent_batch_tasks WHERE run_id = ? AND status = 'pending' ORDER BY {order_col} ASC",
                 (run_id,),
             ).fetchall()
         ]
@@ -1904,6 +2877,7 @@ def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
     dry_run = bool(run_cfg["dry_run"])
     html_layout = run_cfg["html_layout"] or "interleave"
     interval_sec = max(0, int(run_cfg.get("interval_seconds") or 0))
+    jitter_sec = max(0, int(run_cfg.get("interval_jitter_seconds") or 0))
     auto_writeback = bool(run_cfg.get("auto_writeback", 1))
 
     for idx, task in enumerate(tasks):
@@ -1962,8 +2936,10 @@ def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
             _refresh_run_counters(conn, run_id)
             conn.commit()
 
-        if idx < len(tasks) - 1 and interval_sec > 0:
-            cancel_event.wait(timeout=interval_sec)
+        if idx < len(tasks) - 1 and (interval_sec > 0 or jitter_sec > 0):
+            sleep_sec = float(interval_sec) + (random.uniform(0.0, float(jitter_sec)) if jitter_sec > 0 else 0.0)
+            if sleep_sec > 0:
+                cancel_event.wait(timeout=sleep_sec)
 
     # 批次收尾：如开启自动回写且非演练模式，尝试把已成功的发布账号写回腾讯文档
     final_msg = "批次执行完成"
@@ -2754,8 +3730,8 @@ def start_run():
                     INSERT INTO tencent_batch_runs
                         (id, sheet_url, sheet_title, dispatch_mode, strategy, html_layout, dry_run,
                          auto_writeback, interval_seconds, status, total_tasks,
-                         skipped_count, message, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, '已入队等待执行', ?)
+                         skipped_count, message, created_at, worker_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, '已入队等待执行', ?, ?)
                     """,
                     (
                         run_id,
@@ -2770,6 +3746,7 @@ def start_run():
                         len(plan["items"]),
                         plan["skipped_count"],
                         now,
+                        _db.get_node_id(),
                     ),
                 )
                 for item in plan["items"]:
@@ -2840,10 +3817,11 @@ def get_run_detail(run_id: str):
         ).fetchone()
         if not run_row:
             return _err("批次不存在", 404)
+        order_col = "seq" if getattr(conn, "is_postgres", False) else "rowid"
         tasks = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM tencent_batch_tasks WHERE run_id = ? ORDER BY rowid ASC",
+                f"SELECT * FROM tencent_batch_tasks WHERE run_id = ? ORDER BY {order_col} ASC",
                 (run_id,),
             ).fetchall()
         ]
@@ -2913,6 +3891,50 @@ def retry_failed_tasks(run_id: str):
 
     _enqueue_run(run_id)
     return _ok({"run_id": run_id, "retried": changed}, msg=f"已重新入队 {changed} 条任务")
+
+
+@tencent_batch_bp.post("/runs/<run_id>/tasks/<task_id>/retry")
+def retry_single_task(run_id: str, task_id: str):
+    with _state_lock:
+        with _connect() as conn:
+            running = conn.execute(
+                "SELECT id FROM tencent_batch_runs WHERE status IN ('queued', 'running') LIMIT 1"
+            ).fetchone()
+            if running:
+                return _err("已有批量图文任务正在执行，请稍后再重试", 409)
+
+            run_row = conn.execute(
+                "SELECT * FROM tencent_batch_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            if not run_row:
+                return _err("批次不存在", 404)
+
+            task_row = conn.execute(
+                "SELECT id, status FROM tencent_batch_tasks WHERE id = ? AND run_id = ?",
+                (task_id, run_id),
+            ).fetchone()
+            if not task_row:
+                return _err("任务不存在", 404)
+            if task_row["status"] not in ("failed", "cancelled"):
+                return _err("仅支持重试失败或已取消的任务", 400)
+
+            conn.execute(
+                """
+                UPDATE tencent_batch_tasks
+                SET status = 'pending', error_message = '', started_at = '', finished_at = ''
+                WHERE id = ? AND run_id = ? AND status IN ('failed', 'cancelled')
+                """,
+                (task_id, run_id),
+            )
+            conn.execute(
+                "UPDATE tencent_batch_runs SET status = 'queued', message = '单条重试任务已入队', finished_at = '' WHERE id = ?",
+                (run_id,),
+            )
+            _refresh_run_counters(conn, run_id)
+            conn.commit()
+
+    _enqueue_run(run_id)
+    return _ok({"run_id": run_id, "task_id": task_id, "retried": 1}, msg="已重新入队该任务")
 
 
 # ---------------------------------------------------------------------------
@@ -3025,16 +4047,28 @@ def writeback_to_sheet():
 # 连续自动托管 API（/api/tencent-batch/autopilot/*）
 # ---------------------------------------------------------------------------
 
-def _build_autopilot_payload() -> dict[str, Any]:
+def _build_autopilot_payload(
+    force_regenerate: bool = False,
+    rebalance_stale: bool = False,
+) -> dict[str, Any]:
+    now = datetime.now()
     with _connect() as conn:
         cfg = _load_autopilot_config(conn)
-        quota = _build_today_quota_view(conn, daily_limit=cfg["daily_limit"])
+        quota = _build_today_quota_view(conn, cfg, now_dt=now)
+        schedule = _ensure_today_schedule(
+            conn,
+            cfg,
+            now_dt=now,
+            force_regenerate=force_regenerate,
+            rebalance_stale=rebalance_stale,
+        )
     with _autopilot_lock:
         state = dict(_autopilot_state)
     return {
         "config": cfg,
         "state": state,
         "today_quota": quota,
+        "daily_schedule": schedule,
         "auto_writeback_daemon": {
             "enabled": True,
             "interval_seconds": _AUTO_WRITEBACK_POLL_SECONDS,
@@ -3056,13 +4090,31 @@ def autopilot_save_config():
         if data.get("sheet_url"):
             normalize_sheet_url(data["sheet_url"])
         with _connect() as conn:
-            cfg = _save_autopilot_config(conn, data)
+            merged = {**_load_autopilot_config(conn), **data}
+            cfg = _save_autopilot_config(conn, merged)
             if cfg.get("sheet_url"):
                 _save_sheet_url(conn, cfg["sheet_url"])
             conn.commit()
-        return _ok(_build_autopilot_payload(), msg="连续托管配置已保存")
+        payload = _build_autopilot_payload(force_regenerate=(cfg.get("schedule_mode") == "time_windows"))
+        _autopilot_wakeup.set()
+        return _ok(payload, msg="连续托管配置已保存，已更新今日剩余发送时间表")
     except (TencentSheetError, ValueError) as exc:
         return _err(str(exc), 400)
+
+
+@tencent_batch_bp.post("/autopilot/regenerate")
+def autopilot_regenerate_schedule():
+    """重新随机生成今日尚未执行的剩余发送时间槽（已执行槽位与今日账号配额保持不变）。"""
+    payload = _build_autopilot_payload(force_regenerate=True)
+    _autopilot_wakeup.set()
+    summary = (payload.get("daily_schedule") or {}).get("summary") or {}
+    msg = (
+        f"已重新生成今日时间表：主时段 {summary.get('primary_count', 0)} 轮，"
+        f"备用时段 {summary.get('fallback_count', 0)} 轮"
+    )
+    if summary.get("unscheduled_count"):
+        msg += f"（仍有 {summary['unscheduled_count']} 轮超出今日全部时段，留待次日）"
+    return _ok(payload, msg=msg)
 
 
 @tencent_batch_bp.post("/autopilot/start")
@@ -3080,17 +4132,31 @@ def autopilot_start():
         return _err(str(exc), 400)
 
     _ensure_autopilot_thread()
+    payload = _build_autopilot_payload(rebalance_stale=True)
     with _autopilot_lock:
         _autopilot_state["running"] = True
         _autopilot_state["phase"] = "idle"
         _autopilot_state["next_run_at"] = ""
-        _autopilot_state["message"] = (
-            f"连续自动托管已开启（上限 {cfg['daily_limit']} 条/号/天，"
-            f"同人间隔 {cfg['same_owner_interval_min']} 分钟，"
-            f"不同人间隔 {cfg['between_owners_interval_min']} 分钟），即将开始首轮巡检..."
-        )
+        _autopilot_state["force_next_now"] = False
+        quota_desc = "6天阶梯随机(W1:1-3 / W2:3-4 / W3+:4-5)" if cfg["quota_mode"] == "ramp" else f"固定上限 {cfg['daily_limit']} 条/号/天"
+        if cfg["schedule_mode"] == "time_windows":
+            tw_desc = "、".join(f"{w['start']}-{w['end']}" for w in cfg["time_windows"])
+            fb_desc = "、".join(f"{w['start']}-{w['end']}" for w in cfg["fallback_windows"])
+            fb_part = f"，备用时段 {fb_desc}" if fb_desc else ""
+            _autopilot_state["message"] = (
+                f"连续自动托管已开启（{quota_desc}；主时段 {tw_desc}{fb_part}；"
+                f"不同人 {cfg['between_owners_interval_min']}+0~{cfg['between_owners_jitter_min']}分，"
+                f"同账号发完满 {cfg['same_account_min_interval_min']}分）"
+            )
+        else:
+            _autopilot_state["message"] = (
+                f"连续自动托管已开启（{quota_desc}，"
+                f"同人间隔 {cfg['same_owner_interval_min']}+0~{cfg['same_owner_jitter_min']}分，"
+                f"不同人间隔 {cfg['between_owners_interval_min']}+0~{cfg['between_owners_jitter_min']}分）"
+            )
+        payload["state"] = dict(_autopilot_state)
     _autopilot_wakeup.set()
-    return _ok(_build_autopilot_payload(), msg="连续自动托管已启动")
+    return _ok(payload, msg="连续自动托管已启动")
 
 
 @tencent_batch_bp.post("/autopilot/stop")
@@ -3102,6 +4168,7 @@ def autopilot_stop():
         _autopilot_state["running"] = False
         _autopilot_state["phase"] = "stopped"
         _autopilot_state["next_run_at"] = ""
+        _autopilot_state["force_next_now"] = False
         active_rid = _autopilot_state.get("last_run_id") or ""
         _autopilot_state["message"] = "已停止连续自动托管（软件重启后默认保持停止，需手动重新开启）"
     _autopilot_wakeup.set()
@@ -3117,7 +4184,7 @@ def autopilot_stop():
 
 @tencent_batch_bp.post("/autopilot/trigger-now")
 def autopilot_trigger_now():
-    """跳过当前冷却倒计时，立刻执行下一轮自动发布。"""
+    """跳过当前时间槽等待或冷却倒计时，立刻执行下一轮自动发布。"""
     _ensure_autopilot_thread()
     with _autopilot_lock:
         if not _autopilot_state["running"]:
@@ -3125,7 +4192,8 @@ def autopilot_trigger_now():
         if _autopilot_state["phase"] == "running_round":
             return _err("当前轮次正在发布中，请稍候", 409)
         _autopilot_state["next_run_at"] = ""
+        _autopilot_state["force_next_now"] = True
         _autopilot_state["phase"] = "idle"
-        _autopilot_state["message"] = "已手动跳过冷却，正在立即启动下一轮..."
+        _autopilot_state["message"] = "已手动提前触发，正在立即启动下一轮..."
     _autopilot_wakeup.set()
     return _ok(_build_autopilot_payload(), msg="已立即触发下一轮")

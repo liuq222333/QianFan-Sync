@@ -6,11 +6,13 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from conf import BASE_DIR
+import db as _db
 
-SCHEMA = """
+SCHEMA_SQLITE = """
 CREATE TABLE IF NOT EXISTS guanghe_runs (
     id TEXT PRIMARY KEY, created TEXT NOT NULL, options TEXT NOT NULL,
-    status TEXT NOT NULL, message TEXT NOT NULL DEFAULT ''
+    status TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
+    worker_id TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS guanghe_items (
     id TEXT PRIMARY KEY, run_id TEXT NOT NULL, material_id TEXT NOT NULL,
@@ -21,11 +23,29 @@ CREATE INDEX IF NOT EXISTS gh_run ON guanghe_items(run_id);
 CREATE INDEX IF NOT EXISTS gh_material ON guanghe_items(material_id, status);
 """
 
+SCHEMA_PG = """
+CREATE TABLE IF NOT EXISTS guanghe_runs (
+    seq BIGSERIAL,
+    id TEXT PRIMARY KEY, created TEXT NOT NULL, options TEXT NOT NULL,
+    status TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
+    worker_id TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS guanghe_items (
+    seq BIGSERIAL,
+    id TEXT PRIMARY KEY, run_id TEXT NOT NULL, material_id TEXT NOT NULL,
+    payload TEXT NOT NULL, status TEXT NOT NULL, message TEXT DEFAULT '',
+    publish_id TEXT DEFAULT '', activity TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS gh_run ON guanghe_items(run_id);
+CREATE INDEX IF NOT EXISTS gh_material ON guanghe_items(material_id, status);
+"""
+
+SCHEMA = SCHEMA_SQLITE
+
 
 @contextmanager
 def connect():
-    db = sqlite3.connect(BASE_DIR / 'db' / 'database.db', timeout=15)
-    db.row_factory = sqlite3.Row
+    db = _db.connect(BASE_DIR / 'db' / 'database.db', timeout=15, row_factory=sqlite3.Row)
     try:
         with db:
             yield db
@@ -39,8 +59,12 @@ def now():
 
 def create(db, plan):
     rid = uuid.uuid4().hex
-    db.execute("INSERT INTO guanghe_runs(id,created,options,status) VALUES (?,?,?,'queued')",
-               (rid, now(), json.dumps(plan['options'], ensure_ascii=False)))
+    _db.add_column_if_missing(db, 'guanghe_runs', 'worker_id', "TEXT DEFAULT ''")
+    _db.add_column_if_missing(db, 'guanghe_runs', 'workspace_user', "TEXT NOT NULL DEFAULT ''")
+    db.execute(
+        "INSERT INTO guanghe_runs(id,created,options,status,worker_id,workspace_user) VALUES (?,?,?,'queued',?,?)",
+        (rid, now(), json.dumps(plan['options'], ensure_ascii=False), _db.get_node_id(), _db.get_workspace_user()),
+    )
     for item in plan['items']:
         db.execute("""INSERT INTO guanghe_items(id,run_id,material_id,payload,status)
                       VALUES(?,?,?,?,'queued')""",
@@ -57,7 +81,8 @@ def get_run(db, rid):
     if not row:
         raise ValueError('未找到运行记录')
     items = []
-    for r in db.execute('SELECT * FROM guanghe_items WHERE run_id=? ORDER BY rowid', (rid,)):
+    order_col = 'seq' if getattr(db, 'is_postgres', False) else 'rowid'
+    for r in db.execute(f'SELECT * FROM guanghe_items WHERE run_id=? ORDER BY {order_col}', (rid,)):
         fields = dict(r)
         item = json.loads(fields.pop('payload'))
         items.append({**item, **fields})
@@ -123,6 +148,15 @@ def finish(db, rid, reason=''):
 
 def recover():
     with connect() as db:
-        db.executescript(SCHEMA)
-        for row in db.execute("SELECT id FROM guanghe_runs WHERE status!='done'").fetchall():
+        db.executescript(SCHEMA_PG if getattr(db, 'is_postgres', False) else SCHEMA_SQLITE)
+        _db.add_column_if_missing(db, 'guanghe_runs', 'worker_id', "TEXT DEFAULT ''")
+        # 多机共享 PG 时，仅回收本机节点（或历史未标记节点）的中断任务，不误杀其他电脑正在运行的任务
+        if getattr(db, 'is_postgres', False):
+            rows = db.execute(
+                "SELECT id FROM guanghe_runs WHERE status!='done' AND (worker_id=? OR worker_id='')",
+                (_db.get_node_id(),),
+            ).fetchall()
+        else:
+            rows = db.execute("SELECT id FROM guanghe_runs WHERE status!='done'").fetchall()
+        for row in rows:
             finish(db, row['id'], '上次运行中断')

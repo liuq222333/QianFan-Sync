@@ -320,8 +320,9 @@ class BasePlatform(ABC):
         account_id_saved: int = 0
         stats_json = json.dumps(stats, ensure_ascii=False)
         try:
+            import db as _db
             db_path = Path(BASE_DIR) / "db" / "database.db"
-            with sqlite3.connect(str(db_path)) as conn:
+            with _db.connect(db_path) as conn:
                 cursor = conn.cursor()
                 if account_id:
                     cursor.execute(
@@ -337,15 +338,17 @@ class BasePlatform(ABC):
                 else:
                     cursor.execute(
                         "INSERT INTO user_info (type, filePath, userName, status, avatar, stats) "
-                        "VALUES (?, ?, ?, 1, ?, ?)",
+                        "VALUES (?, ?, ?, 1, ?, ?) RETURNING id",
                         (self.platform_id, cookie_filename, name, avatar, stats_json),
                     )
-                    account_id_saved = cursor.lastrowid
+                    account_id_saved = cursor.fetchone()[0]
                     _base_logger.info(
                         "[import_cookie] %s 新建账号 id=%s, name=%r, stats=%d项",
                         self.platform_name, account_id_saved, name, len(stats),
                     )
                 conn.commit()
+            _db.save_cookie_to_db(cookie_filename, account_id=account_id_saved, db_path=db_path)
+            _db.bind_account_workspace(account_id_saved, db_path=db_path)
         except Exception as e:
             status_queue.put(json.dumps({
                 "status": "error", "step": 4, "msg": f"写入数据库失败: {e}",

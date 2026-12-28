@@ -27,6 +27,7 @@ from pathlib import Path
 from flask import Blueprint, request, jsonify
 
 from conf import BASE_DIR
+import db as _db
 from util._logger import get_channel_logger
 
 logger = get_channel_logger("uploads")
@@ -43,10 +44,7 @@ MIN_FILE_SIZE = 1                       # 1 byte（兜底）
 
 
 def _get_db():
-    conn = sqlite3.connect(str(BASE_DIR / "db" / "database.db")
-)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return _db.connect(BASE_DIR / "db" / "database.db", row_factory=sqlite3.Row)
 
 
 def _guess_file_type(mime_type, filename=""):
@@ -221,8 +219,10 @@ def upload_chunk():
 
     # 记录到 upload_chunks 表（断点续传用）
     conn.execute(
-        """INSERT OR REPLACE INTO upload_chunks
-           (upload_id, chunk_index, chunk_size) VALUES (?, ?, ?)""",
+        """INSERT INTO upload_chunks
+           (upload_id, chunk_index, chunk_size) VALUES (?, ?, ?)
+           ON CONFLICT(upload_id, chunk_index) DO UPDATE
+           SET chunk_size = excluded.chunk_size, uploaded_at = CURRENT_TIMESTAMP""",
         (upload_id, chunk_index, actual_size),
     )
     uploaded = _count_uploaded_chunks(upload_id)
@@ -319,14 +319,25 @@ def merge_chunks():
     file_type = session["file_type"] or "image"
 
     # 写 materials 表
-    conn.execute(
-        """INSERT INTO materials
-           (id, original_filename, stored_path, file_type, mime_type,
-            file_size, storage_type, thumbnail_path, upload_time)
-           VALUES (?, ?, ?, ?, ?, ?, 'local', '', ?)""",
-        (material_id, session["original_filename"], relative_path,
-         file_type, mime_type, final_size, now.isoformat()),
-    )
+    ws_user = _db.get_workspace_user()
+    if "workspace_user" in _db.get_table_columns(conn, "materials"):
+        conn.execute(
+            """INSERT INTO materials
+               (id, original_filename, stored_path, file_type, mime_type,
+                file_size, storage_type, thumbnail_path, upload_time, workspace_user)
+               VALUES (?, ?, ?, ?, ?, ?, 'local', '', ?, ?)""",
+            (material_id, session["original_filename"], relative_path,
+             file_type, mime_type, final_size, now.isoformat(), ws_user),
+        )
+    else:
+        conn.execute(
+            """INSERT INTO materials
+               (id, original_filename, stored_path, file_type, mime_type,
+                file_size, storage_type, thumbnail_path, upload_time)
+               VALUES (?, ?, ?, ?, ?, ?, 'local', '', ?)""",
+            (material_id, session["original_filename"], relative_path,
+             file_type, mime_type, final_size, now.isoformat()),
+        )
     conn.execute(
         "UPDATE upload_sessions SET status='completed', material_id=?, updated_at=? WHERE upload_id=?",
         (material_id, datetime.now().isoformat(), upload_id),
