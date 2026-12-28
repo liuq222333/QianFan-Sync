@@ -4,6 +4,9 @@ export const tencentBatchApi = {
   getConfig() {
     return http.get('/api/tencent-batch/config')
   },
+  saveXhsKeywords(payload) {
+    return http.put('/api/tencent-batch/xhs-keywords', payload)
+  },
   loadSheet(sheetUrl) {
     return http.post('/api/tencent-batch/sheet/load', { sheet_url: sheetUrl })
   },

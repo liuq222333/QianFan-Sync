@@ -65,6 +65,67 @@ PLATFORM_SHEET_COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "bilibili": (("B站发布账号",), ("B站发布链接",)),
 }
 
+# 小红书外站推广/引流默认屏蔽词（命中则视为小红书禁发，仅分发至其他所选平台）
+DEFAULT_XHS_BLOCK_KEYWORDS: tuple[str, ...] = (
+    "淘宝",
+    "天猫",
+    "逛逛",
+    "亲拍",
+    "千牛",
+    "淘客",
+    "淘系",
+    "京东",
+    "京麦",
+    "拼多多",
+    "抖音",
+    "抖店",
+    "巨量",
+    "快手",
+    "微信",
+    "视频号",
+    "公众号",
+    "小程序",
+    "加V",
+    "私域",
+)
+
+
+def normalize_xhs_keywords(
+    keywords: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """规整小红书外站屏蔽词列表；传 None 时回退默认词表，传空列表则表示不屏蔽。"""
+    raw = DEFAULT_XHS_BLOCK_KEYWORDS if keywords is None else keywords
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        clean = str(item or "").strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(clean)
+    return out
+
+
+def evaluate_xhs_eligibility(
+    title: str,
+    content: str,
+    topics_raw: str = "",
+    keywords: list[str] | tuple[str, ...] | None = None,
+) -> tuple[bool, list[str]]:
+    """判断单条图文是否可发布至小红书。
+
+    返回 (xhs_allowed, matched_keywords)。大小写不敏感子串匹配标题/正文/话题。
+    """
+    kw_list = normalize_xhs_keywords(keywords)
+    if not kw_list:
+        return True, []
+    combined_lower = f"{title or ''}\n{content or ''}\n{topics_raw or ''}".lower()
+    matched = [kw for kw in kw_list if kw.lower() in combined_lower]
+    return (len(matched) == 0), matched
+
 
 def resolve_platform_sheet_headers(
     platform_key: str,
@@ -496,9 +557,13 @@ def _find_col(headers: dict[int, str], candidates: tuple[str, ...]) -> int | Non
     return None
 
 
-def parse_content_rows(snapshot: SheetSnapshot) -> dict[str, Any]:
-    """按《图文IP文案》列结构解析所有有效图文行。"""
+def parse_content_rows(
+    snapshot: SheetSnapshot,
+    xhs_block_keywords: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """按《图文IP文案》列结构解析所有有效图文行，并标记小红书可发/禁发队列属性。"""
     headers = snapshot.headers
+    kw_list = normalize_xhs_keywords(xhs_block_keywords)
 
     code_col = _find_col(headers, ("素材编号", "编号", "编码", "ID"))
     if code_col is None:
@@ -536,6 +601,16 @@ def parse_content_rows(snapshot: SheetSnapshot) -> dict[str, Any]:
 
     rows: list[dict[str, Any]] = []
     skipped_empty = 0
+    xhs_pool_summary: dict[str, int] = {
+        "total_ok": 0,
+        "total_blocked": 0,
+        "personal_ok": 0,
+        "personal_blocked": 0,
+        "enterprise_ok": 0,
+        "enterprise_blocked": 0,
+        "unknown_ok": 0,
+        "unknown_blocked": 0,
+    }
 
     for row_idx in sorted(snapshot.cells.keys()):
         if row_idx == 0:
@@ -590,6 +665,22 @@ def parse_content_rows(snapshot: SheetSnapshot) -> dict[str, Any]:
         if not images:
             problems.append("缺少配图")
 
+        xhs_allowed, xhs_matched = evaluate_xhs_eligibility(
+            title=title,
+            content=content,
+            topics_raw=topics_raw,
+            keywords=kw_list,
+        )
+        xhs_bucket = "ok" if xhs_allowed else "blocked"
+        if "软广" in content_category:
+            cat_bucket = "personal"
+        elif "硬广" in content_category:
+            cat_bucket = "enterprise"
+        else:
+            cat_bucket = "unknown"
+        xhs_pool_summary[f"total_{xhs_bucket}"] += 1
+        xhs_pool_summary[f"{cat_bucket}_{xhs_bucket}"] += 1
+
         rows.append(
             {
                 "row_index": row_idx,
@@ -608,6 +699,9 @@ def parse_content_rows(snapshot: SheetSnapshot) -> dict[str, Any]:
                 "image_count": len(images),
                 "content_hash": compute_content_hash(title, content, topics_raw, img_urls),
                 "sheet_published": sheet_published,
+                "xhs_allowed": xhs_allowed,
+                "xhs_block_keywords": xhs_matched,
+                "xhs_bucket": xhs_bucket,
                 "problems": problems,
             }
         )
@@ -625,6 +719,8 @@ def parse_content_rows(snapshot: SheetSnapshot) -> dict[str, Any]:
         },
         "rows": rows,
         "skipped_empty": skipped_empty,
+        "xhs_pool_summary": xhs_pool_summary,
+        "xhs_block_keywords": kw_list,
     }
 
 

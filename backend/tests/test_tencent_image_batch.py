@@ -15,8 +15,10 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from services.tencent_sheet import (
+    DEFAULT_XHS_BLOCK_KEYWORDS,
     SheetSnapshot,
     build_article_html,
+    evaluate_xhs_eligibility,
     normalize_sheet_url,
     parse_content_rows,
     parse_topics,
@@ -1252,6 +1254,342 @@ def test_zhihu_phone_bind_modal_wait_and_retry_or_timeout(monkeypatch):
         asyncio.run(
             ZhihuPlatform._click_zhihu_publish(_BindTimeoutPage(), is_scheduled=False, verify_wait_seconds=60)
         )
+
+
+def test_xhs_eligibility_keyword_detection_and_pool_summary():
+    # 1) 命中外站推广词（含大小写不敏感 加v -> 加V）
+    ok1, hit1 = evaluate_xhs_eligibility("淘宝逛逛入口怎么发", "打开千牛后台操作，加v领教程", "#电商拍摄")
+    assert ok1 is False
+    assert {"淘宝", "逛逛", "千牛", "加V"}.issubset(set(hit1))
+
+    # 2) 泛电商拍摄干货不命中外站词 -> 小红书可发
+    ok2, hit2 = evaluate_xhs_eligibility("电商短视频拍摄3步构图法", "用自然光拍产品卖点，转化率提升", "#短视频代拍 #电商拍摄")
+    assert ok2 is True
+    assert hit2 == []
+
+    # 3) 空词表表示不屏蔽
+    ok3, hit3 = evaluate_xhs_eligibility("淘宝逛逛", "京东京麦", "", keywords=[])
+    assert ok3 is True and hit3 == []
+
+    # 4) parse_content_rows 正确汇总 2×2 双池统计
+    snap = SheetSnapshot(
+        url="https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw",
+        title="测试表",
+        tab_name="图文IP文案",
+        doc_id="DQm94TW5idGhQcmxL",
+        tab_id="n8rylw",
+        file_id="BoxMnbthPrlK",
+        rev=1,
+        max_row=5,
+        max_col=12,
+        headers={0: "编号", 1: "内容分类", 6: "改写后文案", 9: "封面标题", 11: "配图1"},
+        cells={
+            1: {0: ("R1", []), 1: ("软广", []), 6: ("淘宝逛逛怎么发", []), 9: ("淘宝教程", []), 11: (" ", [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}])},
+            2: {0: ("R2", []), 1: ("软广", []), 6: ("产品打光3个技巧", []), 9: ("拍摄教程", []), 11: (" ", [{"url": "https://docimg1.docs.qq.com/image/2.jpeg"}])},
+            3: {0: ("R3", []), 1: ("硬广", []), 6: ("短视频代拍团队介绍", []), 9: ("专业代拍", []), 11: (" ", [{"url": "https://docimg1.docs.qq.com/image/3.jpeg"}])},
+            4: {0: ("R4", []), 1: ("硬广", []), 6: ("京东商品视频代拍", []), 9: ("京东代拍", []), 11: (" ", [{"url": "https://docimg1.docs.qq.com/image/4.jpeg"}])},
+        },
+    )
+    parsed = parse_content_rows(snap)
+    assert parsed["xhs_pool_summary"]["personal_ok"] == 1
+    assert parsed["xhs_pool_summary"]["personal_blocked"] == 1
+    assert parsed["xhs_pool_summary"]["enterprise_ok"] == 1
+    assert parsed["xhs_pool_summary"]["enterprise_blocked"] == 1
+    assert parsed["xhs_block_keywords"] == list(DEFAULT_XHS_BLOCK_KEYWORDS)
+    by_code = {r["code"]: r for r in parsed["rows"]}
+    assert by_code["R1"]["xhs_allowed"] is False and "淘宝" in by_code["R1"]["xhs_block_keywords"]
+    assert by_code["R2"]["xhs_allowed"] is True
+
+
+def _init_xhs_dual_pool_db(db_file: Path, owners_spec: list[tuple], accs_spec: list[tuple]) -> None:
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE user_info (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type INTEGER NOT NULL,
+                filePath TEXT NOT NULL,
+                userName TEXT NOT NULL,
+                status INTEGER DEFAULT 0,
+                avatar TEXT DEFAULT ''
+            );
+            CREATE TABLE account_owners (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                owner_type TEXT NOT NULL DEFAULT 'personal',
+                remark TEXT DEFAULT '',
+                color TEXT DEFAULT '#6366f1',
+                sort_order INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE account_owner_bindings (
+                account_id INTEGER PRIMARY KEY,
+                owner_id INTEGER NOT NULL,
+                bound_at TEXT DEFAULT ''
+            );
+            """
+        )
+        conn.executemany(
+            "INSERT INTO account_owners (id, name, owner_type, sort_order) VALUES (?, ?, ?, ?)",
+            owners_spec,
+        )
+        for aid, ptype, fp, uname, st, oid in accs_spec:
+            conn.execute(
+                "INSERT INTO user_info (id, type, filePath, userName, status) VALUES (?, ?, ?, ?, ?)",
+                (aid, ptype, fp, uname, st),
+            )
+            conn.execute(
+                "INSERT INTO account_owner_bindings (account_id, owner_id) VALUES (?, ?)",
+                (aid, oid),
+            )
+        conn.commit()
+
+
+def test_xhs_hard_block_guardrail_in_fifo_and_manual(tmp_path, monkeypatch):
+    """无论 auto_fifo（含表格指定销售）还是 manual 模式，命中外站屏蔽词的行绝不生成小红书任务。"""
+    db_file = tmp_path / "test_xhs_guard.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    _init_xhs_dual_pool_db(
+        db_file,
+        owners_spec=[(1, "张三", "personal", 1)],
+        accs_spec=[
+            (101, 3, "dy.json", "张三抖音", 1, 1),
+            (102, 1, "xhs.json", "张三小红书", 1, 1),
+        ],
+    )
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    img = [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}]
+
+    rows = [
+        {
+            "code": "B1",
+            "title": "淘宝逛逛教程",
+            "content": "打开淘宝千牛后台发布视频",
+            "topics_raw": "#电商",
+            "content_category": "软广",
+            "sales_owner": "张三",
+            "images": img,
+            "sheet_published": {},
+        },
+        {
+            "code": "G1",
+            "title": "产品拍摄打光技巧",
+            "content": "三步拍出高质感主图视频",
+            "topics_raw": "#电商拍摄",
+            "content_category": "软广",
+            "sales_owner": "张三",
+            "images": img,
+            "sheet_published": {},
+        },
+    ]
+
+    with tb._connect() as conn:
+        # 1) auto_fifo + 指定销售
+        plan_fifo = tb._build_plan_items(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            selected_platforms=["douyin", "xiaohongshu"],
+            selected_account_ids=[],
+            skip_published=True,
+            dispatch_mode="auto_fifo",
+        )
+        b1_plats = [it["platform"] for it in plan_fifo["items"] if it["row_code"] == "B1"]
+        g1_plats = [it["platform"] for it in plan_fifo["items"] if it["row_code"] == "G1"]
+        assert b1_plats == ["douyin"]
+        assert set(g1_plats) == {"douyin", "xiaohongshu"}
+        assert any(
+            s.get("row_code") == "B1" and s.get("platform") == "xiaohongshu" and "淘宝" in s.get("reason", "")
+            for s in plan_fifo["skipped"]
+        )
+
+        # 2) manual 广播模式同样严格拦截小红书
+        plan_manual = tb._build_plan_items(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            selected_platforms=["douyin", "xiaohongshu"],
+            selected_account_ids=[],
+            strategy="broadcast",
+            skip_published=False,
+            dispatch_mode="manual",
+        )
+        assert [it["platform"] for it in plan_manual["items"] if it["row_code"] == "B1"] == ["douyin"]
+        assert {it["platform"] for it in plan_manual["items"] if it["row_code"] == "G1"} == {"douyin", "xiaohongshu"}
+
+
+def test_auto_fifo_dual_xhs_pool_balances_clustered_rows(tmp_path, monkeypatch):
+    """表格扎堆排列 4 条禁小红书 + 2 条可发小红书时：
+    - 有小红书账号的 P1、P2 各均衡分到 1 条可发小红书，不发生偏斜
+    - 无小红书账号的 P3 优先消耗禁小红书稿件，不浪费稀缺的小红书可发稿件
+    - 小红书可发池耗尽后自动回退到禁小红书池不卡死
+    """
+    db_file = tmp_path / "test_xhs_balance.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    _init_xhs_dual_pool_db(
+        db_file,
+        owners_spec=[
+            (1, "P1", "personal", 1),
+            (2, "P2", "personal", 2),
+            (3, "P3无小红书", "personal", 3),
+        ],
+        accs_spec=[
+            (101, 3, "p1_dy.json", "P1抖音", 1, 1),
+            (102, 1, "p1_xhs.json", "P1小红书", 1, 1),
+            (201, 3, "p2_dy.json", "P2抖音", 1, 2),
+            (202, 1, "p2_xhs.json", "P2小红书", 1, 2),
+            (301, 3, "p3_dy.json", "P3抖音", 1, 3),
+        ],
+    )
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    img = [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}]
+
+    # 刻意将 4 条禁小红书排在最前，2 条可发小红书排在最后
+    rows = [
+        {"code": f"BLK{i}", "title": f"淘宝逛逛{i}", "content": "打开淘宝发布", "topics_raw": "#电商", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}}
+        for i in range(1, 5)
+    ] + [
+        {"code": f"OK{i}", "title": f"拍摄教程{i}", "content": "自然光打光方法", "topics_raw": "#拍摄", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}}
+        for i in range(1, 3)
+    ]
+
+    with tb._connect() as conn:
+        plan = tb._build_plan_items(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            selected_platforms=["douyin", "xiaohongshu"],
+            selected_account_ids=[],
+            skip_published=True,
+            dispatch_mode="auto_fifo",
+        )
+
+    # 统计每人拿到的 row_code 与小红书任务数
+    owner_rows: dict[str, list[str]] = {}
+    owner_xhs_tasks: dict[str, int] = {"P1": 0, "P2": 0, "P3无小红书": 0}
+    for it in plan["items"]:
+        owner = it["owner_name"]
+        lst = owner_rows.setdefault(owner, [])
+        if it["row_code"] not in lst:
+            lst.append(it["row_code"])
+        if it["platform"] == "xiaohongshu":
+            owner_xhs_tasks[owner] += 1
+
+    # P1、P2 各拿到 1 条 OK 稿 + 1 条 BLK 稿；P3无小红书 只拿 BLK 稿，未浪费任何 OK 稿
+    assert owner_xhs_tasks == {"P1": 1, "P2": 1, "P3无小红书": 0}
+    assert owner_rows["P1"][0] == "OK1" and owner_rows["P1"][1].startswith("BLK")
+    assert owner_rows["P2"][0] == "OK2" and owner_rows["P2"][1].startswith("BLK")
+    assert all(code.startswith("BLK") for code in owner_rows["P3无小红书"])
+    assert len(owner_rows["P3无小红书"]) == 2
+    # 禁小红书稿绝不出现 xiaohongshu 任务
+    assert not any(it["row_code"].startswith("BLK") and it["platform"] == "xiaohongshu" for it in plan["items"])
+
+
+def test_autopilot_dual_xhs_pool_balances_across_rounds(tmp_path, monkeypatch):
+    """验证连续自动托管（Auto-Pilot）在多轮调度中：
+    1) 首轮跳过扎堆在前的禁小红书行，为队首 P1 取可发小红书行
+    2) 当 P1 已有 1 条小红书且上轮为 ok 时，下一轮优先取禁小红书行实现交替
+    3) 当 P1 抖音今日已发 1 条但小红书为 0 时，优先补发可发小红书行
+    4) 当 P1 小红书今日配额已满而抖音未满时，优先取禁小红书行以把 ok 稿件留给他人
+    """
+    db_file = tmp_path / "test_ap_xhs.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    _init_xhs_dual_pool_db(
+        db_file,
+        owners_spec=[(1, "P1", "personal", 1)],
+        accs_spec=[
+            (101, 3, "p1_dy.json", "P1抖音", 1, 1),
+            (102, 1, "p1_xhs.json", "P1小红书", 1, 1),
+        ],
+    )
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    img = [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}]
+    rows = [
+        {"code": "BLK1", "title": "淘宝教程1", "content": "千牛后台操作", "topics_raw": "#电商", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+        {"code": "BLK2", "title": "京东教程2", "content": "京麦后台操作", "topics_raw": "#电商", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+        {"code": "OK1", "title": "拍摄干货1", "content": "产品构图技巧", "topics_raw": "#拍摄", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+        {"code": "OK2", "title": "剪辑干货2", "content": "节奏卡点方法", "topics_raw": "#拍摄", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+    ]
+    cfg = {"platforms": ["douyin", "xiaohongshu"], "daily_limit": 2}
+    today = "2026-12-26"
+
+    with tb._connect() as conn:
+        # 场景 1：全新起步 -> 跳过前面的 BLK1/BLK2，直接挑 OK1
+        r1 = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str=today)
+        assert r1["found"] is True
+        assert r1["row_code"] == "OK1"
+        assert {it["platform"] for it in r1["items"]} == {"douyin", "xiaohongshu"}
+
+        # 持久化第 1 轮已成功（抖音1 + 小红书1）和 last_bucket = ok
+        tb._save_owner_last_xhs_bucket(conn, r1["next_owner_last_bucket"])
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('run1', ?, 0, 'done')",
+            (sheet_url,),
+        )
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, platform, account_id, account_name, account_file, status, finished_at)
+            VALUES (?, 'run1', ?, 'OK1', ?, ?, 'acc', 'f.json', 'success', ?)
+            """,
+            [
+                ("t-dy-1", sheet_url, "douyin", 101, f"{today}T10:00:00"),
+                ("t-xhs-1", sheet_url, "xiaohongshu", 102, f"{today}T10:01:00"),
+            ],
+        )
+        conn.commit()
+
+        # 场景 2：xhs=1 == other=1 且 last_bucket='ok' -> 本轮优先取 BLK1（仅发抖音，不发小红书）
+        r2 = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str=today)
+        assert r2["found"] is True
+        assert r2["row_code"] == "BLK1"
+        assert [it["platform"] for it in r2["items"]] == ["douyin"]
+
+        # 场景 3：模拟 P1 仅发了 1 条 BLK1 抖音（other=1, xhs=0, last_bucket='blocked'）
+        #         表格里未发内容是 [BLK2, OK1, OK2]，仍应跳过 BLK2 优先补发 OK1（含小红书）
+        conn.execute("DELETE FROM tencent_batch_tasks WHERE run_id = 'run1'")
+        conn.execute(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, platform, account_id, account_name, account_file, status, finished_at)
+            VALUES ('t-blk1-dy', 'run1', ?, 'BLK1', 'douyin', 101, 'acc', 'f.json', 'success', ?)
+            """,
+            (sheet_url, f"{today}T10:05:00"),
+        )
+        tb._save_owner_last_xhs_bucket(conn, {1: "blocked"})
+        conn.commit()
+        r3 = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str=today)
+        assert r3["found"] is True
+        assert r3["row_code"] == "OK1"
+        assert {it["platform"] for it in r3["items"]} == {"douyin", "xiaohongshu"}
+
+        # 场景 4：模拟 P1 小红书已达每日上限 2，抖音仅 1 -> 优先取 BLK2 池，把 OK 稿件留给其他人员
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, platform, account_id, account_name, account_file, status, finished_at)
+            VALUES (?, 'run1', ?, ?, 'xiaohongshu', 102, 'acc', 'f.json', 'success', ?)
+            """,
+            [
+                ("t-xhs-a", sheet_url, "PREV1", f"{today}T09:00:00"),
+                ("t-xhs-b", sheet_url, "PREV2", f"{today}T09:30:00"),
+            ],
+        )
+        conn.commit()
+        r4 = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str=today)
+        assert r4["found"] is True
+        assert r4["row_code"] == "BLK2"
+        assert [it["platform"] for it in r4["items"]] == ["douyin"]
+
 
 
 

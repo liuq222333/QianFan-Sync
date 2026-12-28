@@ -47,6 +47,58 @@
             拉取表格内容
           </el-button>
         </div>
+
+        <div class="tb-xhs-bar">
+          <div class="tb-xhs-pools">
+            <span class="tb-xhs-label">小红书双内容池：</span>
+            <template v-if="xhsPoolSummary">
+              <el-tag size="small" type="success" effect="light">
+                软广·可发 {{ xhsPoolSummary.personal_ok }}
+              </el-tag>
+              <el-tag size="small" type="warning" effect="light">
+                软广·禁小红书 {{ xhsPoolSummary.personal_blocked }}
+              </el-tag>
+              <el-tag size="small" type="success" effect="plain">
+                硬广·可发 {{ xhsPoolSummary.enterprise_ok }}
+              </el-tag>
+              <el-tag size="small" type="warning" effect="plain">
+                硬广·禁小红书 {{ xhsPoolSummary.enterprise_blocked }}
+              </el-tag>
+              <el-tag
+                v-if="(xhsPoolSummary.unknown_ok || 0) + (xhsPoolSummary.unknown_blocked || 0) > 0"
+                size="small"
+                type="info"
+                effect="plain"
+              >
+                未分类 {{ xhsPoolSummary.unknown_ok }}可发 / {{ xhsPoolSummary.unknown_blocked }}禁发
+              </el-tag>
+            </template>
+            <span v-else class="tb-muted">拉取表格后自动按外站词拆分</span>
+          </div>
+          <el-button link type="primary" size="small" @click="xhsKeywordsEditorOpen = !xhsKeywordsEditorOpen">
+            {{ xhsKeywordsEditorOpen ? '收起' : '配置' }}小红书外站屏蔽词（{{ xhsKeywordsList.length }}）
+          </el-button>
+        </div>
+
+        <div v-if="xhsKeywordsEditorOpen" class="tb-xhs-editor">
+          <el-input
+            v-model="xhsKeywordsText"
+            type="textarea"
+            :rows="2"
+            placeholder="多个关键词用逗号、顿号或换行分隔，命中任意词将自动归入「禁小红书」队列（仅发其他平台）"
+          />
+          <div class="tb-xhs-editor-actions">
+            <span class="tb-muted">大小写不敏感匹配「封面标题 / 改写后文案 / 话题文案」，无需在腾讯文档新增列。</span>
+            <div class="tb-bar-right">
+              <el-button size="small" :loading="xhsKeywordsSaving" @click="handleResetXhsKeywords">
+                恢复默认词表
+              </el-button>
+              <el-button size="small" type="primary" :loading="xhsKeywordsSaving" @click="handleSaveXhsKeywords">
+                保存并重新分类
+              </el-button>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- 连续自动托管控制台（不限时间、重启默认暂停，点击后持续自动领稿+发布+自动回写） -->
@@ -179,7 +231,7 @@
           <!-- 模式一：自动按表归属 + 双 FIFO 队列 -->
           <template v-if="dispatchMode === 'auto_fifo'">
             <p class="tb-hint">
-              规则：表格已填「对接销售」→ 系统按名查找此人并强行提队首，完成后移队尾；未填 → <strong>软广</strong>走个人 FIFO 队列、<strong>硬广</strong>走企业 FIFO 队列轮流发送。
+              规则：表格已填「对接销售」→ 强行提队首、完成后移队尾；未填 → <strong>软广</strong>走个人 FIFO 队列、<strong>硬广</strong>走企业 FIFO 队列，并按<strong>「小红书可发 / 禁小红书」双内容池</strong>为每人均衡轮转取稿（含外站词自动屏蔽小红书）。
             </p>
 
             <div class="tb-fifo-panel">
@@ -446,6 +498,28 @@
               </div>
             </template>
           </el-table-column>
+          <el-table-column label="小红书队列" width="128">
+            <template #default="{ row }">
+              <div class="tb-cat-sales">
+                <el-tag
+                  size="small"
+                  :type="row.xhs_allowed === false ? 'danger' : 'success'"
+                  effect="plain"
+                >
+                  {{ row.xhs_allowed === false ? '禁小红书' : '可发小红书' }}
+                </el-tag>
+                <el-tooltip
+                  v-if="row.xhs_allowed === false && row.xhs_block_keywords?.length"
+                  :content="`命中屏蔽词：${row.xhs_block_keywords.join('、')}`"
+                  placement="top"
+                >
+                  <span class="tb-xhs-hit">
+                    {{ row.xhs_block_keywords.slice(0, 2).join('、') }}{{ row.xhs_block_keywords.length > 2 ? '…' : '' }}
+                  </span>
+                </el-tooltip>
+              </div>
+            </template>
+          </el-table-column>
           <el-table-column label="封面标题" prop="title" min-width="170" show-overflow-tooltip />
           <el-table-column label="改写后文案" min-width="260">
             <template #default="{ row }">
@@ -509,6 +583,13 @@
                   {{ row.content_category }}
                 </el-tag>
                 <span v-else class="tb-muted">-</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="小红书池" width="84">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.xhs_allowed === false ? 'danger' : 'success'" effect="plain">
+                  {{ row.xhs_allowed === false ? '禁小红书' : '可发' }}
+                </el-tag>
               </template>
             </el-table-column>
             <el-table-column label="对接销售 / 来源" width="150" show-overflow-tooltip>
@@ -704,6 +785,11 @@ const sheetUrl = ref('')
 const sheetMeta = ref(null)
 const sheetRows = ref([])
 const skippedEmpty = ref(0)
+const xhsPoolSummary = ref(null)
+const xhsKeywordsList = ref([])
+const xhsKeywordsText = ref('')
+const xhsKeywordsEditorOpen = ref(false)
+const xhsKeywordsSaving = ref(false)
 const selectedRows = ref([])
 const rowsTableRef = ref(null)
 
@@ -904,19 +990,23 @@ const estimatedTaskCount = computed(() => {
     let total = 0
     for (const row of selectedRows.value) {
       for (const pkey of selectedPlatforms.value) {
+        if (pkey === 'xiaohongshu' && row.xhs_allowed === false) continue
         if (skipPublished.value && hasPublished(row, pkey)) continue
         total += 1
       }
     }
     return total
   }
-  if (strategy.value === 'round_robin') {
-    const activePlats = selectedPlatforms.value.filter((pkey) =>
-      accountsOf(pkey).some((a) => selectedAccountIds.value.includes(a.id))
-    )
-    return selectedRows.value.length * activePlats.length
+  let total = 0
+  for (const row of selectedRows.value) {
+    for (const pkey of selectedPlatforms.value) {
+      if (pkey === 'xiaohongshu' && row.xhs_allowed === false) continue
+      const chosenAccs = accountsOf(pkey).filter((a) => selectedAccountIds.value.includes(a.id))
+      if (!chosenAccs.length) continue
+      total += strategy.value === 'round_robin' ? 1 : chosenAccs.length
+    }
   }
-  return selectedRows.value.length * selectedAccountIds.value.length
+  return total
 })
 
 const canRun = computed(() => {
@@ -978,6 +1068,10 @@ async function refreshConfig() {
   owners.value = data.owners || []
   unboundCount.value = data.unbound_count || 0
   fifoQueues.value = data.fifo_queues || { personal: [], enterprise: [] }
+  if (Array.isArray(data.xhs_block_keywords)) {
+    xhsKeywordsList.value = data.xhs_block_keywords
+    xhsKeywordsText.value = data.xhs_block_keywords.join('、')
+  }
   autoWritebackDaemon.value = data.auto_writeback_daemon || { enabled: true, paused_auth: false, last_message: '' }
 
   // 若首次进入且尚未手动选平台，自动把有已登录账号的平台都勾上
@@ -1010,6 +1104,11 @@ async function handleLoadSheet(opts = {}) {
     sheetMeta.value = data.sheet || null
     sheetRows.value = data.rows || []
     skippedEmpty.value = data.skipped_empty || 0
+    xhsPoolSummary.value = data.xhs_pool_summary || null
+    if (Array.isArray(data.xhs_block_keywords)) {
+      xhsKeywordsList.value = data.xhs_block_keywords
+      xhsKeywordsText.value = data.xhs_block_keywords.join('、')
+    }
     await nextTick()
     // 默认勾选全部有效行，方便直接开测（也可点「仅选第 1 条测试」）
     if (rowsTableRef.value) {
@@ -1041,6 +1140,46 @@ watch(activeTab, async (tab) => {
     }
   }
 })
+
+function parseXhsKeywordsInput(text) {
+  return String(text || '')
+    .split(/[\n,，、;；\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+async function handleSaveXhsKeywords() {
+  xhsKeywordsSaving.value = true
+  try {
+    const keywords = parseXhsKeywordsInput(xhsKeywordsText.value)
+    const res = await tencentBatchApi.saveXhsKeywords({ keywords })
+    const saved = res.data?.xhs_block_keywords || keywords
+    xhsKeywordsList.value = saved
+    xhsKeywordsText.value = saved.join('、')
+    ElMessage.success(res.msg || '已保存小红书屏蔽词')
+    if (sheetUrl.value.trim()) {
+      await handleLoadSheet({ silent: true })
+    }
+  } finally {
+    xhsKeywordsSaving.value = false
+  }
+}
+
+async function handleResetXhsKeywords() {
+  xhsKeywordsSaving.value = true
+  try {
+    const res = await tencentBatchApi.saveXhsKeywords({ reset: true })
+    const saved = res.data?.xhs_block_keywords || []
+    xhsKeywordsList.value = saved
+    xhsKeywordsText.value = saved.join('、')
+    ElMessage.success(res.msg || '已恢复默认小红书屏蔽词')
+    if (sheetUrl.value.trim()) {
+      await handleLoadSheet({ silent: true })
+    }
+  } finally {
+    xhsKeywordsSaving.value = false
+  }
+}
 
 function buildPayload() {
   return {
@@ -1462,6 +1601,51 @@ onUnmounted(() => {
 .tb-url-row {
   display: flex;
   gap: 10px;
+}
+
+.tb-xhs-bar {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tb-xhs-pools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.tb-xhs-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  font-weight: 500;
+}
+
+.tb-xhs-editor {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tb-xhs-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tb-xhs-hit {
+  font-size: 11px;
+  color: var(--el-color-danger);
+  cursor: help;
 }
 
 .tb-grid {

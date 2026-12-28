@@ -30,12 +30,15 @@ from impl.registry import get_platform
 from services import publish_executor
 from services.article_cover import prepare_article_cover
 from services.tencent_sheet import (
+    DEFAULT_XHS_BLOCK_KEYWORDS,
     PLATFORM_SHEET_COLUMNS,
     TencentSheetError,
     build_article_html,
     download_docimg,
+    evaluate_xhs_eligibility,
     load_sheet_snapshot,
     normalize_sheet_url,
+    normalize_xhs_keywords,
     parse_content_rows,
     parse_topics,
 )
@@ -52,6 +55,8 @@ SETTING_SHEET_URL_KEY = "tencent_batch_sheet_url"
 SETTING_FIFO_PERSONAL_KEY = "tencent_batch_fifo_personal"
 SETTING_FIFO_ENTERPRISE_KEY = "tencent_batch_fifo_enterprise"
 SETTING_AUTOPILOT_CFG_KEY = "tencent_batch_autopilot_config"
+SETTING_XHS_BLOCK_KEYWORDS_KEY = "tencent_batch_xhs_block_keywords"
+SETTING_OWNER_LAST_XHS_BUCKET_KEY = "tencent_batch_owner_last_xhs_bucket"
 DEFAULT_SHEET_URL = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
 _DRY_RUN_SENTINEL = "演练模式未实际发布"
 _AUTO_WRITEBACK_POLL_SECONDS = 90
@@ -353,7 +358,10 @@ def _save_sheet_url(conn: sqlite3.Connection, url: str) -> None:
 
 
 def _read_setting_json(conn: sqlite3.Connection, key: str, default: Any) -> Any:
-    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        return default
     if not row or not row["value"]:
         return default
     try:
@@ -418,6 +426,74 @@ def _load_fifo_queues(
 def _save_fifo_queues(conn: sqlite3.Connection, queues: dict[str, list[int]]) -> None:
     _write_setting_json(conn, SETTING_FIFO_PERSONAL_KEY, queues.get("personal") or [])
     _write_setting_json(conn, SETTING_FIFO_ENTERPRISE_KEY, queues.get("enterprise") or [])
+
+
+def _get_xhs_block_keywords(conn: sqlite3.Connection) -> list[str]:
+    """读取小红书外站屏蔽词；未配置时返回默认词表，显式保存空列表则表示不屏蔽。"""
+    raw = _read_setting_json(conn, SETTING_XHS_BLOCK_KEYWORDS_KEY, None)
+    if raw is None:
+        return list(DEFAULT_XHS_BLOCK_KEYWORDS)
+    if isinstance(raw, list):
+        return normalize_xhs_keywords(raw)
+    return list(DEFAULT_XHS_BLOCK_KEYWORDS)
+
+
+def _save_xhs_block_keywords(
+    conn: sqlite3.Connection, keywords: list[str] | None
+) -> list[str]:
+    normalized = normalize_xhs_keywords(keywords)
+    _write_setting_json(conn, SETTING_XHS_BLOCK_KEYWORDS_KEY, normalized)
+    return normalized
+
+
+def _load_owner_last_xhs_bucket(conn: sqlite3.Connection) -> dict[int, str]:
+    """读取各归属人上一轮领取的内容桶（'ok' | 'blocked'），用于跨批次双池轮转。"""
+    raw = _read_setting_json(conn, SETTING_OWNER_LAST_XHS_BUCKET_KEY, {})
+    out: dict[int, str] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if v not in ("ok", "blocked"):
+                continue
+            try:
+                out[int(k)] = v
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _save_owner_last_xhs_bucket(
+    conn: sqlite3.Connection, mapping: dict[int, str]
+) -> None:
+    clean = {str(int(k)): v for k, v in (mapping or {}).items() if v in ("ok", "blocked")}
+    _write_setting_json(conn, SETTING_OWNER_LAST_XHS_BUCKET_KEY, clean)
+
+
+def _choose_preferred_xhs_bucket(
+    has_xhs_capacity: bool,
+    xhs_count: int,
+    other_count: int,
+    last_bucket: str,
+) -> tuple[str, str]:
+    """为当前归属人决定双内容池优先级，返回 (首选桶, 备选桶)。
+
+    - 无小红书可用账号或今日小红书配额已满：优先取 blocked 桶，把稀缺 ok 稿件留给能发小红书的人员
+    - 小红书落后（xhs_count < other_count）或持平且上轮不是 ok：优先取 ok 桶
+    - 否则优先取 blocked 桶，实现双池均衡轮转
+    """
+    if not has_xhs_capacity:
+        return ("blocked", "ok")
+    if xhs_count < other_count:
+        return ("ok", "blocked")
+    if xhs_count == other_count and last_bucket != "ok":
+        return ("ok", "blocked")
+    return ("blocked", "ok")
+
+
+def _format_xhs_block_reason(matched_keywords: list[str]) -> str:
+    preview = "、".join(matched_keywords[:5])
+    if len(matched_keywords) > 5:
+        preview += f" 等{len(matched_keywords)}词"
+    return f"内容含外站推广词（{preview}），小红书禁发"
 
 
 def _format_queues_view(
@@ -1382,6 +1458,8 @@ def _pick_next_autopilot_round(
         "personal": list(queues["personal"]),
         "enterprise": list(queues["enterprise"]),
     }
+    xhs_keywords = _get_xhs_block_keywords(conn)
+    owner_last_bucket = _load_owner_last_xhs_bucket(conn)
 
     # 本地正式发布已成功记录（用于仅补未发布平台）
     done_code_plat: set[tuple[str, str]] = set()
@@ -1418,7 +1496,61 @@ def _pick_next_autopilot_round(
             q.remove(oid)
         q.append(oid)
 
-    any_blocked_by_quota = False
+    def _build_round_result(
+        cand: dict[str, Any],
+        chosen_owner: dict[str, Any],
+        picked_pairs: list[tuple[str, dict[str, Any]]],
+        assign_source: str,
+    ) -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        for pkey, acc in picked_pairs:
+            pcfg = SUPPORTED_PLATFORMS[pkey]
+            items.append(
+                {
+                    "row_code": cand["code"],
+                    "content_hash": cand["content_hash"],
+                    "title": cand["title"],
+                    "content": cand["content"],
+                    "topics_raw": cand["topics_raw"],
+                    "content_category": cand["content_category"],
+                    "tags": parse_topics(cand["topics_raw"]),
+                    "images": cand["img_urls"],
+                    "image_count": len(cand["img_urls"]),
+                    "platform": pkey,
+                    "platform_name": pcfg["name"],
+                    "publish_mode": pcfg["mode"],
+                    "account_id": acc["id"],
+                    "account_name": acc["name"],
+                    "account_file": acc["filePath"],
+                    "owner_id": chosen_owner["id"],
+                    "owner_name": chosen_owner["name"],
+                    "owner_type": chosen_owner.get("owner_type") or "personal",
+                    "assign_source": assign_source,
+                    "xhs_allowed": cand["xhs_allowed"],
+                    "xhs_block_keywords": cand["xhs_matched"],
+                    "xhs_bucket": cand["xhs_bucket"],
+                }
+            )
+        bucket_tag = "小红书可发池" if cand["xhs_allowed"] else "禁小红书池"
+        return {
+            "found": True,
+            "reason": "ok",
+            "message": f"已领取 {cand['code']}（{bucket_tag}）→ {chosen_owner['name']}（{len(items)} 个平台任务）",
+            "row_code": cand["code"],
+            "owner_name": chosen_owner["name"],
+            "xhs_bucket": cand["xhs_bucket"],
+            "items": items,
+            "next_queue_ids": work_queues,
+            "next_owner_last_bucket": owner_last_bucket,
+        }
+
+    # 预处理全部待发内容：统一做小红书外站屏蔽护栏，并拆分为「表格指定」与「2×2 双池」
+    designated_cands: list[dict[str, Any]] = []
+    pools: dict[str, dict[str, list[dict[str, Any]]]] = {
+        "personal": {"ok": [], "blocked": []},
+        "enterprise": {"ok": [], "blocked": []},
+    }
+    category_order: list[str] = []
 
     for row in rows:
         code = str(row.get("code") or "").strip()
@@ -1436,9 +1568,19 @@ def _pick_next_autopilot_round(
         if not content and not img_urls:
             continue
 
+        xhs_allowed, xhs_matched = evaluate_xhs_eligibility(
+            title=title,
+            content=content,
+            topics_raw=topics_raw,
+            keywords=xhs_keywords,
+        )
+        xhs_bucket = "ok" if xhs_allowed else "blocked"
+
         sheet_pub = row.get("sheet_published") or {}
         needed_platforms: list[str] = []
         for pkey in valid_platforms:
+            if pkey == "xiaohongshu" and not xhs_allowed:
+                continue
             pcfg = SUPPORTED_PLATFORMS[pkey]
             if pcfg["mode"] == "image" and not img_urls:
                 continue
@@ -1449,79 +1591,84 @@ def _pick_next_autopilot_round(
             continue
 
         req_type = _resolve_category_owner_type(content_category)
-        chosen_owner: dict[str, Any] | None = None
-        picked_pairs: list[tuple[str, dict[str, Any]]] = []
-        assign_source = ""
-
+        cand = {
+            "code": code,
+            "content_hash": row.get("content_hash") or "",
+            "title": title,
+            "content": content,
+            "topics_raw": topics_raw,
+            "content_category": content_category,
+            "sales_owner": sales_owner,
+            "img_urls": img_urls,
+            "needed_platforms": needed_platforms,
+            "req_type": req_type,
+            "xhs_allowed": xhs_allowed,
+            "xhs_matched": xhs_matched,
+            "xhs_bucket": xhs_bucket,
+        }
         if sales_owner:
-            matched = owner_by_name.get(sales_owner)
-            if not matched:
-                continue
-            matched_type = matched.get("owner_type") or "personal"
-            if req_type and matched_type != req_type:
-                continue
-            pairs, q_blocked = _eligible_accounts(matched["id"], code, needed_platforms)
-            if q_blocked and not pairs:
-                any_blocked_by_quota = True
-            if not pairs:
-                continue
-            chosen_owner = matched
-            picked_pairs = pairs
-            assign_source = "sheet_owner"
-            _promote_then_tail(matched_type, matched["id"])
-        else:
-            if not req_type:
-                continue
-            for oid in list(work_queues.get(req_type) or []):
-                pairs, q_blocked = _eligible_accounts(oid, code, needed_platforms)
-                if q_blocked and not pairs:
-                    any_blocked_by_quota = True
-                if pairs:
-                    chosen_owner = owner_by_id.get(oid)
-                    picked_pairs = pairs
-                    assign_source = f"fifo_{req_type}"
-                    _promote_then_tail(req_type, oid)
-                    break
-            if not chosen_owner:
-                continue
+            designated_cands.append(cand)
+        elif req_type in pools:
+            pools[req_type][xhs_bucket].append(cand)
+            if req_type not in category_order:
+                category_order.append(req_type)
 
-        # 命中 1 条可执行内容 + 1 位归属人 -> 组装本轮任务列表
-        items: list[dict[str, Any]] = []
-        for pkey, acc in picked_pairs:
-            pcfg = SUPPORTED_PLATFORMS[pkey]
-            items.append(
-                {
-                    "row_code": code,
-                    "content_hash": row.get("content_hash") or "",
-                    "title": title,
-                    "content": content,
-                    "topics_raw": topics_raw,
-                    "content_category": content_category,
-                    "tags": parse_topics(topics_raw),
-                    "images": img_urls,
-                    "image_count": len(img_urls),
-                    "platform": pkey,
-                    "platform_name": pcfg["name"],
-                    "publish_mode": pcfg["mode"],
-                    "account_id": acc["id"],
-                    "account_name": acc["name"],
-                    "account_file": acc["filePath"],
-                    "owner_id": chosen_owner["id"],
-                    "owner_name": chosen_owner["name"],
-                    "owner_type": chosen_owner.get("owner_type") or "personal",
-                    "assign_source": assign_source,
-                }
+    any_blocked_by_quota = False
+
+    # 1) 优先处理表格已明确指定「对接销售」的待发内容（强行提队首，完成后移队尾）
+    for cand in designated_cands:
+        matched = owner_by_name.get(cand["sales_owner"])
+        if not matched:
+            continue
+        matched_type = matched.get("owner_type") or "personal"
+        if cand["req_type"] and matched_type != cand["req_type"]:
+            continue
+        pairs, q_blocked = _eligible_accounts(matched["id"], cand["code"], cand["needed_platforms"])
+        if q_blocked and not pairs:
+            any_blocked_by_quota = True
+        if not pairs:
+            continue
+        _promote_then_tail(matched_type, matched["id"])
+        owner_last_bucket[matched["id"]] = cand["xhs_bucket"]
+        return _build_round_result(cand, matched, pairs, "sheet_owner")
+
+    # 2) 未指定销售的待发内容：按 FIFO 人员顺序 + 双内容池（小红书可发 / 禁小红书）均衡取稿
+    for req_type in category_order:
+        for oid in list(work_queues.get(req_type) or []):
+            owner_obj = owner_by_id.get(oid)
+            if not owner_obj:
+                continue
+            plat_map = owner_plat_accs.get(oid, {})
+            xhs_accs = plat_map.get("xiaohongshu") or []
+            has_xhs_cap = ("xiaohongshu" in valid_platforms) and any(
+                succ_by_acc.get(a["id"], 0) < daily_limit for a in xhs_accs
+            )
+            xhs_used = max((succ_by_acc.get(a["id"], 0) for a in xhs_accs), default=0)
+            other_used = max(
+                (
+                    succ_by_acc.get(a["id"], 0)
+                    for pk, accs in plat_map.items()
+                    if pk != "xiaohongshu"
+                    for a in accs
+                ),
+                default=0,
+            )
+            pref_bucket, alt_bucket = _choose_preferred_xhs_bucket(
+                has_xhs_capacity=has_xhs_cap,
+                xhs_count=xhs_used,
+                other_count=other_used,
+                last_bucket=owner_last_bucket.get(oid, ""),
             )
 
-        return {
-            "found": True,
-            "reason": "ok",
-            "message": f"已领取 {code} → {chosen_owner['name']}（{len(items)} 个平台任务）",
-            "row_code": code,
-            "owner_name": chosen_owner["name"],
-            "items": items,
-            "next_queue_ids": work_queues,
-        }
+            for bucket in (pref_bucket, alt_bucket):
+                for cand in pools[req_type][bucket]:
+                    pairs, q_blocked = _eligible_accounts(oid, cand["code"], cand["needed_platforms"])
+                    if q_blocked and not pairs:
+                        any_blocked_by_quota = True
+                    if pairs:
+                        _promote_then_tail(req_type, oid)
+                        owner_last_bucket[oid] = cand["xhs_bucket"]
+                        return _build_round_result(cand, owner_obj, pairs, f"fifo_{req_type}")
 
     if any_blocked_by_quota:
         return {
@@ -1592,8 +1739,9 @@ def _autopilot_loop() -> None:
         try:
             clean_url, _, _ = normalize_sheet_url(cfg["sheet_url"])
             snap = load_sheet_snapshot(clean_url)
-            parsed = parse_content_rows(snap)
             with _connect() as conn:
+                xhs_keywords = _get_xhs_block_keywords(conn)
+                parsed = parse_content_rows(snap, xhs_block_keywords=xhs_keywords)
                 picked = _pick_next_autopilot_round(
                     conn=conn,
                     sheet_url=clean_url,
@@ -1687,6 +1835,8 @@ def _autopilot_loop() -> None:
                     )
                 if not dry_run and picked.get("next_queue_ids"):
                     _save_fifo_queues(conn, picked["next_queue_ids"])
+                if not dry_run and picked.get("next_owner_last_bucket"):
+                    _save_owner_last_xhs_bucket(conn, picked["next_owner_last_bucket"])
                 _save_sheet_url(conn, clean_url)
                 conn.commit()
 
@@ -1889,6 +2039,9 @@ def _build_auto_fifo_plan(
         "enterprise": list(initial_queues["enterprise"]),
     }
     allowed_set = {int(x) for x in allowed_owner_ids} if allowed_owner_ids else None
+    xhs_keywords = _get_xhs_block_keywords(conn)
+    owner_last_bucket = _load_owner_last_xhs_bucket(conn)
+    owner_bucket_counts: dict[int, dict[str, int]] = {}
 
     # 本地正式发布已成功记录（排除 dry_run=1 演练记录）
     done_code_plat: set[tuple[str, str]] = set()
@@ -1910,6 +2063,14 @@ def _build_auto_fifo_plan(
 
     items: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    xhs_pool_summary: dict[str, int] = {
+        "total_ok": 0,
+        "total_blocked": 0,
+        "personal_ok": 0,
+        "personal_blocked": 0,
+        "enterprise_ok": 0,
+        "enterprise_blocked": 0,
+    }
 
     def _promote_then_move_to_tail(qtype: str, oid: int) -> None:
         q = work_queues.setdefault(qtype, [])
@@ -1917,6 +2078,65 @@ def _build_auto_fifo_plan(
             q.remove(oid)
         # 语义：先提到队首执行，执行完成后移动到队尾 -> 最终落位于队尾
         q.append(oid)
+
+    def _emit_row_tasks(
+        cand: dict[str, Any],
+        chosen_owner: dict[str, Any],
+        assign_source: str,
+    ) -> None:
+        plat_map = owner_plat_accs.get(chosen_owner["id"], {})
+        for pkey in cand["needed_platforms"]:
+            pcfg = SUPPORTED_PLATFORMS[pkey]
+            accs = plat_map.get(pkey) or []
+            if not accs:
+                skipped.append(
+                    {
+                        "row_code": cand["code"],
+                        "platform": pkey,
+                        "reason": f"「{chosen_owner['name']}」暂无可用的{pcfg['name']}有效账号",
+                    }
+                )
+                continue
+            for acc in accs:
+                items.append(
+                    {
+                        "row_code": cand["code"],
+                        "content_hash": cand["content_hash"],
+                        "title": cand["title"],
+                        "content": cand["content"],
+                        "topics_raw": cand["topics_raw"],
+                        "content_category": cand["content_category"],
+                        "tags": parse_topics(cand["topics_raw"]),
+                        "images": cand["img_urls"],
+                        "image_count": len(cand["img_urls"]),
+                        "platform": pkey,
+                        "platform_name": pcfg["name"],
+                        "publish_mode": pcfg["mode"],
+                        "account_id": acc["id"],
+                        "account_name": acc["name"],
+                        "account_file": acc["filePath"],
+                        "owner_id": chosen_owner["id"],
+                        "owner_name": chosen_owner["name"],
+                        "owner_type": chosen_owner.get("owner_type") or "personal",
+                        "assign_source": assign_source,
+                        "xhs_allowed": cand["xhs_allowed"],
+                        "xhs_block_keywords": cand["xhs_matched"],
+                        "xhs_bucket": cand["xhs_bucket"],
+                    }
+                )
+
+    def _record_owner_bucket(oid: int, bucket: str) -> None:
+        cnt = owner_bucket_counts.setdefault(oid, {"ok": 0, "blocked": 0})
+        cnt[bucket] = cnt.get(bucket, 0) + 1
+        owner_last_bucket[oid] = bucket
+
+    # 阶段 1：预处理各行（执行小红书外站屏蔽词硬护栏、筛选待发平台、拆入双池）
+    designated_cands: list[dict[str, Any]] = []
+    pools: dict[str, dict[str, list[dict[str, Any]]]] = {
+        "personal": {"ok": [], "blocked": []},
+        "enterprise": {"ok": [], "blocked": []},
+    }
+    dispatch_slots: list[str] = []
 
     for row in target_rows:
         code = str(row.get("code") or "").strip()
@@ -1936,12 +2156,28 @@ def _build_auto_fifo_plan(
             skipped.append({"row_code": code, "reason": "文案和配图均为空"})
             continue
 
+        xhs_allowed, xhs_matched = evaluate_xhs_eligibility(
+            title=title,
+            content=content,
+            topics_raw=topics_raw,
+            keywords=xhs_keywords,
+        )
+        xhs_bucket = "ok" if xhs_allowed else "blocked"
         sheet_pub = row.get("sheet_published") or {}
 
-        # 1) 过滤出本行真正需要补发的平台（只补未发布平台）
+        # 过滤出本行真正需要补发的平台（含小红书外站屏蔽护栏 + 只补未发布平台）
         needed_platforms: list[str] = []
         for pkey in valid_platforms:
             pcfg = SUPPORTED_PLATFORMS[pkey]
+            if pkey == "xiaohongshu" and not xhs_allowed:
+                skipped.append(
+                    {
+                        "row_code": code,
+                        "platform": pkey,
+                        "reason": _format_xhs_block_reason(xhs_matched),
+                    }
+                )
+                continue
             if pcfg["mode"] == "image" and not img_urls:
                 skipped.append(
                     {"row_code": code, "platform": pkey, "reason": f"{pcfg['name']} 图集发布缺少配图"}
@@ -1958,50 +2194,29 @@ def _build_auto_fifo_plan(
             needed_platforms.append(pkey)
 
         if not needed_platforms:
-            # 全部选中平台均已发布或无图可发 -> 不推进 FIFO 队列
+            # 全部选中平台均已发布、被小红书屏蔽且无其他平台、或无图可发 -> 不推进 FIFO 队列
             continue
 
         req_type = _resolve_category_owner_type(content_category)
-        chosen_owner: dict[str, Any] | None = None
-        assign_source = ""
+        cand = {
+            "code": code,
+            "content_hash": row.get("content_hash") or "",
+            "title": title,
+            "content": content,
+            "topics_raw": topics_raw,
+            "content_category": content_category,
+            "sales_owner": sales_owner,
+            "img_urls": img_urls,
+            "needed_platforms": needed_platforms,
+            "req_type": req_type,
+            "xhs_allowed": xhs_allowed,
+            "xhs_matched": xhs_matched,
+            "xhs_bucket": xhs_bucket,
+        }
 
-        # 2) 按规则路由归属人
         if sales_owner:
-            # 表格已指定对接销售 -> 系统按名查找并强行提队首、完成后移队尾
-            matched = owner_by_name.get(sales_owner)
-            if not matched:
-                skipped.append(
-                    {
-                        "row_code": code,
-                        "reason": f"表格指定的对接销售「{sales_owner}」未在系统中找到，请先在账号管理创建并绑定账号",
-                    }
-                )
-                continue
-            matched_type = matched.get("owner_type") or "personal"
-            if req_type and matched_type != req_type:
-                expect_label = "个人" if req_type == "personal" else "企业"
-                actual_label = "个人" if matched_type == "personal" else "企业"
-                skipped.append(
-                    {
-                        "row_code": code,
-                        "reason": f"内容分类为「{content_category}」（仅限{expect_label}人员），但对接销售「{sales_owner}」为{actual_label}属性，已跳过",
-                    }
-                )
-                continue
-            plat_map = owner_plat_accs.get(matched["id"], {})
-            if not any(plat_map.get(pk) for pk in needed_platforms):
-                skipped.append(
-                    {
-                        "row_code": code,
-                        "reason": f"对接销售「{sales_owner}」在待发平台无已登录有效账号",
-                    }
-                )
-                continue
-            chosen_owner = matched
-            assign_source = "sheet_owner"
-            _promote_then_move_to_tail(matched_type, matched["id"])
+            designated_cands.append(cand)
         else:
-            # 表格未填对接销售 -> 按内容分类(软广->个人队列, 硬广->企业队列) FIFO 轮询
             if not req_type:
                 skipped.append(
                     {
@@ -2010,68 +2225,104 @@ def _build_auto_fifo_plan(
                     }
                 )
                 continue
+            pools[req_type][xhs_bucket].append(cand)
+            dispatch_slots.append(req_type)
+            xhs_pool_summary[f"total_{xhs_bucket}"] += 1
+            xhs_pool_summary[f"{req_type}_{xhs_bucket}"] += 1
 
-            queue = work_queues.get(req_type) or []
-            for oid in list(queue):
-                if allowed_set is not None and oid not in allowed_set:
-                    continue
-                plat_map = owner_plat_accs.get(oid, {})
-                if any(plat_map.get(pk) for pk in needed_platforms):
-                    chosen_owner = owner_by_id.get(oid)
+    # 阶段 2：先处理表格已指定「对接销售」的行（强行提队首执行，完成后移队尾）
+    for cand in designated_cands:
+        code = cand["code"]
+        sales_owner = cand["sales_owner"]
+        req_type = cand["req_type"]
+        matched = owner_by_name.get(sales_owner)
+        if not matched:
+            skipped.append(
+                {
+                    "row_code": code,
+                    "reason": f"表格指定的对接销售「{sales_owner}」未在系统中找到，请先在账号管理创建并绑定账号",
+                }
+            )
+            continue
+        matched_type = matched.get("owner_type") or "personal"
+        if req_type and matched_type != req_type:
+            expect_label = "个人" if req_type == "personal" else "企业"
+            actual_label = "个人" if matched_type == "personal" else "企业"
+            skipped.append(
+                {
+                    "row_code": code,
+                    "reason": f"内容分类为「{cand['content_category']}」（仅限{expect_label}人员），但对接销售「{sales_owner}」为{actual_label}属性，已跳过",
+                }
+            )
+            continue
+        plat_map = owner_plat_accs.get(matched["id"], {})
+        if not any(plat_map.get(pk) for pk in cand["needed_platforms"]):
+            skipped.append(
+                {
+                    "row_code": code,
+                    "reason": f"对接销售「{sales_owner}」在待发平台无已登录有效账号",
+                }
+            )
+            continue
+        _promote_then_move_to_tail(matched_type, matched["id"])
+        _record_owner_bucket(matched["id"], cand["xhs_bucket"])
+        _emit_row_tasks(cand, matched, "sheet_owner")
+
+    # 阶段 3：未填销售的行按「个人/企业 FIFO × 小红书可发/禁小红书双池」均衡轮转分配
+    exhausted_types: set[str] = set()
+    for req_type in dispatch_slots:
+        if req_type in exhausted_types:
+            continue
+        if not pools[req_type]["ok"] and not pools[req_type]["blocked"]:
+            continue
+
+        matched_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+        for oid in list(work_queues.get(req_type) or []):
+            if allowed_set is not None and oid not in allowed_set:
+                continue
+            owner_obj = owner_by_id.get(oid)
+            if not owner_obj:
+                continue
+            plat_map = owner_plat_accs.get(oid, {})
+            has_xhs_cap = ("xiaohongshu" in valid_platforms) and bool(plat_map.get("xiaohongshu"))
+            cnt = owner_bucket_counts.get(oid) or {"ok": 0, "blocked": 0}
+            pref_bucket, alt_bucket = _choose_preferred_xhs_bucket(
+                has_xhs_capacity=has_xhs_cap,
+                xhs_count=cnt.get("ok", 0),
+                other_count=cnt.get("blocked", 0),
+                last_bucket=owner_last_bucket.get(oid, ""),
+            )
+            for bucket in (pref_bucket, alt_bucket):
+                bucket_list = pools[req_type][bucket]
+                for idx, cand in enumerate(bucket_list):
+                    if any(plat_map.get(pk) for pk in cand["needed_platforms"]):
+                        picked_cand = bucket_list.pop(idx)
+                        matched_pair = (owner_obj, picked_cand)
+                        break
+                if matched_pair:
                     break
+            if matched_pair:
+                break
 
-            if not chosen_owner:
-                type_label = "个人" if req_type == "personal" else "企业"
-                cat_label = "软广" if req_type == "personal" else "硬广"
-                skipped.append(
-                    {
-                        "row_code": code,
-                        "reason": f"{cat_label}对应的「{type_label}」人员队列在待发平台暂无可用有效账号",
-                    }
-                )
-                continue
+        if not matched_pair:
+            exhausted_types.add(req_type)
+            type_label = "个人" if req_type == "personal" else "企业"
+            cat_label = "软广" if req_type == "personal" else "硬广"
+            for bucket in ("ok", "blocked"):
+                while pools[req_type][bucket]:
+                    rem = pools[req_type][bucket].pop(0)
+                    skipped.append(
+                        {
+                            "row_code": rem["code"],
+                            "reason": f"{cat_label}对应的「{type_label}」人员队列在待发平台暂无可用有效账号",
+                        }
+                    )
+            continue
 
-            assign_source = f"fifo_{req_type}"
-            _promote_then_move_to_tail(req_type, chosen_owner["id"])
-
-        # 3) 使用选定归属人在待发平台上的全部有效账号生成任务
-        plat_map = owner_plat_accs.get(chosen_owner["id"], {})
-        for pkey in needed_platforms:
-            pcfg = SUPPORTED_PLATFORMS[pkey]
-            accs = plat_map.get(pkey) or []
-            if not accs:
-                skipped.append(
-                    {
-                        "row_code": code,
-                        "platform": pkey,
-                        "reason": f"「{chosen_owner['name']}」暂无可用的{pcfg['name']}有效账号",
-                    }
-                )
-                continue
-            for acc in accs:
-                items.append(
-                    {
-                        "row_code": code,
-                        "content_hash": row.get("content_hash") or "",
-                        "title": title,
-                        "content": content,
-                        "topics_raw": topics_raw,
-                        "content_category": content_category,
-                        "tags": parse_topics(topics_raw),
-                        "images": img_urls,
-                        "image_count": len(img_urls),
-                        "platform": pkey,
-                        "platform_name": pcfg["name"],
-                        "publish_mode": pcfg["mode"],
-                        "account_id": acc["id"],
-                        "account_name": acc["name"],
-                        "account_file": acc["filePath"],
-                        "owner_id": chosen_owner["id"],
-                        "owner_name": chosen_owner["name"],
-                        "owner_type": chosen_owner.get("owner_type") or "personal",
-                        "assign_source": assign_source,
-                    }
-                )
+        chosen_owner, picked_cand = matched_pair
+        _promote_then_move_to_tail(req_type, chosen_owner["id"])
+        _record_owner_bucket(chosen_owner["id"], picked_cand["xhs_bucket"])
+        _emit_row_tasks(picked_cand, chosen_owner, f"fifo_{req_type}")
 
     account_counts: dict[str, int] = {}
     seen_acc_per_plat: dict[str, set[int]] = {}
@@ -2090,9 +2341,11 @@ def _build_auto_fifo_plan(
         "skipped_count": len(skipped),
         "items": items,
         "skipped": skipped,
+        "xhs_pool_summary": xhs_pool_summary,
         "current_queues": _format_queues_view(initial_queues, owner_by_id),
         "next_queues": _format_queues_view(work_queues, owner_by_id),
         "_next_queue_ids": work_queues,
+        "_next_owner_last_bucket": owner_last_bucket,
     }
 
 
@@ -2169,6 +2422,7 @@ def _build_plan_items(
     items: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     rr_cursor: dict[str, int] = {p: 0 for p in platform_accounts}
+    xhs_keywords = _get_xhs_block_keywords(conn)
 
     for row in target_rows:
         code = str(row.get("code") or "").strip()
@@ -2187,10 +2441,26 @@ def _build_plan_items(
             skipped.append({"row_code": code, "reason": "文案和配图均为空"})
             continue
 
+        xhs_allowed, xhs_matched = evaluate_xhs_eligibility(
+            title=title,
+            content=content,
+            topics_raw=topics_raw,
+            keywords=xhs_keywords,
+        )
+        xhs_bucket = "ok" if xhs_allowed else "blocked"
         sheet_pub = row.get("sheet_published") or {}
 
         for pkey, accs in platform_accounts.items():
             pcfg = SUPPORTED_PLATFORMS[pkey]
+            if pkey == "xiaohongshu" and not xhs_allowed:
+                skipped.append(
+                    {
+                        "row_code": code,
+                        "platform": pkey,
+                        "reason": _format_xhs_block_reason(xhs_matched),
+                    }
+                )
+                continue
             if pcfg["mode"] == "image" and not img_urls:
                 skipped.append(
                     {"row_code": code, "platform": pkey, "reason": f"{pcfg['name']} 图集发布缺少配图"}
@@ -2249,6 +2519,9 @@ def _build_plan_items(
                         "owner_name": acc.get("owner_name") or "",
                         "owner_type": acc.get("owner_type") or "",
                         "assign_source": "manual",
+                        "xhs_allowed": xhs_allowed,
+                        "xhs_block_keywords": xhs_matched,
+                        "xhs_bucket": xhs_bucket,
                     }
                 )
 
@@ -2277,6 +2550,7 @@ def get_config():
         owners, unbound_count = _list_owners_summary(conn, accounts_by_platform)
         owner_by_id = {o["id"]: o for o in owners}
         fifo_queues = _format_queues_view(_load_fifo_queues(conn, owners), owner_by_id)
+        xhs_block_keywords = _get_xhs_block_keywords(conn)
         active = conn.execute(
             "SELECT id, status FROM tencent_batch_runs WHERE status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
@@ -2288,6 +2562,8 @@ def get_config():
             "owners": owners,
             "unbound_count": unbound_count,
             "fifo_queues": fifo_queues,
+            "xhs_block_keywords": xhs_block_keywords,
+            "default_xhs_block_keywords": list(DEFAULT_XHS_BLOCK_KEYWORDS),
             "auto_writeback_daemon": {
                 "enabled": True,
                 "interval_seconds": _AUTO_WRITEBACK_POLL_SECONDS,
@@ -2299,6 +2575,25 @@ def get_config():
     )
 
 
+@tencent_batch_bp.put("/xhs-keywords")
+def update_xhs_keywords():
+    data = request.get_json(silent=True) or {}
+    reset = bool(data.get("reset", False))
+    raw_keywords = None if reset else data.get("keywords")
+    if not reset and not isinstance(raw_keywords, list):
+        return _err("keywords 参数必须为字符串数组", 400)
+    with _connect() as conn:
+        saved = _save_xhs_block_keywords(conn, raw_keywords)
+        conn.commit()
+    return _ok(
+        {
+            "xhs_block_keywords": saved,
+            "default_xhs_block_keywords": list(DEFAULT_XHS_BLOCK_KEYWORDS),
+        },
+        msg="已恢复默认小红书屏蔽词" if reset else f"已保存 {len(saved)} 个小红书外站屏蔽词",
+    )
+
+
 @tencent_batch_bp.post("/sheet/load")
 def load_sheet():
     data = request.get_json(silent=True) or {}
@@ -2306,7 +2601,6 @@ def load_sheet():
     try:
         clean_url, _, _ = normalize_sheet_url(raw_url)
         snap = load_sheet_snapshot(clean_url)
-        parsed = parse_content_rows(snap)
     except TencentSheetError as exc:
         return _err(str(exc), 400)
     except Exception as exc:
@@ -2314,6 +2608,11 @@ def load_sheet():
         return _err(f"拉取腾讯文档失败: {exc}", 500)
 
     with _connect() as conn:
+        xhs_keywords = _get_xhs_block_keywords(conn)
+        try:
+            parsed = parse_content_rows(snap, xhs_block_keywords=xhs_keywords)
+        except TencentSheetError as exc:
+            return _err(str(exc), 400)
         _save_sheet_url(conn, clean_url)
         _sync_publish_urls_from_details(conn)
         # 附加本地历史「正式发布」成功状态（排除 dry_run=1 演练记录）
@@ -2366,14 +2665,14 @@ def preview_plan():
     try:
         clean_url, _, _ = normalize_sheet_url(data.get("sheet_url") or "")
         rows = data.get("rows")
-        if not isinstance(rows, list) or not rows:
-            snap = load_sheet_snapshot(clean_url)
-            rows = parse_content_rows(snap)["rows"]
         dispatch_mode = data.get("dispatch_mode") or "auto_fifo"
         if dispatch_mode not in ("auto_fifo", "manual"):
             dispatch_mode = "auto_fifo"
         default_skip = dispatch_mode == "auto_fifo"
         with _connect() as conn:
+            if not isinstance(rows, list) or not rows:
+                snap = load_sheet_snapshot(clean_url)
+                rows = parse_content_rows(snap, xhs_block_keywords=_get_xhs_block_keywords(conn))["rows"]
             plan = _build_plan_items(
                 conn=conn,
                 sheet_url=clean_url,
@@ -2387,6 +2686,7 @@ def preview_plan():
                 allowed_owner_ids=data.get("allowed_owner_ids") or None,
             )
         plan.pop("_next_queue_ids", None)
+        plan.pop("_next_owner_last_bucket", None)
         return _ok(plan)
     except (TencentSheetError, ValueError) as exc:
         return _err(str(exc), 400)
@@ -2401,7 +2701,9 @@ def start_run():
         sheet_title = str(data.get("sheet_title") or "")
         if not isinstance(rows, list) or not rows:
             snap = load_sheet_snapshot(clean_url)
-            parsed = parse_content_rows(snap)
+            with _connect() as conn:
+                kw = _get_xhs_block_keywords(conn)
+            parsed = parse_content_rows(snap, xhs_block_keywords=kw)
             rows = parsed["rows"]
             sheet_title = parsed["sheet"]["title"]
 
@@ -2502,9 +2804,11 @@ def start_run():
                             now,
                         ),
                     )
-                # 仅正式发布模式下持久化推进 FIFO 队列顺序（演练模式不消耗队列位置）
+                # 仅正式发布模式下持久化推进 FIFO 队列顺序与双池轮转状态（演练模式不消耗位置）
                 if dispatch_mode == "auto_fifo" and not dry_run and plan.get("_next_queue_ids"):
                     _save_fifo_queues(conn, plan["_next_queue_ids"])
+                if dispatch_mode == "auto_fifo" and not dry_run and plan.get("_next_owner_last_bucket"):
+                    _save_owner_last_xhs_bucket(conn, plan["_next_owner_last_bucket"])
                 _save_sheet_url(conn, clean_url)
                 conn.commit()
 
