@@ -242,8 +242,40 @@ def create_context_sync(
 
     平台层不要直接调 browser.new_context()，统一走这个入口。
     """
-    return browser.new_context(
+    from pathlib import Path
+    import db as _db
+    from conf import BASE_DIR
+    cookies_dir = Path(BASE_DIR / "cookiesFile").resolve()
+
+    if isinstance(storage_state, str) and storage_state:
+        try:
+            st_path = Path(storage_state).resolve()
+            if st_path.is_relative_to(cookies_dir):
+                _db.ensure_cookie_file(st_path.name)
+        except Exception:
+            pass
+
+    context = browser.new_context(
         storage_state=storage_state,
         user_agent=user_agent,
         no_viewport=True,
     )
+
+    # 统一拦截同步 context.storage_state(path=...)：任何同步平台刷新 Cookie 落盘后，
+    # 自动回写 PG17 的 account_cookies，保证迁移/多台电脑始终拿到最新登录态。
+    _orig_storage_state = context.storage_state
+
+    def _synced_storage_state(*args, **kwargs):
+        result = _orig_storage_state(*args, **kwargs)
+        path_arg = kwargs.get("path")
+        if path_arg:
+            try:
+                p = Path(path_arg).resolve()
+                if p.is_relative_to(cookies_dir) and _db.is_postgres():
+                    _db.save_cookie_to_db(p.name)
+            except Exception:
+                pass
+        return result
+
+    context.storage_state = _synced_storage_state
+    return context

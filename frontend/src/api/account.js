@@ -89,6 +89,16 @@ export const accountApi = {
     return http.delete(`/api/owners/${ownerId}`)
   },
 
+  transferOwner(ownerId, targetWorkspace) {
+    return http.post(`/api/owners/${ownerId}/transfer`, {
+      target_workspace: targetWorkspace
+    })
+  },
+
+  getWorkspaceCurrent() {
+    return http.get('/api/workspace/current')
+  },
+
   bindAccountsToOwner(ownerId, accountIds, mode = 'add') {
     return http.put(`/api/owners/${ownerId}/accounts`, {
       account_ids: accountIds,

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from datetime import datetime
@@ -353,6 +354,190 @@ def delete_owner(owner_id: int):
     return _ok(
         {"id": owner_id, "unbound_accounts": unbound},
         msg=f"已删除「{existing['name']}」，名下 {unbound} 个账号已回到未绑定状态",
+    )
+
+
+def _migrate_owner_batch_state(
+    conn,
+    owner_id: int,
+    owner_type: str,
+    src_ws: str,
+    target_ws: str,
+) -> None:
+    """将归属人的批量图文调度状态（FIFO 队列、小红书双池记录、今日待发槽位）从源工作区平滑迁到目标工作区。"""
+    now_iso = datetime.now().isoformat()
+    today_str = datetime.now().strftime("%Y-%m-%d")
+
+    def _read_json(key: str, default: Any) -> Any:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        if not row or not row["value"]:
+            return default
+        try:
+            return json.loads(row["value"])
+        except Exception:
+            return default
+
+    def _write_json(key: str, value: Any) -> None:
+        conn.execute(
+            """
+            INSERT INTO settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (key, json.dumps(value, ensure_ascii=False), now_iso),
+        )
+
+    if _db.table_exists(conn, "settings"):
+        # 1) 双 FIFO 队列：从源工作区移除，追加到目标工作区队尾
+        fifo_base = (
+            "tencent_batch_fifo_enterprise"
+            if owner_type == "enterprise"
+            else "tencent_batch_fifo_personal"
+        )
+        src_fifo_key = f"{fifo_base}::{src_ws}" if src_ws else fifo_base
+        dst_fifo_key = f"{fifo_base}::{target_ws}" if target_ws else fifo_base
+
+        src_q = _read_json(src_fifo_key, None)
+        if isinstance(src_q, list) and owner_id in src_q:
+            _write_json(src_fifo_key, [x for x in src_q if x != owner_id])
+
+        dst_q = _read_json(dst_fifo_key, None)
+        if isinstance(dst_q, list) and owner_id not in dst_q:
+            dst_q.append(owner_id)
+            _write_json(dst_fifo_key, dst_q)
+
+        # 2) 小红书双池上轮桶记录：搬运到目标工作区
+        bucket_base = "tencent_batch_owner_last_xhs_bucket"
+        src_b_key = f"{bucket_base}::{src_ws}" if src_ws else bucket_base
+        dst_b_key = f"{bucket_base}::{target_ws}" if target_ws else bucket_base
+        src_map = _read_json(src_b_key, None)
+        oid_str = str(owner_id)
+        if isinstance(src_map, dict) and oid_str in src_map:
+            bucket_val = src_map.pop(oid_str)
+            _write_json(src_b_key, src_map)
+            dst_map = _read_json(dst_b_key, {})
+            if not isinstance(dst_map, dict):
+                dst_map = {}
+            dst_map[oid_str] = bucket_val
+            _write_json(dst_b_key, dst_map)
+
+    # 3) 清理源/目标两台电脑今日尚未执行的 pending 槽位，使其按最新账号配额自动重排
+    if _db.table_exists(conn, "tencent_autopilot_daily_slots"):
+        cols = _db.get_table_columns(conn, "tencent_autopilot_daily_slots")
+        if "worker_id" in cols:
+            scopes = sorted({s for s in (src_ws, target_ws) if s is not None})
+            for sc in scopes:
+                conn.execute(
+                    "DELETE FROM tencent_autopilot_daily_slots WHERE day = ? AND worker_id = ? AND status = 'pending'",
+                    (today_str, sc),
+                )
+
+
+@owners_bp.post("/owners/<int:owner_id>/transfer")
+def transfer_owner_workspace(owner_id: int):
+    """将归属人及其名下所有平台账号整体转移到另一台电脑的工作区用户名下。
+
+    Body:
+        {"target_workspace": "PC2"}
+    """
+    data = request.get_json(silent=True) or {}
+    target_ws = str(data.get("target_workspace") or data.get("target_username") or "").strip()
+    if not target_ws:
+        return _err("请选择目标电脑的工作区用户名", 400)
+    if len(target_ws) > 40:
+        return _err("目标工作区用户名不能超过 40 个字符", 400)
+
+    now = datetime.now().isoformat()
+    with _connect() as conn:
+        owner = conn.execute(
+            "SELECT id, name, COALESCE(NULLIF(owner_type, ''), 'personal') AS owner_type, workspace_user FROM account_owners WHERE id = ?",
+            (owner_id,),
+        ).fetchone()
+        if not owner:
+            return _err("人员不存在", 404)
+
+        src_ws = (owner["workspace_user"] or "").strip()
+        if src_ws == target_ws:
+            return _err(f"「{owner['name']}」当前已在工作区「{target_ws}」下，无需转移", 400)
+
+        if _db.table_exists(conn, "app_users"):
+            target_exists = conn.execute(
+                "SELECT 1 FROM app_users WHERE username = ?", (target_ws,)
+            ).fetchone()
+            if not target_exists:
+                return _err(f"目标工作区「{target_ws}」不存在，请先在目标电脑登录一次该用户名", 404)
+
+        bound_accs = conn.execute(
+            """
+            SELECT u.id, u.filePath, u.userName
+            FROM user_info u
+            JOIN account_owner_bindings b ON b.account_id = u.id
+            WHERE b.owner_id = ?
+            """,
+            (owner_id,),
+        ).fetchall()
+        acc_ids = [int(r["id"]) for r in bound_accs]
+
+        # 检查在途发布任务，防止原电脑仍在发帖时并发迁移
+        if acc_ids and _db.table_exists(conn, "tencent_batch_tasks"):
+            ph = ",".join("?" * len(acc_ids))
+            busy_cnt = conn.execute(
+                f"SELECT COUNT(*) FROM tencent_batch_tasks WHERE account_id IN ({ph}) AND status IN ('pending', 'running')",
+                acc_ids,
+            ).fetchone()[0]
+            if int(busy_cnt or 0) > 0:
+                return _err(
+                    f"「{owner['name']}」名下有 {busy_cnt} 条正在执行或排队中的发布任务，请等本轮完成后再转移",
+                    409,
+                )
+
+        # 尽量将本机现有最新 Cookie 同步进 PG17 account_cookies，供目标电脑自动拉取
+        synced_cookies = 0
+        for acc in bound_accs:
+            fp = (acc["filePath"] or "").strip()
+            if fp:
+                local_file = BASE_DIR / "cookiesFile" / fp
+                if local_file.is_file():
+                    _db.save_cookie_to_db(fp, account_id=int(acc["id"]), db_path=DB_PATH)
+                    synced_cookies += 1
+
+        _db.ensure_workspace_tables(conn)
+        conn.execute(
+            "UPDATE account_owners SET workspace_user = ?, updated_at = ? WHERE id = ?",
+            (target_ws, now, owner_id),
+        )
+        for aid in acc_ids:
+            conn.execute(
+                """
+                INSERT INTO account_workspaces (account_id, username)
+                VALUES (?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET username = excluded.username
+                """,
+                (aid, target_ws),
+            )
+
+        _migrate_owner_batch_state(
+            conn=conn,
+            owner_id=owner_id,
+            owner_type=owner["owner_type"] or "personal",
+            src_ws=src_ws,
+            target_ws=target_ws,
+        )
+        conn.commit()
+
+    return _ok(
+        {
+            "owner_id": owner_id,
+            "owner_name": owner["name"],
+            "from_workspace": src_ws,
+            "target_workspace": target_ws,
+            "transferred_accounts": len(acc_ids),
+            "synced_cookies": synced_cookies,
+        },
+        msg=(
+            f"已将「{owner['name']}」及名下 {len(acc_ids)} 个平台账号转移至「{target_ws}」"
+            "（养号天数、今日配额与 Cookie 已自动保留，建议在目标电脑检测一次账号登录态）"
+        ),
     )
 
 

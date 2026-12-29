@@ -1320,6 +1320,12 @@ def _execute_single_task(
     if not account_file:
         return False, f"账号 {task['account_name']} 缺少 Cookie 文件配置", "", ""
 
+    # 多机 PG17 模式下确保本机已有最新 Cookie 文件（兼容同步/HTTP/异步全部 11 平台）
+    try:
+        _db.ensure_cookie_file(account_file, DB_PATH)
+    except Exception as exc:
+        logger.warning("[tencent_batch] 同步账号 Cookie 失败 (%s): %s", account_file, exc)
+
     image_urls = json.loads(task["images_json"] or "[]")
     if pcfg["mode"] == "image" and not image_urls:
         return False, "该行缺少配图，无法发布图集", "", ""

@@ -132,6 +132,9 @@
                 <span class="owner-count">{{ ownerStatsMap[owner.id]?.total ?? owner.account_count ?? 0 }}</span>
               </span>
               <span class="owner-item-actions" @click.stop>
+                <button class="owner-mini-btn" title="转移到其他电脑" @click="openTransferOwnerDialog(owner)">
+                  <el-icon><Position /></el-icon>
+                </button>
                 <button class="owner-mini-btn" title="编辑人员" @click="openEditOwnerDialog(owner)">
                   <el-icon><Edit /></el-icon>
                 </button>
@@ -183,6 +186,10 @@
             <el-button type="primary" plain size="small" @click="openBindAccountsDialog(currentSelectedOwner)">
               <el-icon><Link /></el-icon>
               绑定已有账号
+            </el-button>
+            <el-button type="warning" plain size="small" @click="openTransferOwnerDialog(currentSelectedOwner)">
+              <el-icon><Position /></el-icon>
+              转移到其他电脑
             </el-button>
             <el-button size="small" @click="openEditOwnerDialog(currentSelectedOwner)">
               <el-icon><Edit /></el-icon>
@@ -570,6 +577,59 @@
       <template #footer>
         <el-button @click="ownerDialogVisible = false">取消</el-button>
         <el-button type="primary" :loading="ownerSubmitting" @click="submitOwnerForm">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 转移归属人及全部账号到其他电脑工作区 -->
+    <el-dialog
+      v-model="transferDialogVisible"
+      :title="`转移归属人「${transferSourceOwner?.name || ''}」到其他电脑`"
+      width="480px"
+      destroy-on-close
+    >
+      <div v-if="transferSourceOwner" style="display: flex; flex-direction: column; gap: 14px">
+        <el-alert
+          type="info"
+          :closable="false"
+          show-icon
+          :title="`将把「${transferSourceOwner.name}」及名下 ${ownerStatsMap[transferSourceOwner.id]?.total ?? transferSourceOwner.account_count ?? 0} 个平台账号整体转移至目标电脑工作区。`"
+          description="养号天数、今日配额、发完 60 分钟冷却及最新 Cookie 会自动保留同步；因更换了电脑与 WiFi，转移后建议在目标电脑刷新检测一次账号登录态。"
+        />
+        <el-form label-width="110px">
+          <el-form-item label="当前工作区">
+            <el-tag type="info" effect="plain">{{ transferCurrentWorkspace || '未登录工作区' }}</el-tag>
+          </el-form-item>
+          <el-form-item label="目标电脑工作区" required>
+            <el-select
+              v-model="transferTargetWorkspace"
+              placeholder="请选择目标电脑登录的用户名"
+              style="width: 100%"
+              :loading="transferWorkspacesLoading"
+              filterable
+            >
+              <el-option
+                v-for="u in transferCandidateWorkspaces"
+                :key="u.username"
+                :label="`${u.username}（当前 ${u.account_count || 0} 个账号）`"
+                :value="u.username"
+              />
+            </el-select>
+            <div v-if="!transferWorkspacesLoading && transferCandidateWorkspaces.length === 0" style="font-size: 12px; color: var(--el-color-warning); margin-top: 4px">
+              暂无其他可选工作区，请先在目标电脑上使用新用户名登录一次软件。
+            </div>
+          </el-form-item>
+        </el-form>
+      </div>
+      <template #footer>
+        <el-button @click="transferDialogVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="transferSubmitting"
+          :disabled="!transferTargetWorkspace"
+          @click="submitTransferOwner"
+        >
+          确认转移
+        </el-button>
       </template>
     </el-dialog>
 
@@ -1220,6 +1280,58 @@ const handleDeleteOwner = async (owner) => {
     }
   } catch {
     // 取消删除
+  }
+}
+
+// 转移归属人（含名下所有平台账号）到其他电脑工作区
+const transferDialogVisible = ref(false)
+const transferSourceOwner = ref(null)
+const transferCurrentWorkspace = ref('')
+const transferTargetWorkspace = ref('')
+const transferWorkspaceUsers = ref([])
+const transferWorkspacesLoading = ref(false)
+const transferSubmitting = ref(false)
+
+const transferCandidateWorkspaces = computed(() => {
+  const cur = (transferCurrentWorkspace.value || '').trim()
+  return (transferWorkspaceUsers.value || []).filter((u) => u.username && u.username !== cur)
+})
+
+const openTransferOwnerDialog = async (owner) => {
+  transferSourceOwner.value = owner
+  transferTargetWorkspace.value = ''
+  transferDialogVisible.value = true
+  transferWorkspacesLoading.value = true
+  try {
+    const res = await accountApi.getWorkspaceCurrent()
+    const d = res.data || {}
+    transferCurrentWorkspace.value = d.username || ''
+    transferWorkspaceUsers.value = d.users || []
+    if (transferCandidateWorkspaces.value.length === 1) {
+      transferTargetWorkspace.value = transferCandidateWorkspaces.value[0].username
+    }
+  } catch {
+    transferWorkspaceUsers.value = []
+  } finally {
+    transferWorkspacesLoading.value = false
+  }
+}
+
+const submitTransferOwner = async () => {
+  const owner = transferSourceOwner.value
+  const target = (transferTargetWorkspace.value || '').trim()
+  if (!owner || !target) return
+  transferSubmitting.value = true
+  try {
+    const res = await accountApi.transferOwner(owner.id, target)
+    ElMessage.success(res.msg || `已将「${owner.name}」转移至「${target}」`)
+    transferDialogVisible.value = false
+    await Promise.all([accountStore.loadOwners(), fetchAccountsQuick()])
+    if (activeOwnerFilter.value === owner.id) {
+      activeOwnerFilter.value = accountStore.owners.length > 0 ? accountStore.owners[0].id : 'all'
+    }
+  } finally {
+    transferSubmitting.value = false
   }
 }
 
