@@ -40,6 +40,9 @@ export const tencentBatchApi = {
   writeback(payload) {
     return http.post('/api/tencent-batch/writeback', payload)
   },
+  setWritebackMaster(enabled) {
+    return http.put('/api/tencent-batch/writeback/master', { enabled: Boolean(enabled) })
+  },
   getAutopilotStatus() {
     return http.get('/api/tencent-batch/autopilot/status')
   },

@@ -791,6 +791,16 @@ def advisory_lock(lock_name: str):
         pool.putconn(raw_conn)
 
 
+def advisory_xact_lock(conn, lock_name: str) -> None:
+    """事务级阻塞分布式锁（自动随当前事务 commit/rollback 释放）：
+    - PG17 模式：执行 pg_advisory_xact_lock(hashtext(...))，适合毫秒级领稿/状态变更事务。
+    - SQLite 单机模式：无操作。
+    """
+    if not getattr(conn, "is_postgres", False):
+        return
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (f"qianfan:{lock_name}",))
+
+
 # ──────────── 多机 Cookie 同步（独立表 account_cookies，不修改 user_info 列布局） ────────────
 
 def _ensure_account_cookies_table(conn) -> None:

@@ -6,11 +6,46 @@
         <p>自动读取腾讯文档「改写后文案 / 封面标题 / 话题 / 配图」，按平台全选已登录账号批量分发，并支持回写账号与链接。</p>
       </div>
       <div class="tb-header-actions">
-        <el-tag :type="authTagType" effect="light" size="large">
-          腾讯回写：{{ authText }}
-        </el-tag>
-        <el-button size="small" :loading="authLoading" @click="handleCheckAuth">检测登录态</el-button>
-        <el-button size="small" type="primary" plain @click="handleOpenLogin">登录腾讯文档</el-button>
+        <template v-if="nodeInfo.db_mode === 'postgres'">
+          <el-tag type="info" effect="plain" size="large">
+            本机：{{ nodeInfo.worker_id || nodeInfo.node_id }}
+          </el-tag>
+          <el-tag
+            v-if="nodeInfo.is_writeback_master"
+            type="success"
+            effect="light"
+            size="large"
+          >
+            回写主节点（本机）
+          </el-tag>
+          <el-tag
+            v-else-if="nodeInfo.writeback_master_node"
+            type="info"
+            effect="light"
+            size="large"
+          >
+            回写主节点：{{ nodeInfo.writeback_master_node }}
+          </el-tag>
+          <el-tag v-else type="warning" effect="light" size="large">
+            未指定回写主节点
+          </el-tag>
+          <el-button
+            size="small"
+            :type="nodeInfo.is_writeback_master ? 'default' : 'warning'"
+            plain
+            :loading="wbMasterLoading"
+            @click="handleToggleWritebackMaster(!nodeInfo.is_writeback_master)"
+          >
+            {{ nodeInfo.is_writeback_master ? '取消本机回写' : '设本机为回写主节点' }}
+          </el-button>
+        </template>
+        <template v-if="nodeInfo.db_mode !== 'postgres' || nodeInfo.is_writeback_master">
+          <el-tag :type="authTagType" effect="light" size="large">
+            腾讯回写：{{ authText }}
+          </el-tag>
+          <el-button size="small" :loading="authLoading" @click="handleCheckAuth">检测登录态</el-button>
+          <el-button size="small" type="primary" plain @click="handleOpenLogin">登录腾讯文档</el-button>
+        </template>
         <el-radio-group v-model="activeTab" size="default">
           <el-radio-button value="plan">发布计划</el-radio-button>
           <el-radio-button value="runs" @click="loadRuns">运行记录</el-radio-button>
@@ -19,7 +54,7 @@
     </header>
 
     <el-alert
-      v-if="autoWritebackDaemon.paused_auth"
+      v-if="autoWritebackDaemon.paused_auth && (nodeInfo.db_mode !== 'postgres' || nodeInfo.is_writeback_master)"
       type="warning"
       show-icon
       :closable="false"
@@ -176,6 +211,11 @@
           <div v-if="autopilotConfig.quota_mode === 'fixed'" class="tb-ap-field">
             <label>单账号上限/天</label>
             <el-input-number v-model="autopilotConfig.daily_limit" :min="1" :max="50" size="small" />
+          </div>
+          <div class="tb-ap-field">
+            <el-checkbox v-model="autopilotConfig.only_unpublished_rows" size="small">
+              仅发完全未发布行
+            </el-checkbox>
           </div>
           <div class="tb-ap-field">
             <el-switch
@@ -569,6 +609,7 @@
             </el-form-item>
 
             <el-form-item label="补发与回写">
+              <el-checkbox v-model="onlyUnpublishedRows">仅发布完全未发布的行（跳过已发/部分已发旧行）</el-checkbox>
               <el-checkbox v-model="skipPublished">仅补发未发布平台（跳过已发平台）</el-checkbox>
               <el-checkbox v-model="autoWriteback" :disabled="dryRun">
                 自动回写对接销售 / 发布日期 / 账号，并后台自动补写发布链接
@@ -611,6 +652,7 @@
           <div class="tb-bar-right" v-if="sheetRows.length">
             <el-button size="small" @click="selectFirstN(1)">仅选第 1 条测试</el-button>
             <el-button size="small" @click="selectFirstN(3)">仅选前 3 条</el-button>
+            <el-button size="small" type="primary" plain @click="selectUnpublishedRows">仅选完全未发布行</el-button>
             <el-button size="small" @click="selectAllRows">全选有效行</el-button>
             <el-button size="small" link @click="clearSelectedRows">清空勾选</el-button>
           </div>
@@ -690,9 +732,17 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="已发布状态" min-width="170">
+          <el-table-column label="已发布状态" min-width="180">
             <template #default="{ row }">
               <div class="tb-status-tags">
+                <el-tag
+                  v-if="row.claim_info && row.claim_info.status === 'claimed'"
+                  size="small"
+                  type="warning"
+                  effect="dark"
+                >
+                  {{ row.claim_info.worker_id || row.claim_info.owner_name }} 发布中
+                </el-tag>
                 <el-tag
                   v-for="p in displayStatusPlatforms(row)"
                   :key="p.key"
@@ -785,6 +835,13 @@
           <el-table-column label="创建时间" prop="created_at" width="170">
             <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
           </el-table-column>
+          <el-table-column
+            v-if="nodeInfo.db_mode === 'postgres'"
+            label="执行设备"
+            prop="worker_id"
+            width="145"
+            show-overflow-tooltip
+          />
           <el-table-column label="文档" prop="sheet_title" min-width="150" show-overflow-tooltip />
           <el-table-column label="策略 / 模式" width="165">
             <template #default="{ row }">
@@ -961,6 +1018,15 @@ const owners = ref([])
 const unboundCount = ref(0)
 const fifoQueues = ref({ personal: [], enterprise: [] })
 const autoWritebackDaemon = ref({ enabled: true, paused_auth: false, last_message: '' })
+const nodeInfo = ref({
+  db_mode: 'sqlite',
+  node_id: '',
+  workspace_user: '',
+  worker_id: '',
+  is_writeback_master: true,
+  writeback_master_node: ''
+})
+const wbMasterLoading = ref(false)
 // 'auto_fifo' (默认自动归属+双FIFO队列) | 'manual' (手动选人/选号)
 const dispatchMode = ref('auto_fifo')
 // 'all' | 'unbound' | number(ownerId)
@@ -968,11 +1034,12 @@ const selectedOwnerFilter = ref('all')
 const selectedPlatforms = ref([])
 const selectedAccountIds = ref([])
 
-// 默认策略 B（全量广播）、正文段落穿插配图、正式发布、仅补未发布平台默认开启
+// 默认策略 B（全量广播）、正文段落穿插配图、正式发布、仅发布完全未发布行 & 仅补未发布平台默认开启
 const strategy = ref('broadcast')
 const htmlLayout = ref('interleave')
 const dryRun = ref(false)
 const intervalSeconds = ref(5)
+const onlyUnpublishedRows = ref(true)
 const skipPublished = ref(true)
 const autoWriteback = ref(true)
 
@@ -1012,6 +1079,7 @@ const autopilotConfig = ref({
   between_owners_jitter_min: 3,
   same_account_min_interval_min: 60,
   idle_poll_interval_min: 10,
+  only_unpublished_rows: true,
   dry_run: false
 })
 const autopilotState = ref({
@@ -1169,6 +1237,7 @@ const estimatedTaskCount = computed(() => {
   if (dispatchMode.value === 'auto_fifo') {
     let total = 0
     for (const row of selectedRows.value) {
+      if (onlyUnpublishedRows.value && hasAnyPublished(row)) continue
       for (const pkey of selectedPlatforms.value) {
         if (pkey === 'xiaohongshu' && row.xhs_allowed === false) continue
         if (skipPublished.value && hasPublished(row, pkey)) continue
@@ -1179,6 +1248,7 @@ const estimatedTaskCount = computed(() => {
   }
   let total = 0
   for (const row of selectedRows.value) {
+    if (onlyUnpublishedRows.value && hasAnyPublished(row)) continue
     for (const pkey of selectedPlatforms.value) {
       if (pkey === 'xiaohongshu' && row.xhs_allowed === false) continue
       const chosenAccs = accountsOf(pkey).filter((a) => selectedAccountIds.value.includes(a.id))
@@ -1203,6 +1273,18 @@ function hasPublished(row, pkey) {
   const sheetUrlVal = row.sheet_published?.[pkey]?.url
   const localArr = row.local_published?.[pkey] || []
   return Boolean(sheetUrlVal) || localArr.length > 0
+}
+
+function hasAnyPublished(row) {
+  const sp = row.sheet_published || {}
+  for (const k of Object.keys(sp)) {
+    if (sp[k]?.url) return true
+  }
+  const lp = row.local_published || {}
+  for (const k of Object.keys(lp)) {
+    if (Array.isArray(lp[k]) && lp[k].length > 0) return true
+  }
+  return false
 }
 
 function displayStatusPlatforms(row) {
@@ -1233,6 +1315,17 @@ async function selectAllRows() {
   })
 }
 
+async function selectUnpublishedRows() {
+  if (!rowsTableRef.value) return
+  rowsTableRef.value.clearSelection()
+  await nextTick()
+  sheetRows.value.forEach((row) => {
+    if (!hasAnyPublished(row)) {
+      rowsTableRef.value.toggleRowSelection(row, true)
+    }
+  })
+}
+
 function clearSelectedRows() {
   rowsTableRef.value?.clearSelection()
 }
@@ -1251,6 +1344,9 @@ async function refreshConfig() {
   if (Array.isArray(data.xhs_block_keywords)) {
     xhsKeywordsList.value = data.xhs_block_keywords
     xhsKeywordsText.value = data.xhs_block_keywords.join('、')
+  }
+  if (data.node_info) {
+    nodeInfo.value = data.node_info
   }
   autoWritebackDaemon.value = data.auto_writeback_daemon || { enabled: true, paused_auth: false, last_message: '' }
 
@@ -1374,6 +1470,7 @@ function buildPayload() {
     dry_run: dryRun.value,
     auto_writeback: autoWriteback.value,
     interval_seconds: intervalSeconds.value,
+    only_unpublished_rows: onlyUnpublishedRows.value,
     skip_published: skipPublished.value
   }
 }
@@ -1458,6 +1555,20 @@ async function handleOpenLogin() {
   const res = await tencentBatchApi.openLogin(sheetUrl.value.trim())
   authState.value = { logged_in: false, status: 'logging_in', message: '登录窗口已打开' }
   ElMessage.info(res.msg || '已弹出腾讯文档登录窗口，请登录后关闭窗口')
+}
+
+async function handleToggleWritebackMaster(enable) {
+  wbMasterLoading.value = true
+  try {
+    const res = await tencentBatchApi.setWritebackMaster(enable)
+    if (res.data) {
+      nodeInfo.value = res.data
+    }
+    ElMessage.success(res.msg || (enable ? '已设本机为回写主节点' : '已取消本机回写主节点'))
+    await loadAutopilotStatus(false)
+  } finally {
+    wbMasterLoading.value = false
+  }
 }
 
 async function loadRuns() {
@@ -1592,6 +1703,7 @@ function applyAutopilotPayload(d, applyConfig = false) {
   if (d.state) autopilotState.value = d.state
   if (d.today_quota) todayQuota.value = d.today_quota
   if (d.daily_schedule !== undefined) dailySchedule.value = d.daily_schedule
+  if (d.node_info) nodeInfo.value = d.node_info
   if (d.auto_writeback_daemon) autoWritebackDaemon.value = d.auto_writeback_daemon
   if (applyConfig && d.config) {
     autopilotConfig.value = {
@@ -1611,6 +1723,7 @@ function applyAutopilotPayload(d, applyConfig = false) {
       between_owners_jitter_min: d.config.between_owners_jitter_min ?? 3,
       same_account_min_interval_min: d.config.same_account_min_interval_min ?? 60,
       idle_poll_interval_min: d.config.idle_poll_interval_min ?? 10,
+      only_unpublished_rows: d.config.only_unpublished_rows !== false,
       dry_run: Boolean(d.config.dry_run)
     }
   }
@@ -1686,6 +1799,7 @@ function buildAutopilotPayload() {
     same_account_min_interval_min: autopilotConfig.value.same_account_min_interval_min,
     idle_poll_interval_min: autopilotConfig.value.idle_poll_interval_min,
     html_layout: htmlLayout.value,
+    only_unpublished_rows: autopilotConfig.value.only_unpublished_rows,
     dry_run: autopilotConfig.value.dry_run,
     auto_writeback: true
   }

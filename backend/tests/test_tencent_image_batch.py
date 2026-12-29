@@ -2155,6 +2155,455 @@ def test_retry_single_task_endpoint(tmp_path, monkeypatch):
     assert enqueued == ["run-1"]
 
 
+def test_multidevice_workspace_isolation_row_claims_and_slots(tmp_path, monkeypatch):
+    """验证 PG17 多设备（各电脑登录不同 workspace_user）核心协作规则：
+    1. PC1 与 PC2 的今日时间槽按 worker_id 隔离，重排互不覆盖
+    2. PC1 认领 LYTW001 后，PC2 并发选稿自动跳过 LYTW001 领走 LYTW002，绝不重复发
+    3. 表格指定对接销售属于 PC2（李四）时，PC1 自动跳过、由 PC2 认领
+    4. 批次全失败后 _finalize_run_claims 自动释放认领锁；有成功任务则锁定 done 归属原人员
+    """
+    import random
+    from datetime import datetime, timedelta
+    import db as _db
+
+    db_file = tmp_path / "test_multidevice.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT DEFAULT '');
+            CREATE TABLE user_info (id INTEGER PRIMARY KEY AUTOINCREMENT, type INTEGER NOT NULL, filePath TEXT NOT NULL, userName TEXT NOT NULL, status INTEGER DEFAULT 0, avatar TEXT DEFAULT '');
+            CREATE TABLE account_owners (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, owner_type TEXT NOT NULL DEFAULT 'personal', remark TEXT DEFAULT '', color TEXT DEFAULT '#6366f1', sort_order INTEGER DEFAULT 0, workspace_user TEXT NOT NULL DEFAULT '', created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '');
+            CREATE TABLE account_owner_bindings (account_id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL, bound_at TEXT DEFAULT '');
+            CREATE TABLE account_workspaces (account_id INTEGER PRIMARY KEY, username TEXT NOT NULL);
+            """
+        )
+        conn.executemany(
+            "INSERT INTO account_owners (id, name, owner_type, sort_order, workspace_user) VALUES (?, ?, 'personal', ?, ?)",
+            [
+                (1, "张三", 1, "PC1"),
+                (2, "李四", 1, "PC2"),
+            ],
+        )
+        for aid, ptype, fp, uname, oid, ws in [
+            (11, 3, "z_dy.json", "张抖音", 1, "PC1"),
+            (21, 3, "l_dy.json", "李抖音", 2, "PC2"),
+            (22, 14, "l_zh.json", "李知乎", 2, "PC2"),
+        ]:
+            conn.execute("INSERT INTO user_info (id, type, filePath, userName, status) VALUES (?, ?, ?, ?, 1)", (aid, ptype, fp, uname))
+            conn.execute("INSERT INTO account_owner_bindings (account_id, owner_id) VALUES (?, ?)", (aid, oid))
+            conn.execute("INSERT INTO account_workspaces (account_id, username) VALUES (?, ?)", (aid, ws))
+        conn.commit()
+
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    img = [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}]
+    rows = [
+        {"code": "R_FOR_LI", "title": "指定李四", "content": "内容A", "topics_raw": "#t", "content_category": "软广", "sales_owner": "李四", "images": img, "sheet_published": {}},
+        {"code": "LYTW001", "title": "通用1", "content": "内容1", "topics_raw": "#t", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+        {"code": "LYTW002", "title": "通用2", "content": "内容2", "topics_raw": "#t", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+    ]
+    cfg = tb._normalize_autopilot_config(
+        {
+            "schedule_mode": "time_windows",
+            "quota_mode": "fixed",
+            "daily_limit": 2,
+            "platforms": ["douyin", "zhihu"],
+            "time_windows": [{"start": "06:00", "end": "10:00"}],
+            "fallback_windows": [{"start": "10:00", "end": "12:00"}],
+        }
+    )
+    now = datetime(2026, 12, 28, 7, 0, 0)
+    today = "2026-12-28"
+
+    try:
+        with tb._connect() as conn:
+            # 1) 两台电脑各自生成独立时间槽，PC2 重排不会删掉 PC1 的槽
+            _db.set_workspace_user("PC1")
+            s_pc1 = tb._ensure_today_schedule(conn, cfg, now_dt=now, force_regenerate=True, rng=random.Random(1))
+            assert s_pc1["summary"]["pending"] == 2
+            pc1_slot_ids = {s["id"] for s in s_pc1["slots"]}
+
+            _db.set_workspace_user("PC2")
+            s_pc2 = tb._ensure_today_schedule(conn, cfg, now_dt=now, force_regenerate=True, rng=random.Random(2))
+            assert s_pc2["summary"]["pending"] == 2
+
+            _db.set_workspace_user("PC1")
+            s_pc1_after = tb._load_today_slots(conn, today)
+            assert {s["id"] for s in s_pc1_after} == pc1_slot_ids
+
+            # 2) PC1 选稿：自动跳过指定给李四(PC2)的 R_FOR_LI，领走 LYTW001 并原子抢占
+            p_pc1 = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str=today, now_dt=now)
+            assert p_pc1["found"] is True
+            assert p_pc1["owner_name"] == "张三"
+            assert p_pc1["row_code"] == "LYTW001"
+            assert tb._claim_row_atomic(conn, sheet_url, "LYTW001", 1, "张三", "PC1@H1", "PC1", "run-pc1", now_dt=now) is True
+            conn.commit()
+
+            # 同一时刻 PC2 若想抢 LYTW001 必须被拒绝
+            assert tb._claim_row_atomic(conn, sheet_url, "LYTW001", 2, "李四", "PC2@H2", "PC2", "run-pc2", now_dt=now) is False
+
+            # 3) PC2 选稿：优先领走指定给李四的 R_FOR_LI；认领后再选下一篇，自动跳过 PC1 占用的 LYTW001，领走 LYTW002
+            _db.set_workspace_user("PC2")
+            p_pc2_a = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str=today, now_dt=now)
+            assert p_pc2_a["found"] is True
+            assert p_pc2_a["owner_name"] == "李四"
+            assert p_pc2_a["row_code"] == "R_FOR_LI"
+            assert tb._claim_row_atomic(conn, sheet_url, "R_FOR_LI", 2, "李四", "PC2@H2", "PC2", "run-pc2-a", now_dt=now) is True
+            conn.commit()
+
+            p_pc2_b = tb._pick_next_autopilot_round(conn, sheet_url, rows, cfg, today_str=today, now_dt=now)
+            assert p_pc2_b["found"] is True
+            assert p_pc2_b["row_code"] == "LYTW002"
+
+            # 4) 模拟 PC1 的 run-pc1 全部失败 -> _finalize_run_claims 释放 LYTW001，PC2 可以重新领到
+            conn.execute("INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status, worker_id) VALUES ('run-pc1', ?, 0, 'failed', 'PC1@H1')", (sheet_url,))
+            conn.execute("INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status) VALUES ('tf1', 'run-pc1', ?, 'LYTW001', 'douyin', 11, 'failed')", (sheet_url,))
+            tb._finalize_run_claims(conn, "run-pc1", dry_run=False)
+            conn.commit()
+            assert "LYTW001" not in tb._load_active_row_claims(conn, sheet_url, now_dt=now)
+
+            # 5) 若租约超时（如机器断电超过 30 分钟），认领锁自动失效不阻塞其他电脑
+            assert tb._claim_row_atomic(conn, sheet_url, "LYTW001", 1, "张三", "PC1@H1", "PC1", "run-dead", now_dt=now) is True
+            conn.commit()
+            after_lease = now + timedelta(minutes=31)
+            assert "LYTW001" not in tb._load_active_row_claims(conn, sheet_url, now_dt=after_lease)
+    finally:
+        _db.clear_workspace_user()
+
+
+def test_multidevice_shared_sheet_cache_reduces_fetches(tmp_path, monkeypatch):
+    """验证共享腾讯文档缓存：3 分钟 TTL 内多台电脑复读缓存不重复发 HTTP，强制刷新或过期后重新拉取。"""
+    from datetime import datetime, timedelta
+    from services.tencent_sheet import SheetSnapshot
+
+    db_file = tmp_path / "test_cache.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT DEFAULT '')")
+        conn.execute("CREATE TABLE publish_details (id TEXT PRIMARY KEY, publish_url TEXT DEFAULT '')")
+        conn.commit()
+    tb.ensure_tables()
+
+    fetch_count = 0
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+
+    def fake_snapshot(_url):
+        nonlocal fetch_count
+        fetch_count += 1
+        return SheetSnapshot(
+            url=sheet_url,
+            title="图文IP文案",
+            tab_name="主表",
+            doc_id="DQm94TW5idGhQcmxL",
+            tab_id="n8rylw",
+            file_id="f1",
+            rev=fetch_count,
+            max_row=2,
+            max_col=5,
+            headers={0: "", 1: "封面标题", 2: "改写后文案", 3: "发布的话题文案", 4: "配图1"},
+            cells={
+                0: {1: ("封面标题", []), 2: ("改写后文案", []), 3: ("发布的话题文案", []), 4: ("配图1", [])},
+                1: {
+                    0: ("LYTW001", []),
+                    1: ("测试标题", []),
+                    2: ("淘宝开店指南", []),
+                    3: ("#电商", []),
+                    4: ("", [{"url": "https://docimg1.docs.qq.com/image/1.jpeg", "width": 800, "height": 800}]),
+                },
+            },
+        )
+
+    monkeypatch.setattr(tb, "load_sheet_snapshot", fake_snapshot)
+    t0 = datetime(2026, 12, 28, 10, 0, 0)
+
+    with tb._connect() as conn:
+        r1 = tb._load_sheet_rows_cached(conn, sheet_url, ["淘宝"], force_refresh=False, now_dt=t0)
+        assert fetch_count == 1
+        assert r1["from_cache"] is False
+        assert r1["rows"][0]["xhs_allowed"] is False
+
+        # 60 秒后另一台电脑读取，命中共享缓存不发请求，且能用最新屏蔽词动态重算 xhs_allowed
+        r2 = tb._load_sheet_rows_cached(conn, sheet_url, [], force_refresh=False, now_dt=t0 + timedelta(seconds=60))
+        assert fetch_count == 1
+        assert r2["from_cache"] is True
+        assert r2["rows"][0]["xhs_allowed"] is True
+
+        # 超过 180 秒 TTL 后自动重新拉取
+        r3 = tb._load_sheet_rows_cached(conn, sheet_url, ["淘宝"], force_refresh=False, now_dt=t0 + timedelta(seconds=200))
+        assert fetch_count == 2
+        assert r3["from_cache"] is False
+
+
+def test_multidevice_single_writeback_master_node_and_parallel_busy(tmp_path, monkeypatch):
+    """验证 PG17 多设备单点回写主节点与按节点隔离的并行判忙。"""
+    from contextlib import contextmanager
+    import db as _db
+
+    db_file = tmp_path / "test_wb_master.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT DEFAULT '')")
+        conn.execute("CREATE TABLE publish_details (id TEXT PRIMARY KEY, publish_url TEXT DEFAULT '')")
+        conn.commit()
+    tb.ensure_tables()
+
+    def _local_sqlite_connect():
+        c = sqlite3.connect(str(db_file), timeout=15)
+        c.row_factory = sqlite3.Row
+        return c
+
+    @contextmanager
+    def _fake_advisory_lock(_name):
+        yield True
+
+    # 模拟 PG17 多机模式（底层连本地 tmp SQLite，避免测试触碰远程 PG）
+    monkeypatch.setattr(tb, "_connect", _local_sqlite_connect)
+    monkeypatch.setattr(_db, "is_postgres", lambda: True)
+    monkeypatch.setattr(_db, "advisory_lock", _fake_advisory_lock)
+    monkeypatch.setattr(_db, "get_node_id", lambda: "WIN-OFFICE")
+
+    wb_calls: list[str] = []
+    monkeypatch.setattr(tb, "_perform_writeback", lambda url, run_id=None: wb_calls.append(url) or {"written": 1, "message": "ok"})
+    monkeypatch.setattr(tb, "_auto_wb_paused_auth", False)
+
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+
+    try:
+        with tb._connect() as conn:
+            # 设 PC1@WIN-OFFICE 为唯一回写主节点
+            tb._set_writeback_master_node(conn, "PC1@WIN-OFFICE")
+            # 插入一条 PC2 跑完待回写的任务 + 一条 PC1 正在运行的批次
+            conn.execute("INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, auto_writeback, status, worker_id) VALUES ('r-pc2', ?, 0, 1, 'done', 'PC2@WIN-OFFICE')", (sheet_url,))
+            conn.execute("INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, writeback_status) VALUES ('t-pc2', 'r-pc2', ?, 'C1', 'douyin', 21, 'success', 'pending_account')", (sheet_url,))
+            conn.execute("INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, auto_writeback, status, worker_id) VALUES ('r-pc1-run', ?, 0, 1, 'running', 'PC1@WIN-OFFICE')", (sheet_url,))
+            conn.commit()
+
+            # PC2 不是主节点 -> _is_this_node_writeback_master=False；且 PC1 运行中不阻塞 PC2 并行
+            _db.set_workspace_user("PC2")
+            is_m2, wid2, master2 = tb._is_this_node_writeback_master(conn)
+            assert is_m2 is False and wid2 == "PC2@WIN-OFFICE" and master2 == "PC1@WIN-OFFICE"
+            assert tb._find_active_local_run(conn) is None
+
+        # 在 PC2 上执行自动回写巡检 -> 必须跳过不触发回写
+        _db.set_workspace_user("PC2")
+        tb._auto_writeback_tick()
+        assert wb_calls == []
+
+        # 切到 PC1（回写主节点）-> 检测到本机运行中批次，且自动回写巡检会替 PC2 回写腾讯文档
+        _db.set_workspace_user("PC1")
+        with tb._connect() as conn:
+            is_m1, wid1, _ = tb._is_this_node_writeback_master(conn)
+            assert is_m1 is True and wid1 == "PC1@WIN-OFFICE"
+            assert tb._find_active_local_run(conn)["id"] == "r-pc1-run"
+        tb._auto_writeback_tick()
+        assert wb_calls == [sheet_url]
+    finally:
+        _db.clear_workspace_user()
+
+
+def test_only_unpublished_rows_default_and_filtering(tmp_path, monkeypatch):
+    """验证「仅发布完全未发布行」默认开启，跳过全部已发与部分已发旧行，且保留指定了销售但未发布的新行。"""
+    db_file = tmp_path / "test_unpub.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE user_info (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type INTEGER NOT NULL,
+                filePath TEXT NOT NULL,
+                userName TEXT NOT NULL,
+                status INTEGER DEFAULT 0,
+                avatar TEXT DEFAULT ''
+            );
+            CREATE TABLE account_owners (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                owner_type TEXT NOT NULL DEFAULT 'personal',
+                remark TEXT DEFAULT '',
+                color TEXT DEFAULT '#6366f1',
+                sort_order INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE account_owner_bindings (
+                account_id INTEGER PRIMARY KEY,
+                owner_id INTEGER NOT NULL,
+                bound_at TEXT DEFAULT ''
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO account_owners (id, name, owner_type, sort_order) VALUES (1, '张晓宁', 'personal', 1)"
+        )
+        conn.executemany(
+            "INSERT INTO user_info (id, type, filePath, userName, status) VALUES (?, ?, ?, ?, 1)",
+            [
+                (101, 3, "dy.json", "张晓宁抖音"),
+                (102, 14, "zh.json", "张晓宁知乎"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO account_owner_bindings (account_id, owner_id) VALUES (?, 1)",
+            [(101,), (102,)],
+        )
+        conn.commit()
+
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    img = [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}]
+
+    # 本地数据库里已有 ROW_DB_PARTIAL 的抖音正式成功记录（知乎未发）
+    with tb._connect() as conn:
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('r-old', ?, 0, 'done')",
+            (sheet_url,),
+        )
+        conn.execute(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, platform, account_id, account_name, account_file, status)
+            VALUES ('t-old', 'r-old', ?, 'ROW_DB_PARTIAL', 'douyin', 101, '张晓宁抖音', 'dy.json', 'success')
+            """,
+            (sheet_url,),
+        )
+        conn.commit()
+
+    rows = [
+        # 1) 表格里全部平台已发布 -> 跳过
+        {
+            "code": "ROW_ALL_DONE",
+            "title": "全发",
+            "content": "正文1",
+            "topics_raw": "#拍摄",
+            "content_category": "软广",
+            "sales_owner": "张晓宁",
+            "images": img,
+            "sheet_published": {"douyin": {"url": "https://dy/1"}, "zhihu": {"url": "https://zh/1"}},
+        },
+        # 2) 表格里部分平台已发布（仅发了抖音，缺知乎）-> 开启 only_unpublished_rows 时跳过
+        {
+            "code": "ROW_SHEET_PARTIAL",
+            "title": "表部分发",
+            "content": "正文2",
+            "topics_raw": "#拍摄",
+            "content_category": "软广",
+            "sales_owner": "张晓宁",
+            "images": img,
+            "sheet_published": {"douyin": {"url": "https://dy/2"}, "zhihu": {"url": ""}},
+        },
+        # 3) 数据库里部分已发布（仅发了抖音，缺知乎）-> 开启 only_unpublished_rows 时跳过
+        {
+            "code": "ROW_DB_PARTIAL",
+            "title": "库部分发",
+            "content": "正文3",
+            "topics_raw": "#拍摄",
+            "content_category": "软广",
+            "sales_owner": "张晓宁",
+            "images": img,
+            "sheet_published": {},
+        },
+        # 4) 仅填了对接销售但完全未发布 -> 必须保留并发送全部选中平台
+        {
+            "code": "ROW_FRESH_DESIGNATED",
+            "title": "全新指定",
+            "content": "正文4",
+            "topics_raw": "#拍摄",
+            "content_category": "软广",
+            "sales_owner": "张晓宁",
+            "images": img,
+            "sheet_published": {},
+        },
+        # 5) 完全未发布且未填销售 -> 必须保留并按 FIFO 分配
+        {
+            "code": "ROW_FRESH_UNASSIGNED",
+            "title": "全新未分配",
+            "content": "正文5",
+            "topics_raw": "#拍摄",
+            "content_category": "软广",
+            "sales_owner": "",
+            "images": img,
+            "sheet_published": {},
+        },
+    ]
+
+    # 1) 默认配置检查
+    ap_cfg = tb._default_autopilot_config(sheet_url)
+    assert ap_cfg["only_unpublished_rows"] is True
+
+    with tb._connect() as conn:
+        # 2) 自动 FIFO 开启 only_unpublished_rows=True -> 仅发布两条全新行
+        plan_fifo = tb._build_plan_items(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            selected_platforms=["douyin", "zhihu"],
+            selected_account_ids=[],
+            skip_published=True,
+            dispatch_mode="auto_fifo",
+            only_unpublished_rows=True,
+        )
+        codes_fifo = [it["row_code"] for it in plan_fifo["items"]]
+        assert set(codes_fifo) == {"ROW_FRESH_DESIGNATED", "ROW_FRESH_UNASSIGNED"}
+        assert len(codes_fifo) == 4  # 2 行 × 2 平台
+
+        # 3) 手动模式开启 only_unpublished_rows=True -> 同样跳过部分已发旧行
+        plan_manual = tb._build_plan_items(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            selected_platforms=["douyin", "zhihu"],
+            selected_account_ids=[101, 102],
+            skip_published=True,
+            dispatch_mode="manual",
+            only_unpublished_rows=True,
+        )
+        assert {it["row_code"] for it in plan_manual["items"]} == {
+            "ROW_FRESH_DESIGNATED",
+            "ROW_FRESH_UNASSIGNED",
+        }
+
+        # 4) 自动托管默认 only_unpublished_rows=True -> 第一轮应跳过部分已发的 ROW_SHEET_PARTIAL / ROW_DB_PARTIAL，直接选全新行
+        picked = tb._pick_next_autopilot_round(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            cfg={**ap_cfg, "platforms": ["douyin", "zhihu"], "quota_mode": "fixed", "daily_limit": 5},
+            today_str="2026-12-29",
+        )
+        assert picked["found"] is True
+        assert picked["row_code"] == "ROW_FRESH_DESIGNATED"
+
+        # 5) 关闭 only_unpublished_rows=False -> 恢复优先补发旧行 ROW_SHEET_PARTIAL 的知乎
+        picked_backfill = tb._pick_next_autopilot_round(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            cfg={
+                **ap_cfg,
+                "platforms": ["douyin", "zhihu"],
+                "quota_mode": "fixed",
+                "daily_limit": 5,
+                "only_unpublished_rows": False,
+            },
+            today_str="2026-12-29",
+        )
+        assert picked_backfill["found"] is True
+        assert picked_backfill["row_code"] == "ROW_SHEET_PARTIAL"
+        assert [it["platform"] for it in picked_backfill["items"]] == ["zhihu"]
+
+
+
+
+
 
 
 

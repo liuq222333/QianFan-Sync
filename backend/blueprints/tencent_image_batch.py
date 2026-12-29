@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import re
 import sqlite3
@@ -60,11 +61,14 @@ SETTING_FIFO_ENTERPRISE_KEY = "tencent_batch_fifo_enterprise"
 SETTING_AUTOPILOT_CFG_KEY = "tencent_batch_autopilot_config"
 SETTING_XHS_BLOCK_KEYWORDS_KEY = "tencent_batch_xhs_block_keywords"
 SETTING_OWNER_LAST_XHS_BUCKET_KEY = "tencent_batch_owner_last_xhs_bucket"
+SETTING_WRITEBACK_MASTER_KEY = "tencent_writeback_master_node"
 DEFAULT_SHEET_URL = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
 _DRY_RUN_SENTINEL = "演练模式未实际发布"
 _AUTO_WRITEBACK_POLL_SECONDS = 90
 _AUTOPILOT_MAX_FAILS_PER_DAY = 2
 _RAMP_DAYS_PER_WEEK = 6
+_ROW_CLAIM_LEASE_MINUTES = 30
+_SHEET_CACHE_TTL_SECONDS = 180
 _TIME_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 # 当前项目支持图文/文章发布的全部 11 个平台
@@ -197,6 +201,7 @@ _autopilot_thread_started = False
 _autopilot_state: dict[str, Any] = {
     "running": False,
     "phase": "stopped",
+    "workspace_user": "",
     "next_run_at": "",
     "between_owners_ready_at": "",
     "force_next_now": False,
@@ -206,6 +211,37 @@ _autopilot_state: dict[str, Any] = {
     "last_finished_at": "",
     "message": "已停止（点击「开启连续自动托管」后启动）",
 }
+
+
+def _get_scope_key(ws_user: str | None = None) -> str:
+    """返回当前设备/工作区的隔离键（用于时间槽、FIFO 队列、托管配置隔离）：
+    - 显式处于工作区上下文时优先取 workspace_user（即使多台电脑主机名相同也不会冲突）
+    - PG17 后台线程若未设置线程上下文，回退到本机保存的 workspace_user 或 node_id
+    - SQLite 单机无工作区时返回空串，100% 兼容存量单机数据
+    """
+    u = (ws_user if ws_user is not None else _db.get_workspace_user()).strip()
+    if u:
+        return u
+    if _db.is_postgres():
+        saved = _db.get_saved_workspace_user()
+        return saved or _db.get_node_id()
+    return ""
+
+
+def _get_worker_id(ws_user: str | None = None) -> str:
+    """返回全局唯一执行节点标识（如 'PC1@OFFICE-WIN10'），用于多机并行任务归属与回写主节点识别。"""
+    node = _db.get_node_id()
+    u = (ws_user if ws_user is not None else _db.get_workspace_user()).strip()
+    if not u and _db.is_postgres():
+        u = _db.get_saved_workspace_user()
+    if u:
+        return f"{u}@{node}"
+    return node if _db.is_postgres() else ""
+
+
+def _scoped_setting_key(base_key: str, ws_user: str | None = None) -> str:
+    scope = _get_scope_key(ws_user)
+    return f"{base_key}::{scope}" if scope else base_key
 
 
 def _connect():
@@ -308,6 +344,7 @@ def ensure_tables() -> None:
             CREATE TABLE IF NOT EXISTS tencent_autopilot_daily_slots (
                 id TEXT PRIMARY KEY,
                 day TEXT NOT NULL,
+                worker_id TEXT NOT NULL DEFAULT '',
                 slot_index INTEGER NOT NULL DEFAULT 0,
                 scheduled_at TEXT NOT NULL,
                 window_type TEXT NOT NULL DEFAULT 'primary',
@@ -322,7 +359,36 @@ def ensure_tables() -> None:
             """
         )
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tads_day ON tencent_autopilot_daily_slots(day, scheduled_at)"
+            """
+            CREATE TABLE IF NOT EXISTS tencent_row_claims (
+                sheet_url TEXT NOT NULL,
+                row_code TEXT NOT NULL,
+                owner_id INTEGER,
+                owner_name TEXT DEFAULT '',
+                worker_id TEXT NOT NULL DEFAULT '',
+                workspace_user TEXT NOT NULL DEFAULT '',
+                run_id TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'claimed',
+                claimed_at TEXT DEFAULT '',
+                lease_expires_at TEXT DEFAULT '',
+                PRIMARY KEY (sheet_url, row_code)
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trc_sheet_status ON tencent_row_claims(sheet_url, status)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tencent_sheet_cache (
+                sheet_url TEXT PRIMARY KEY,
+                sheet_meta_json TEXT NOT NULL DEFAULT '{}',
+                rows_json TEXT NOT NULL DEFAULT '[]',
+                skipped_empty INTEGER NOT NULL DEFAULT 0,
+                fetched_at TEXT NOT NULL DEFAULT '',
+                fetched_by TEXT NOT NULL DEFAULT ''
+            )
+            """
         )
         # 存量库平滑迁移
         for tbl, col_name, col_def in (
@@ -334,24 +400,34 @@ def ensure_tables() -> None:
             ("tencent_batch_tasks", "owner_type", "TEXT DEFAULT ''"),
             ("tencent_batch_tasks", "content_category", "TEXT DEFAULT ''"),
             ("tencent_batch_tasks", "assign_source", "TEXT DEFAULT ''"),
+            ("tencent_autopilot_daily_slots", "worker_id", "TEXT NOT NULL DEFAULT ''"),
         ):
             _db.add_column_if_missing(conn, tbl, col_name, col_def)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tads_day ON tencent_autopilot_daily_slots(day, scheduled_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tads_day_worker ON tencent_autopilot_daily_slots(day, worker_id, scheduled_at)"
+        )
         conn.commit()
 
 
 def _recover_interrupted_runs() -> None:
-    """服务重启后将中断的 queued/running 批次标记为 failed，防止锁死新批次。"""
+    """服务重启后将本机中断的 queued/running 批次标记为 failed，并释放其行认领锁，防止锁死新批次。"""
     now = datetime.now().isoformat()
     with _connect() as conn:
         if getattr(conn, "is_postgres", False):
             node_id = _db.get_node_id()
+            worker_id = _get_worker_id()
+            candidates = sorted({x for x in (node_id, worker_id) if x})
+            ph_w = ",".join("?" * len(candidates))
             run_ids = [
                 r["id"]
                 for r in conn.execute(
-                    "SELECT id FROM tencent_batch_runs"
-                    " WHERE status IN ('queued', 'running')"
-                    " AND (COALESCE(worker_id, '') = '' OR worker_id = ?)",
-                    (node_id,),
+                    f"SELECT id FROM tencent_batch_runs"
+                    f" WHERE status IN ('queued', 'running')"
+                    f" AND (COALESCE(worker_id, '') = '' OR worker_id IN ({ph_w}))",
+                    candidates,
                 ).fetchall()
             ]
             if run_ids:
@@ -372,6 +448,10 @@ def _recover_interrupted_runs() -> None:
                     f"UPDATE tencent_autopilot_daily_slots"
                     f" SET status = 'skipped', note = '服务重启导致任务中断'"
                     f" WHERE status = 'running' AND run_id IN ({ph})",
+                    run_ids,
+                )
+                conn.execute(
+                    f"DELETE FROM tencent_row_claims WHERE status = 'claimed' AND run_id IN ({ph})",
                     run_ids,
                 )
         else:
@@ -398,6 +478,7 @@ def _recover_interrupted_runs() -> None:
                 WHERE status = 'running'
                 """
             )
+            conn.execute("DELETE FROM tencent_row_claims WHERE status = 'claimed'")
         conn.commit()
 
 
@@ -464,6 +545,347 @@ def _write_setting_json(conn: sqlite3.Connection, key: str, value: Any) -> None:
     )
 
 
+def _read_scoped_setting_json(conn, base_key: str, default: Any) -> Any:
+    """按当前设备/工作区读取隔离配置，若未配置则兼容回退读取旧全局键。"""
+    skey = _scoped_setting_key(base_key)
+    val = _read_setting_json(conn, skey, None)
+    if val is not None:
+        return val
+    if skey != base_key:
+        fallback = _read_setting_json(conn, base_key, None)
+        if fallback is not None:
+            return fallback
+    return default
+
+
+def _write_scoped_setting_json(conn, base_key: str, value: Any) -> None:
+    _write_setting_json(conn, _scoped_setting_key(base_key), value)
+
+
+# ---------------------------------------------------------------------------
+# 多设备 PG17 协作：行级原子认领锁 + 共享表格缓存 + 单点回写主节点
+# ---------------------------------------------------------------------------
+
+def _get_writeback_master_node(conn) -> str:
+    try:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (SETTING_WRITEBACK_MASTER_KEY,)
+        ).fetchone()
+    except _db.OperationalError:
+        return ""
+    return (row["value"] or "").strip() if row else ""
+
+
+def _set_writeback_master_node(conn, worker_id: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (SETTING_WRITEBACK_MASTER_KEY, (worker_id or "").strip(), datetime.now().isoformat()),
+    )
+
+
+def _is_this_node_writeback_master(conn, ws_user: str | None = None) -> tuple[bool, str, str]:
+    """判断本机是否为负责腾讯文档回写的主节点，返回 (is_master, current_worker_id, configured_master_id)。
+
+    - SQLite 单机模式：始终返回 True（本机即主节点）
+    - PG17 多机模式：仅在 settings 中登记的唯一主节点执行后台自动回写（也可由环境变量 SAU_TENCENT_WRITEBACK=1 自动登记）
+    """
+    if not getattr(conn, "is_postgres", False) and not _db.is_postgres():
+        return True, _get_worker_id(ws_user), ""
+    cur_wid = _get_worker_id(ws_user) or _db.get_node_id()
+    master = _get_writeback_master_node(conn)
+    if not master:
+        env_flag = (os.environ.get("SAU_TENCENT_WRITEBACK") or "").strip().lower()
+        if env_flag in ("1", "true", "yes", "on"):
+            _set_writeback_master_node(conn, cur_wid)
+            conn.commit()
+            master = cur_wid
+    return bool(master and master == cur_wid), cur_wid, master
+
+
+def _find_active_local_run(conn) -> Any:
+    """检查当前电脑（而非其他电脑）是否已有正在执行或排队的批量图文批次。"""
+    if getattr(conn, "is_postgres", False) or _db.is_postgres():
+        cur_wid = _get_worker_id()
+        node_id = _db.get_node_id()
+        candidates = sorted({x for x in (cur_wid, node_id) if x})
+        if candidates:
+            ph = ",".join("?" * len(candidates))
+            return conn.execute(
+                f"SELECT id, status FROM tencent_batch_runs"
+                f" WHERE status IN ('queued', 'running') AND worker_id IN ({ph})"
+                f" ORDER BY created_at DESC LIMIT 1",
+                candidates,
+            ).fetchone()
+    return conn.execute(
+        "SELECT id, status FROM tencent_batch_runs WHERE status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()
+
+
+def _load_active_row_claims(
+    conn,
+    sheet_url: str,
+    now_dt: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """加载该表格当前有效的行级认领记录（自动忽略租约已过期的僵尸 claimed）。"""
+    if not _db.table_exists(conn, "tencent_row_claims"):
+        return {}
+    now_iso = (now_dt or datetime.now()).isoformat(timespec="seconds")
+    rows = conn.execute(
+        """
+        SELECT row_code, owner_id, owner_name, worker_id, workspace_user,
+               run_id, status, claimed_at, lease_expires_at
+        FROM tencent_row_claims
+        WHERE sheet_url = ?
+        """,
+        (sheet_url,),
+    ).fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        item = dict(r)
+        if item["status"] == "claimed":
+            exp = (item.get("lease_expires_at") or "").strip()
+            if exp and exp <= now_iso:
+                continue
+        out[item["row_code"]] = item
+    return out
+
+
+def _is_row_blocked_by_claim(
+    claim: dict[str, Any] | None,
+    own_owner_names: set[str] | None = None,
+    candidate_owner_name: str = "",
+) -> tuple[bool, str]:
+    """判断某行文案是否被其他电脑/归属人占用：
+    - 处于活跃 claimed（发帖进行中）：所有其他电脑都跳过
+    - 处于 done（已有正式发布归属）：仅允许原归属人补发缺漏平台，其他归属人/电脑跳过
+    """
+    if not claim:
+        return False, ""
+    st = claim.get("status") or ""
+    holder = claim.get("owner_name") or claim.get("worker_id") or "其他设备"
+    if st == "claimed":
+        return True, f"正由 {claim.get('worker_id') or holder}（{holder}）发布中"
+    if st == "done":
+        c_owner = (claim.get("owner_name") or "").strip()
+        if not c_owner:
+            return False, ""
+        if candidate_owner_name:
+            if c_owner != candidate_owner_name:
+                return True, f"已由「{c_owner}」认领发布"
+            return False, ""
+        if own_owner_names is not None and c_owner not in own_owner_names:
+            return True, f"已由「{c_owner}」（其他电脑）认领发布"
+    return False, ""
+
+
+def _claim_row_atomic(
+    conn,
+    sheet_url: str,
+    row_code: str,
+    owner_id: int | None,
+    owner_name: str,
+    worker_id: str,
+    workspace_user: str,
+    run_id: str,
+    now_dt: datetime | None = None,
+) -> bool:
+    """在当前事务中原子抢占 (sheet_url, row_code)，防止多台电脑同时领到同一行文案。"""
+    now = now_dt or datetime.now()
+    now_iso = now.isoformat(timespec="seconds")
+    lease_iso = (now + timedelta(minutes=_ROW_CLAIM_LEASE_MINUTES)).isoformat(timespec="seconds")
+
+    existing = conn.execute(
+        """
+        SELECT owner_name, worker_id, status, lease_expires_at
+        FROM tencent_row_claims
+        WHERE sheet_url = ? AND row_code = ?
+        """,
+        (sheet_url, row_code),
+    ).fetchone()
+    if existing:
+        st = existing["status"]
+        exp = (existing["lease_expires_at"] or "").strip()
+        if st == "claimed" and (not exp or exp > now_iso) and existing["worker_id"] != worker_id:
+            return False
+        if st == "done" and (existing["owner_name"] or "").strip() and existing["owner_name"].strip() != (owner_name or "").strip():
+            return False
+
+    conn.execute(
+        """
+        INSERT INTO tencent_row_claims
+            (sheet_url, row_code, owner_id, owner_name, worker_id, workspace_user,
+             run_id, status, claimed_at, lease_expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?)
+        ON CONFLICT(sheet_url, row_code) DO UPDATE SET
+            owner_id = excluded.owner_id,
+            owner_name = excluded.owner_name,
+            worker_id = excluded.worker_id,
+            workspace_user = excluded.workspace_user,
+            run_id = excluded.run_id,
+            status = 'claimed',
+            claimed_at = excluded.claimed_at,
+            lease_expires_at = excluded.lease_expires_at
+        """,
+        (
+            sheet_url,
+            row_code,
+            owner_id,
+            owner_name or "",
+            worker_id or "",
+            workspace_user or "",
+            run_id,
+            now_iso,
+            lease_iso,
+        ),
+    )
+    return True
+
+
+def _finalize_run_claims(conn, run_id: str, dry_run: bool) -> None:
+    """批次结束或取消后更新行认领状态：有成功任务则标记 done，全失败/演练则释放认领。"""
+    if not _db.table_exists(conn, "tencent_row_claims"):
+        return
+    if dry_run:
+        conn.execute("DELETE FROM tencent_row_claims WHERE run_id = ?", (run_id,))
+        return
+    succ_codes = {
+        r["row_code"]
+        for r in conn.execute(
+            "SELECT DISTINCT row_code FROM tencent_batch_tasks WHERE run_id = ? AND status = 'success'",
+            (run_id,),
+        ).fetchall()
+    }
+    claimed_rows = conn.execute(
+        "SELECT sheet_url, row_code FROM tencent_row_claims WHERE run_id = ?",
+        (run_id,),
+    ).fetchall()
+    for cr in claimed_rows:
+        if cr["row_code"] in succ_codes:
+            conn.execute(
+                """
+                UPDATE tencent_row_claims
+                SET status = 'done', lease_expires_at = ''
+                WHERE sheet_url = ? AND row_code = ? AND run_id = ?
+                """,
+                (cr["sheet_url"], cr["row_code"], run_id),
+            )
+        else:
+            conn.execute(
+                """
+                DELETE FROM tencent_row_claims
+                WHERE sheet_url = ? AND row_code = ? AND run_id = ? AND status = 'claimed'
+                """,
+                (cr["sheet_url"], cr["row_code"], run_id),
+            )
+
+
+def _reapply_xhs_classification(
+    parsed: dict[str, Any],
+    xhs_keywords: list[str],
+) -> dict[str, Any]:
+    """用最新小红书外站屏蔽词对缓存行快速重算分类与双池汇总（纯内存，无网络请求）。"""
+    kw_list = normalize_xhs_keywords(xhs_keywords)
+    summary = {
+        "total_ok": 0,
+        "total_blocked": 0,
+        "personal_ok": 0,
+        "personal_blocked": 0,
+        "enterprise_ok": 0,
+        "enterprise_blocked": 0,
+        "unknown_ok": 0,
+        "unknown_blocked": 0,
+    }
+    rows = parsed.get("rows") or []
+    for row in rows:
+        allowed, matched = evaluate_xhs_eligibility(
+            title=row.get("title") or "",
+            content=row.get("content") or "",
+            topics_raw=row.get("topics_raw") or "",
+            keywords=kw_list,
+        )
+        bucket = "ok" if allowed else "blocked"
+        cat = str(row.get("content_category") or "")
+        cat_bucket = "personal" if "软广" in cat else ("enterprise" if "硬广" in cat else "unknown")
+        row["xhs_allowed"] = allowed
+        row["xhs_block_keywords"] = matched
+        row["xhs_bucket"] = bucket
+        summary[f"total_{bucket}"] += 1
+        summary[f"{cat_bucket}_{bucket}"] += 1
+    parsed["xhs_pool_summary"] = summary
+    parsed["xhs_block_keywords"] = kw_list
+    return parsed
+
+
+def _load_sheet_rows_cached(
+    conn,
+    clean_url: str,
+    xhs_keywords: list[str],
+    force_refresh: bool = False,
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
+    """优先读取 PG17 共享腾讯文档缓存（3 分钟 TTL），减少多台电脑重复拉取腾讯文档；
+    过期或强制刷新时拉取最新表格并回写共享缓存供所有电脑复用。
+    """
+    now = now_dt or datetime.now()
+    if not force_refresh and _db.table_exists(conn, "tencent_sheet_cache"):
+        cached = conn.execute(
+            """
+            SELECT sheet_meta_json, rows_json, skipped_empty, fetched_at
+            FROM tencent_sheet_cache
+            WHERE sheet_url = ?
+            """,
+            (clean_url,),
+        ).fetchone()
+        if cached and cached["fetched_at"]:
+            try:
+                fetched_dt = datetime.fromisoformat(cached["fetched_at"])
+                age = (now - fetched_dt).total_seconds()
+                if 0 <= age <= _SHEET_CACHE_TTL_SECONDS:
+                    parsed = {
+                        "sheet": json.loads(cached["sheet_meta_json"] or "{}"),
+                        "rows": json.loads(cached["rows_json"] or "[]"),
+                        "skipped_empty": int(cached["skipped_empty"] or 0),
+                        "from_cache": True,
+                        "cache_fetched_at": cached["fetched_at"],
+                    }
+                    return _reapply_xhs_classification(parsed, xhs_keywords)
+            except Exception:
+                pass
+
+    snap = load_sheet_snapshot(clean_url)
+    parsed = parse_content_rows(snap, xhs_block_keywords=xhs_keywords)
+    if _db.table_exists(conn, "tencent_sheet_cache"):
+        now_iso = now.isoformat(timespec="seconds")
+        conn.execute(
+            """
+            INSERT INTO tencent_sheet_cache
+                (sheet_url, sheet_meta_json, rows_json, skipped_empty, fetched_at, fetched_by)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sheet_url) DO UPDATE SET
+                sheet_meta_json = excluded.sheet_meta_json,
+                rows_json = excluded.rows_json,
+                skipped_empty = excluded.skipped_empty,
+                fetched_at = excluded.fetched_at,
+                fetched_by = excluded.fetched_by
+            """,
+            (
+                clean_url,
+                json.dumps(parsed["sheet"], ensure_ascii=False),
+                json.dumps(parsed["rows"], ensure_ascii=False),
+                int(parsed.get("skipped_empty") or 0),
+                now_iso,
+                _get_worker_id() or _db.get_node_id(),
+            ),
+        )
+        conn.commit()
+    parsed["from_cache"] = False
+    return parsed
+
+
 def _resolve_category_owner_type(content_category: str) -> str | None:
     """内容分类 → 归属人属性：软广→personal，硬广→enterprise。"""
     cat = (content_category or "").strip()
@@ -498,8 +920,8 @@ def _load_fifo_queues(
                 aligned.append(oid)
         return aligned
 
-    saved_p = _read_setting_json(conn, SETTING_FIFO_PERSONAL_KEY, [])
-    saved_e = _read_setting_json(conn, SETTING_FIFO_ENTERPRISE_KEY, [])
+    saved_p = _read_scoped_setting_json(conn, SETTING_FIFO_PERSONAL_KEY, [])
+    saved_e = _read_scoped_setting_json(conn, SETTING_FIFO_ENTERPRISE_KEY, [])
     return {
         "personal": _align(saved_p, personal_ids),
         "enterprise": _align(saved_e, enterprise_ids),
@@ -507,8 +929,8 @@ def _load_fifo_queues(
 
 
 def _save_fifo_queues(conn: sqlite3.Connection, queues: dict[str, list[int]]) -> None:
-    _write_setting_json(conn, SETTING_FIFO_PERSONAL_KEY, queues.get("personal") or [])
-    _write_setting_json(conn, SETTING_FIFO_ENTERPRISE_KEY, queues.get("enterprise") or [])
+    _write_scoped_setting_json(conn, SETTING_FIFO_PERSONAL_KEY, queues.get("personal") or [])
+    _write_scoped_setting_json(conn, SETTING_FIFO_ENTERPRISE_KEY, queues.get("enterprise") or [])
 
 
 def _get_xhs_block_keywords(conn: sqlite3.Connection) -> list[str]:
@@ -531,7 +953,7 @@ def _save_xhs_block_keywords(
 
 def _load_owner_last_xhs_bucket(conn: sqlite3.Connection) -> dict[int, str]:
     """读取各归属人上一轮领取的内容桶（'ok' | 'blocked'），用于跨批次双池轮转。"""
-    raw = _read_setting_json(conn, SETTING_OWNER_LAST_XHS_BUCKET_KEY, {})
+    raw = _read_scoped_setting_json(conn, SETTING_OWNER_LAST_XHS_BUCKET_KEY, {})
     out: dict[int, str] = {}
     if isinstance(raw, dict):
         for k, v in raw.items():
@@ -548,7 +970,7 @@ def _save_owner_last_xhs_bucket(
     conn: sqlite3.Connection, mapping: dict[int, str]
 ) -> None:
     clean = {str(int(k)): v for k, v in (mapping or {}).items() if v in ("ok", "blocked")}
-    _write_setting_json(conn, SETTING_OWNER_LAST_XHS_BUCKET_KEY, clean)
+    _write_scoped_setting_json(conn, SETTING_OWNER_LAST_XHS_BUCKET_KEY, clean)
 
 
 def _choose_preferred_xhs_bucket(
@@ -1297,44 +1719,51 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
 
 
 def _auto_writeback_tick() -> None:
-    """单次自动补写巡检：将已抓到新链接或尚未完成首轮回写的正式任务补写进腾讯文档。"""
+    """单次自动补写巡检：仅在指定的回写主节点上运行，将全部电脑成功发布的任务统一补写进腾讯文档。"""
     global _auto_wb_paused_auth, _auto_wb_last_msg
     if _auto_wb_paused_auth:
         return
     with _connect() as conn:
-        _sync_publish_urls_from_details(conn)
-        # 找出需要立刻回写的 sheet_url：
-        # 1) writeback_status='pending_account'（首次账号/日期/销售还没写）
-        # 2) writeback_status='pending_url' 且 publish_url 已由 work_stats_sync 抓回
-        pending_sheets = [
-            r["sheet_url"]
-            for r in conn.execute(
-                """
-                SELECT DISTINCT t.sheet_url
-                FROM tencent_batch_tasks t
-                JOIN tencent_batch_runs r ON r.id = t.run_id
-                WHERE r.dry_run = 0
-                  AND r.auto_writeback = 1
-                  AND t.status = 'success'
-                  AND (
-                      t.writeback_status = 'pending_account'
-                      OR (t.writeback_status = 'pending_url' AND COALESCE(t.publish_url, '') != '')
-                  )
-                """
-            ).fetchall()
-        ]
-    for sheet_url in pending_sheets:
-        try:
-            res = _perform_writeback(sheet_url)
-            logger.info("[tencent_batch] 后台自动补写完成 sheet=%s res=%s", sheet_url, res.get("message"))
-        except TencentSheetError as exc:
-            logger.warning("[tencent_batch] 后台自动补写中止: %s", exc)
-            if "登录" in str(exc) or "TOK" in str(exc):
-                _auto_wb_paused_auth = True
-                _auto_wb_last_msg = str(exc)
-                break
-        except Exception as exc:
-            logger.warning("[tencent_batch] 后台自动补写异常: %s", exc)
+        is_master, _, _ = _is_this_node_writeback_master(conn)
+        if not is_master:
+            return
+    with _db.advisory_lock("tencent_writeback") as acquired:
+        if not acquired:
+            return
+        with _connect() as conn:
+            _sync_publish_urls_from_details(conn)
+            # 找出需要立刻回写的 sheet_url（覆盖全部电脑的正式成功任务）：
+            # 1) writeback_status='pending_account'（首次账号/日期/销售还没写）
+            # 2) writeback_status='pending_url' 且 publish_url 已由 work_stats_sync 抓回
+            pending_sheets = [
+                r["sheet_url"]
+                for r in conn.execute(
+                    """
+                    SELECT DISTINCT t.sheet_url
+                    FROM tencent_batch_tasks t
+                    JOIN tencent_batch_runs r ON r.id = t.run_id
+                    WHERE r.dry_run = 0
+                      AND r.auto_writeback = 1
+                      AND t.status = 'success'
+                      AND (
+                          t.writeback_status = 'pending_account'
+                          OR (t.writeback_status = 'pending_url' AND COALESCE(t.publish_url, '') != '')
+                      )
+                    """
+                ).fetchall()
+            ]
+        for sheet_url in pending_sheets:
+            try:
+                res = _perform_writeback(sheet_url)
+                logger.info("[tencent_batch] 后台自动补写完成 sheet=%s res=%s", sheet_url, res.get("message"))
+            except TencentSheetError as exc:
+                logger.warning("[tencent_batch] 后台自动补写中止: %s", exc)
+                if "登录" in str(exc) or "TOK" in str(exc):
+                    _auto_wb_paused_auth = True
+                    _auto_wb_last_msg = str(exc)
+                    break
+            except Exception as exc:
+                logger.warning("[tencent_batch] 后台自动补写异常: %s", exc)
 
 
 def _start_auto_writeback_daemon() -> None:
@@ -1455,6 +1884,7 @@ def _default_autopilot_config(sheet_url: str = "") -> dict[str, Any]:
         "html_layout": "interleave",
         "dry_run": False,
         "auto_writeback": True,
+        "only_unpublished_rows": True,
     }
 
 
@@ -1514,18 +1944,19 @@ def _normalize_autopilot_config(raw: dict[str, Any] | None, fallback_url: str = 
         "html_layout": html_layout,
         "dry_run": bool(raw.get("dry_run", False)),
         "auto_writeback": bool(raw.get("auto_writeback", True)),
+        "only_unpublished_rows": bool(raw.get("only_unpublished_rows", True)),
     }
 
 
 def _load_autopilot_config(conn: sqlite3.Connection) -> dict[str, Any]:
     fallback_url = _get_saved_sheet_url(conn)
-    saved = _read_setting_json(conn, SETTING_AUTOPILOT_CFG_KEY, None)
+    saved = _read_scoped_setting_json(conn, SETTING_AUTOPILOT_CFG_KEY, None)
     return _normalize_autopilot_config(saved, fallback_url=fallback_url)
 
 
 def _save_autopilot_config(conn: sqlite3.Connection, cfg: dict[str, Any]) -> dict[str, Any]:
     norm = _normalize_autopilot_config(cfg, fallback_url=_get_saved_sheet_url(conn))
-    _write_setting_json(conn, SETTING_AUTOPILOT_CFG_KEY, norm)
+    _write_scoped_setting_json(conn, SETTING_AUTOPILOT_CFG_KEY, norm)
     return norm
 
 
@@ -1980,16 +2411,17 @@ def _compute_owner_remaining_rounds(
     return rounds_list
 
 
-def _load_today_slots(conn: sqlite3.Connection, today_str: str) -> list[dict[str, Any]]:
+def _load_today_slots(conn: sqlite3.Connection, today_str: str, scope_key: str | None = None) -> list[dict[str, Any]]:
+    wkey = _get_scope_key() if scope_key is None else scope_key
     rows = conn.execute(
         """
-        SELECT id, day, slot_index, scheduled_at, window_type, status,
+        SELECT id, day, worker_id, slot_index, scheduled_at, window_type, status,
                run_id, row_code, owner_name, note, created_at, executed_at
         FROM tencent_autopilot_daily_slots
-        WHERE day = ?
+        WHERE day = ? AND worker_id = ?
         ORDER BY scheduled_at ASC, slot_index ASC
         """,
-        (today_str,),
+        (today_str, wkey),
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -2001,11 +2433,13 @@ def _ensure_today_schedule(
     force_regenerate: bool = False,
     rebalance_stale: bool = False,
     rng: random.Random | None = None,
+    scope_key: str | None = None,
 ) -> dict[str, Any]:
-    """确保今日定时时间槽表已生成（或按需重排剩余未执行槽位），返回今日计划表视图。"""
+    """确保本机今日定时时间槽表已生成（按 worker_id 隔离，多台电脑各自独立排表）。"""
     now = now_dt or datetime.now()
     today_str = now.strftime("%Y-%m-%d")
-    existing = _load_today_slots(conn, today_str)
+    wkey = _get_scope_key() if scope_key is None else scope_key
+    existing = _load_today_slots(conn, today_str, scope_key=wkey)
 
     stale_pending = False
     if rebalance_stale and existing:
@@ -2033,12 +2467,12 @@ def _ensure_today_schedule(
         unscheduled_count = plan["unscheduled_count"]
 
         conn.execute(
-            "DELETE FROM tencent_autopilot_daily_slots WHERE day = ? AND status = 'pending'",
-            (today_str,),
+            "DELETE FROM tencent_autopilot_daily_slots WHERE day = ? AND worker_id = ? AND status = 'pending'",
+            (today_str, wkey),
         )
         max_idx_row = conn.execute(
-            "SELECT COALESCE(MAX(slot_index), 0) AS mx FROM tencent_autopilot_daily_slots WHERE day = ?",
-            (today_str,),
+            "SELECT COALESCE(MAX(slot_index), 0) AS mx FROM tencent_autopilot_daily_slots WHERE day = ? AND worker_id = ?",
+            (today_str, wkey),
         ).fetchone()
         base_idx = int(max_idx_row["mx"] or 0)
         now_iso = now.isoformat(timespec="seconds")
@@ -2046,12 +2480,13 @@ def _ensure_today_schedule(
             conn.execute(
                 """
                 INSERT INTO tencent_autopilot_daily_slots
-                    (id, day, slot_index, scheduled_at, window_type, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                    (id, day, worker_id, slot_index, scheduled_at, window_type, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
                 """,
                 (
                     str(uuid.uuid4()),
                     today_str,
+                    wkey,
                     base_idx + i,
                     sl["scheduled_at"],
                     sl["window_type"],
@@ -2059,7 +2494,7 @@ def _ensure_today_schedule(
                 ),
             )
         conn.commit()
-        existing = _load_today_slots(conn, today_str)
+        existing = _load_today_slots(conn, today_str, scope_key=wkey)
 
     summary = {
         "total": len(existing),
@@ -2198,18 +2633,28 @@ def _pick_next_autopilot_round(
     xhs_keywords = _get_xhs_block_keywords(conn)
     owner_last_bucket = _load_owner_last_xhs_bucket(conn)
 
-    # 本地正式发布已成功记录（用于仅补未发布平台）
+    # 全网正式发布已成功或正在执行中的记录（防多台电脑重复发布同一行同平台）
     done_code_plat: set[tuple[str, str]] = set()
+    published_any_codes: set[str] = set()
     for r in conn.execute(
         """
         SELECT t.row_code, t.platform
         FROM tencent_batch_tasks t
         JOIN tencent_batch_runs r ON r.id = t.run_id
-        WHERE t.sheet_url = ? AND t.status = 'success' AND r.dry_run = 0
+        WHERE t.sheet_url = ?
+          AND t.status IN ('pending', 'running', 'success')
+          AND r.dry_run = 0
         """,
         (sheet_url,),
     ).fetchall():
         done_code_plat.add((r["row_code"], r["platform"]))
+        published_any_codes.add(r["row_code"])
+
+    only_unpublished = bool(cfg.get("only_unpublished_rows", True))
+
+    # 多设备行级认领表：跳过已被其他电脑正在发或已归属其他电脑归属人的行
+    active_claims = _load_active_row_claims(conn, sheet_url, now_dt=eff_now)
+    own_owner_names = set(owner_by_name.keys())
 
     def _acc_limit(acc_id: int) -> int:
         info = quotas_by_acc.get(int(acc_id))
@@ -2330,6 +2775,15 @@ def _pick_next_autopilot_round(
         if not content and not img_urls:
             continue
 
+        # 若该行正由其他设备发布中，或已被其他电脑上的归属人认领完成，本机直接跳过
+        claim = active_claims.get(code)
+        claim_blocked, _ = _is_row_blocked_by_claim(claim, own_owner_names=own_owner_names)
+        if claim_blocked:
+            continue
+        # 若该行已归属本机某位特定归属人（用于补发缺漏平台），自动限定回该归属人避免串人
+        if not sales_owner and claim and claim.get("status") == "done" and (claim.get("owner_name") or "").strip():
+            sales_owner = claim["owner_name"].strip()
+
         xhs_allowed, xhs_matched = evaluate_xhs_eligibility(
             title=title,
             content=content,
@@ -2339,6 +2793,8 @@ def _pick_next_autopilot_round(
         xhs_bucket = "ok" if xhs_allowed else "blocked"
 
         sheet_pub = row.get("sheet_published") or {}
+        if only_unpublished and _row_has_any_published(code, sheet_pub, published_any_codes):
+            continue
         needed_platforms: list[str] = []
         for pkey in valid_platforms:
             if pkey == "xiaohongshu" and not xhs_allowed:
@@ -2483,42 +2939,48 @@ def _sample_between_owners_cooldown_sec(cfg: dict[str, Any], rng: random.Random 
 
 
 def _autopilot_loop() -> None:
-    """连续自动托管主循环：支持「主/备用时间段随机定时」与「固定间隔」，并严格执行三层间隔护栏。"""
+    """连续自动托管主循环：支持多设备 PG17 并行 + 共享表格缓存 + 原子行级认领 + 主/备用时间段随机定时。"""
     while True:
         with _autopilot_lock:
             is_running = bool(_autopilot_state["running"])
             next_at_str = _autopilot_state["next_run_at"]
             between_ready_str = _autopilot_state.get("between_owners_ready_at") or ""
             force_now = bool(_autopilot_state.get("force_next_now"))
+            ws_u = (_autopilot_state.get("workspace_user") or "").strip()
 
         if not is_running:
             _autopilot_wakeup.wait(timeout=30)
             _autopilot_wakeup.clear()
             continue
 
+        # 注入本机工作区上下文，确保在 PG17 多设备模式下只调度本机登录用户对应的归属人与账号
+        eff_ws = ws_u or _db.get_saved_workspace_user()
+        if eff_ws:
+            _db.set_workspace_user(eff_ws)
+
         now = datetime.now()
         today = now.strftime("%Y-%m-%d")
+        scope_key = _get_scope_key(eff_ws)
+        cur_worker_id = _get_worker_id(eff_ws)
 
-        # 1) 检查是否已有手动/自动批次在运行，避免并发冲突
+        # 1) 仅检查「本机」是否已有手动/自动批次在运行（不同电脑互不阻塞，真正多机并行）
         with _connect() as conn:
-            busy = conn.execute(
-                "SELECT id FROM tencent_batch_runs WHERE status IN ('queued', 'running') LIMIT 1"
-            ).fetchone()
+            busy = _find_active_local_run(conn)
             cfg = _load_autopilot_config(conn)
 
         if busy:
             with _autopilot_lock:
                 _autopilot_state["phase"] = "waiting_manual"
-                _autopilot_state["message"] = "检测到有其他批量任务正在执行，等待其完成后继续..."
+                _autopilot_state["message"] = "检测到本机有其他批量任务正在执行，等待其完成后继续..."
             _autopilot_wakeup.wait(timeout=10)
             _autopilot_wakeup.clear()
             continue
 
         active_slot: dict[str, Any] | None = None
         if cfg.get("schedule_mode", "time_windows") == "time_windows":
-            # 确保今日时间槽已生成（跨天会自动生成新一天计划）
+            # 确保本机今日时间槽已生成（按 worker_id 隔离，跨天自动生成新一天计划）
             with _connect() as conn:
-                sched = _ensure_today_schedule(conn, cfg, now_dt=now)
+                sched = _ensure_today_schedule(conn, cfg, now_dt=now, scope_key=scope_key)
                 pending_slots = [s for s in sched["slots"] if s["status"] == "pending"]
                 rem_rounds = _compute_owner_remaining_rounds(conn, cfg, today)
 
@@ -2532,9 +2994,8 @@ def _autopilot_loop() -> None:
                         if _autopilot_state["running"]:
                             _autopilot_state["phase"] = "quota_full"
                             _autopilot_state["next_run_at"] = nxt_iso
-                            _autopilot_state["message"] = "今日所有账号配额已发完，等待次日首个时间段自动重新规划"
+                            _autopilot_state["message"] = "本机今日所有账号配额已发完，等待次日首个时间段自动重新规划"
                 else:
-                    # 还有剩余配额但今日时间段已耗尽（或刚新增账号但当前仍在窗内）
                     in_win, _ = _is_time_in_allowed_windows(now, cfg)
                     has_more_today = bool(
                         _clip_windows_to_segments(cfg.get("time_windows") or [], today, now)
@@ -2542,7 +3003,7 @@ def _autopilot_loop() -> None:
                     )
                     if in_win or has_more_today:
                         with _connect() as conn:
-                            _ensure_today_schedule(conn, cfg, now_dt=now, force_regenerate=True)
+                            _ensure_today_schedule(conn, cfg, now_dt=now, force_regenerate=True, scope_key=scope_key)
                         continue
                     nxt_dt = _next_window_start_after(now, cfg)
                     nxt_iso = nxt_dt.isoformat(timespec="seconds") if nxt_dt else ""
@@ -2567,7 +3028,6 @@ def _autopilot_loop() -> None:
                     pass
 
             if not force_now:
-                # 若顺延后的触发时间已经超出今日全部允许时段，则将今日剩余槽位标记跳过并等待次日
                 in_win, _ = _is_time_in_allowed_windows(target_dt, cfg)
                 if not in_win and target_dt.strftime("%Y-%m-%d") == today:
                     rem_any = (
@@ -2580,9 +3040,9 @@ def _autopilot_loop() -> None:
                                 """
                                 UPDATE tencent_autopilot_daily_slots
                                 SET status = 'skipped', note = '已超出今日主/备用发送时间段，留待次日'
-                                WHERE day = ? AND status = 'pending'
+                                WHERE day = ? AND worker_id = ? AND status = 'pending'
                                 """,
-                                (today,),
+                                (today, scope_key),
                             )
                             conn.commit()
                         continue
@@ -2596,13 +3056,12 @@ def _autopilot_loop() -> None:
                             _autopilot_state["next_run_at"] = target_dt.isoformat(timespec="seconds")
                             _autopilot_state["message"] = (
                                 f"等待下一发送槽（{win_label} · {target_dt.strftime('%H:%M:%S')}），"
-                                f"今日剩余 {len(pending_slots)} 轮"
+                                f"本机今日剩余 {len(pending_slots)} 轮"
                             )
                     _autopilot_wakeup.wait(timeout=min(wait_sec, 15))
                     _autopilot_wakeup.clear()
                     continue
         else:
-            # 固定间隔兼容模式：检查冷却倒计时
             if not force_now and next_at_str:
                 try:
                     wait_sec = (datetime.fromisoformat(next_at_str) - now).total_seconds()
@@ -2616,23 +3075,16 @@ def _autopilot_loop() -> None:
         with _autopilot_lock:
             _autopilot_state["force_next_now"] = False
 
-        # 2) 实时拉取最新腾讯文档并挑选下一轮 1 行内容 + 1 位归属人
+        # 2) 读取共享腾讯文档缓存（3 分钟 TTL，过期自动拉新并共享给所有电脑）
         try:
             clean_url, _, _ = normalize_sheet_url(cfg["sheet_url"])
-            snap = load_sheet_snapshot(clean_url)
             with _connect() as conn:
                 xhs_keywords = _get_xhs_block_keywords(conn)
-                parsed = parse_content_rows(snap, xhs_block_keywords=xhs_keywords)
-                picked = _pick_next_autopilot_round(
-                    conn=conn,
-                    sheet_url=clean_url,
-                    rows=parsed["rows"],
-                    cfg=cfg,
-                    today_str=today,
-                    now_dt=datetime.now(),
+                parsed = _load_sheet_rows_cached(
+                    conn, clean_url, xhs_keywords, force_refresh=False
                 )
         except Exception as exc:
-            logger.warning("[tencent_batch][autopilot] 拉表或选稿异常: %s", exc)
+            logger.warning("[tencent_batch][autopilot] 拉表异常: %s", exc)
             idle_min = max(1, int(cfg.get("idle_poll_interval_min") or 10))
             retry_dt = datetime.now() + timedelta(minutes=idle_min)
             if active_slot:
@@ -2651,7 +3103,135 @@ def _autopilot_loop() -> None:
             _autopilot_wakeup.clear()
             continue
 
-        if not picked.get("found"):
+        # 3) 在 PG17 事务级分布锁保护下：原子选稿 + 抢占 row_claim + 创建本机单轮批次（毫秒级完成立刻释放锁）
+        run_id = str(uuid.uuid4())
+        now_dt_pick = datetime.now()
+        now_iso = now_dt_pick.isoformat()
+        dry_run = bool(cfg.get("dry_run", False))
+        auto_wb = bool(cfg.get("auto_writeback", True))
+        same_owner_sec = max(0, int(cfg.get("same_owner_interval_min", 1)) * 60)
+        same_owner_jitter_sec = max(0, int(cfg.get("same_owner_jitter_min", 1)) * 60)
+        picked: dict[str, Any] = {"found": False, "reason": "no_content", "items": []}
+        created_run = False
+
+        try:
+            with _state_lock:
+                with _connect() as conn:
+                    _db.advisory_xact_lock(conn, f"tencent_claim:{clean_url}")
+                    if _find_active_local_run(conn):
+                        continue
+                    picked = _pick_next_autopilot_round(
+                        conn=conn,
+                        sheet_url=clean_url,
+                        rows=parsed["rows"],
+                        cfg=cfg,
+                        today_str=today,
+                        now_dt=now_dt_pick,
+                    )
+                    if picked.get("found"):
+                        claim_ok = True
+                        if not dry_run:
+                            claim_ok = _claim_row_atomic(
+                                conn=conn,
+                                sheet_url=clean_url,
+                                row_code=picked["row_code"],
+                                owner_id=picked["items"][0].get("owner_id") if picked["items"] else None,
+                                owner_name=picked["owner_name"],
+                                worker_id=cur_worker_id,
+                                workspace_user=eff_ws,
+                                run_id=run_id,
+                                now_dt=now_dt_pick,
+                            )
+                        if claim_ok:
+                            conn.execute(
+                                """
+                                INSERT INTO tencent_batch_runs
+                                    (id, sheet_url, sheet_title, dispatch_mode, strategy, html_layout, dry_run,
+                                     auto_writeback, interval_seconds, interval_jitter_seconds, status, total_tasks,
+                                     skipped_count, message, created_at, worker_id)
+                                VALUES (?, ?, ?, 'auto_fifo', 'autopilot', ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)
+                                """,
+                                (
+                                    run_id,
+                                    clean_url,
+                                    parsed["sheet"].get("title") or "",
+                                    cfg.get("html_layout") or "interleave",
+                                    1 if dry_run else 0,
+                                    1 if auto_wb else 0,
+                                    same_owner_sec,
+                                    same_owner_jitter_sec,
+                                    len(picked["items"]),
+                                    f"自动托管：{picked['row_code']} → {picked['owner_name']}",
+                                    now_iso,
+                                    cur_worker_id,
+                                ),
+                            )
+                            for item in picked["items"]:
+                                conn.execute(
+                                    """
+                                    INSERT INTO tencent_batch_tasks
+                                        (id, run_id, sheet_url, row_code, content_hash, title, content,
+                                         topics_raw, images_json, platform, account_id, account_name,
+                                         account_file, owner_id, owner_name, owner_type,
+                                         content_category, assign_source, status, writeback_status, created_at)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'none', ?)
+                                    """,
+                                    (
+                                        str(uuid.uuid4()),
+                                        run_id,
+                                        clean_url,
+                                        item["row_code"],
+                                        item["content_hash"],
+                                        item["title"],
+                                        item["content"],
+                                        item["topics_raw"],
+                                        json.dumps(item["images"], ensure_ascii=False),
+                                        item["platform"],
+                                        item["account_id"],
+                                        item["account_name"],
+                                        item["account_file"],
+                                        item.get("owner_id"),
+                                        item.get("owner_name") or "",
+                                        item.get("owner_type") or "",
+                                        item.get("content_category") or "",
+                                        item.get("assign_source") or "",
+                                        now_iso,
+                                    ),
+                                )
+                            if active_slot:
+                                conn.execute(
+                                    """
+                                    UPDATE tencent_autopilot_daily_slots
+                                    SET status = 'running', run_id = ?, row_code = ?, owner_name = ?, executed_at = ?, note = ''
+                                    WHERE id = ?
+                                    """,
+                                    (run_id, picked["row_code"], picked["owner_name"], now_iso, active_slot["id"]),
+                                )
+                            if not dry_run and picked.get("next_queue_ids"):
+                                _save_fifo_queues(conn, picked["next_queue_ids"])
+                            if not dry_run and picked.get("next_owner_last_bucket"):
+                                _save_owner_last_xhs_bucket(conn, picked["next_owner_last_bucket"])
+                            _save_sheet_url(conn, clean_url)
+                            conn.commit()
+                            created_run = True
+        except Exception as exc:
+            logger.warning("[tencent_batch][autopilot] 领稿入队异常: %s", exc)
+            idle_min = max(1, int(cfg.get("idle_poll_interval_min") or 10))
+            retry_dt = datetime.now() + timedelta(minutes=idle_min)
+            with _autopilot_lock:
+                if _autopilot_state["running"]:
+                    _autopilot_state["phase"] = "error"
+                    _autopilot_state["next_run_at"] = retry_dt.isoformat(timespec="seconds")
+                    _autopilot_state["message"] = f"领稿异常：{exc}（{idle_min} 分钟后自动重试）"
+            _autopilot_wakeup.wait(timeout=15)
+            _autopilot_wakeup.clear()
+            continue
+
+        if not created_run:
+            if picked.get("found"):
+                # 极少数并发抢占失败，立即进入下一次循环重新挑选下一篇
+                time.sleep(0.3)
+                continue
             reason = picked.get("reason") or "no_content"
             if reason == "account_cooldown" and picked.get("ready_at"):
                 ready_iso = picked["ready_at"]
@@ -2675,8 +3255,8 @@ def _autopilot_loop() -> None:
                 if active_slot:
                     with _connect() as conn:
                         conn.execute(
-                            "UPDATE tencent_autopilot_daily_slots SET status = 'skipped', note = '今日配额已全部发完' WHERE day = ? AND status = 'pending'",
-                            (today,),
+                            "UPDATE tencent_autopilot_daily_slots SET status = 'skipped', note = '本机今日配额已全部发完' WHERE day = ? AND worker_id = ? AND status = 'pending'",
+                            (today, scope_key),
                         )
                         conn.commit()
                 nxt_dt = _next_window_start_after(
@@ -2691,7 +3271,6 @@ def _autopilot_loop() -> None:
                 _autopilot_wakeup.clear()
                 continue
 
-            # no_content：推迟 idle_poll_interval_min 后再巡检
             idle_min = max(1, int(cfg.get("idle_poll_interval_min") or 10))
             next_dt = datetime.now() + timedelta(minutes=idle_min)
             if active_slot:
@@ -2709,89 +3288,6 @@ def _autopilot_loop() -> None:
             _autopilot_wakeup.wait(timeout=15)
             _autopilot_wakeup.clear()
             continue
-
-        # 3) 创建单轮批次（同人各平台间隔 = 基础值 + 0~1 分钟随机浮动）并串行执行
-        run_id = str(uuid.uuid4())
-        now_iso = datetime.now().isoformat()
-        dry_run = bool(cfg.get("dry_run", False))
-        auto_wb = bool(cfg.get("auto_writeback", True))
-        same_owner_sec = max(0, int(cfg.get("same_owner_interval_min", 1)) * 60)
-        same_owner_jitter_sec = max(0, int(cfg.get("same_owner_jitter_min", 1)) * 60)
-
-        with _state_lock:
-            with _connect() as conn:
-                if conn.execute("SELECT 1 FROM tencent_batch_runs WHERE status IN ('queued', 'running') LIMIT 1").fetchone():
-                    continue
-                conn.execute(
-                    """
-                    INSERT INTO tencent_batch_runs
-                        (id, sheet_url, sheet_title, dispatch_mode, strategy, html_layout, dry_run,
-                         auto_writeback, interval_seconds, interval_jitter_seconds, status, total_tasks,
-                         skipped_count, message, created_at, worker_id)
-                    VALUES (?, ?, ?, 'auto_fifo', 'autopilot', ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)
-                    """,
-                    (
-                        run_id,
-                        clean_url,
-                        parsed["sheet"]["title"],
-                        cfg.get("html_layout") or "interleave",
-                        1 if dry_run else 0,
-                        1 if auto_wb else 0,
-                        same_owner_sec,
-                        same_owner_jitter_sec,
-                        len(picked["items"]),
-                        f"自动托管：{picked['row_code']} → {picked['owner_name']}",
-                        now_iso,
-                        _db.get_node_id(),
-                    ),
-                )
-                for item in picked["items"]:
-                    conn.execute(
-                        """
-                        INSERT INTO tencent_batch_tasks
-                            (id, run_id, sheet_url, row_code, content_hash, title, content,
-                             topics_raw, images_json, platform, account_id, account_name,
-                             account_file, owner_id, owner_name, owner_type,
-                             content_category, assign_source, status, writeback_status, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'none', ?)
-                        """,
-                        (
-                            str(uuid.uuid4()),
-                            run_id,
-                            clean_url,
-                            item["row_code"],
-                            item["content_hash"],
-                            item["title"],
-                            item["content"],
-                            item["topics_raw"],
-                            json.dumps(item["images"], ensure_ascii=False),
-                            item["platform"],
-                            item["account_id"],
-                            item["account_name"],
-                            item["account_file"],
-                            item.get("owner_id"),
-                            item.get("owner_name") or "",
-                            item.get("owner_type") or "",
-                            item.get("content_category") or "",
-                            item.get("assign_source") or "",
-                            now_iso,
-                        ),
-                    )
-                if active_slot:
-                    conn.execute(
-                        """
-                        UPDATE tencent_autopilot_daily_slots
-                        SET status = 'running', run_id = ?, row_code = ?, owner_name = ?, executed_at = ?, note = ''
-                        WHERE id = ?
-                        """,
-                        (run_id, picked["row_code"], picked["owner_name"], now_iso, active_slot["id"]),
-                    )
-                if not dry_run and picked.get("next_queue_ids"):
-                    _save_fifo_queues(conn, picked["next_queue_ids"])
-                if not dry_run and picked.get("next_owner_last_bucket"):
-                    _save_owner_last_xhs_bucket(conn, picked["next_owner_last_bucket"])
-                _save_sheet_url(conn, clean_url)
-                conn.commit()
 
         with _autopilot_lock:
             _autopilot_state["phase"] = "running_round"
@@ -2892,6 +3388,7 @@ def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
                     (datetime.now().isoformat(), run_id),
                 )
                 _refresh_run_counters(conn, run_id)
+                _finalize_run_claims(conn, run_id, dry_run)
                 conn.execute(
                     "UPDATE tencent_batch_runs SET status = 'cancelled', message = '已取消', finished_at = ? WHERE id = ?",
                     (datetime.now().isoformat(), run_id),
@@ -2941,15 +3438,28 @@ def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
             if sleep_sec > 0:
                 cancel_event.wait(timeout=sleep_sec)
 
-    # 批次收尾：如开启自动回写且非演练模式，尝试把已成功的发布账号写回腾讯文档
+    # 批次收尾：先落盘行认领终态；如本机是回写主节点且非演练模式，尝试把已成功的发布账号写回腾讯文档
+    with _connect() as conn:
+        _finalize_run_claims(conn, run_id, dry_run)
+        is_wb_master, _, wb_master_id = _is_this_node_writeback_master(conn)
+        conn.commit()
+
     final_msg = "批次执行完成"
     if auto_writeback and not dry_run:
-        try:
-            wb_res = _perform_writeback(run_cfg["sheet_url"], run_id=run_id)
-            final_msg = f"批次执行完成；{wb_res.get('message', '')}"
-        except Exception as exc:
-            logger.warning("[tencent_batch] 批次结束自动回写未完成（可稍后手动重试）: %s", exc)
-            final_msg = f"批次执行完成（回写待处理：{exc}）"
+        if is_wb_master:
+            try:
+                with _db.advisory_lock("tencent_writeback") as acquired:
+                    if acquired:
+                        wb_res = _perform_writeback(run_cfg["sheet_url"], run_id=run_id)
+                        final_msg = f"批次执行完成；{wb_res.get('message', '')}"
+                    else:
+                        final_msg = "批次执行完成（回写通道正忙，将由后台巡检自动补写）"
+            except Exception as exc:
+                logger.warning("[tencent_batch] 批次结束自动回写未完成（可稍后手动重试）: %s", exc)
+                final_msg = f"批次执行完成（回写待处理：{exc}）"
+        else:
+            master_tip = f"主节点 {wb_master_id}" if wb_master_id else "指定的回写主节点"
+            final_msg = f"批次执行完成（已入库，等待{master_tip}统一自动回写）"
 
     with _connect() as conn:
         counts = _refresh_run_counters(conn, run_id)
@@ -2977,6 +3487,21 @@ def _enqueue_run(run_id: str) -> None:
     publish_executor.submit(job)
 
 
+def _row_has_any_published(
+    row_code: str,
+    sheet_pub: dict[str, Any] | None,
+    published_any_codes: set[str],
+) -> bool:
+    """判断该行是否已在任意平台发布过（全部已发或部分已发均返回 True）。"""
+    if row_code in published_any_codes:
+        return True
+    if isinstance(sheet_pub, dict):
+        for info in sheet_pub.values():
+            if isinstance(info, dict) and str(info.get("url") or "").strip():
+                return True
+    return False
+
+
 def _build_auto_fifo_plan(
     conn: sqlite3.Connection,
     sheet_url: str,
@@ -2986,6 +3511,7 @@ def _build_auto_fifo_plan(
     skip_published: bool = True,
     max_rows: int = 0,
     allowed_owner_ids: list[int] | None = None,
+    only_unpublished_rows: bool = False,
 ) -> dict[str, Any]:
     """按表格规则 + 双 FIFO 队列生成发布计划：
 
@@ -3019,19 +3545,26 @@ def _build_auto_fifo_plan(
     owner_last_bucket = _load_owner_last_xhs_bucket(conn)
     owner_bucket_counts: dict[int, dict[str, int]] = {}
 
-    # 本地正式发布已成功记录（排除 dry_run=1 演练记录）
+    # 全网正式发布已成功或进行中的记录（排除 dry_run=1 演练记录）
     done_code_plat: set[tuple[str, str]] = set()
-    if skip_published:
+    published_any_codes: set[str] = set()
+    if skip_published or only_unpublished_rows:
         for r in conn.execute(
             """
             SELECT t.row_code, t.platform
             FROM tencent_batch_tasks t
             JOIN tencent_batch_runs r ON r.id = t.run_id
-            WHERE t.sheet_url = ? AND t.status = 'success' AND r.dry_run = 0
+            WHERE t.sheet_url = ?
+              AND t.status IN ('pending', 'running', 'success')
+              AND r.dry_run = 0
             """,
             (sheet_url,),
         ).fetchall():
             done_code_plat.add((r["row_code"], r["platform"]))
+            published_any_codes.add(r["row_code"])
+
+    active_claims = _load_active_row_claims(conn, sheet_url)
+    own_owner_names = set(owner_by_name.keys())
 
     target_rows = list(rows)
     if max_rows and max_rows > 0:
@@ -3132,6 +3665,14 @@ def _build_auto_fifo_plan(
             skipped.append({"row_code": code, "reason": "文案和配图均为空"})
             continue
 
+        claim = active_claims.get(code)
+        claim_blocked, claim_reason = _is_row_blocked_by_claim(claim, own_owner_names=own_owner_names)
+        if claim_blocked:
+            skipped.append({"row_code": code, "reason": claim_reason})
+            continue
+        if not sales_owner and claim and claim.get("status") == "done" and (claim.get("owner_name") or "").strip():
+            sales_owner = claim["owner_name"].strip()
+
         xhs_allowed, xhs_matched = evaluate_xhs_eligibility(
             title=title,
             content=content,
@@ -3140,6 +3681,15 @@ def _build_auto_fifo_plan(
         )
         xhs_bucket = "ok" if xhs_allowed else "blocked"
         sheet_pub = row.get("sheet_published") or {}
+
+        if only_unpublished_rows and _row_has_any_published(code, sheet_pub, published_any_codes):
+            skipped.append(
+                {
+                    "row_code": code,
+                    "reason": "已开启「仅发布完全未发布行」，该行已有发布记录，跳过",
+                }
+            )
+            continue
 
         # 过滤出本行真正需要补发的平台（含小红书外站屏蔽护栏 + 只补未发布平台）
         needed_platforms: list[str] = []
@@ -3336,6 +3886,7 @@ def _build_plan_items(
     max_rows: int = 0,
     dispatch_mode: str = "manual",
     allowed_owner_ids: list[int] | None = None,
+    only_unpublished_rows: bool = False,
 ) -> dict[str, Any]:
     """生成待发布任务矩阵：
     - dispatch_mode='auto_fifo': 软广个人队列 / 硬广企业队列 + 指定对接销售提队首后移队尾 + 只补未发布平台
@@ -3357,6 +3908,7 @@ def _build_plan_items(
             skip_published=skip_published,
             max_rows=max_rows,
             allowed_owner_ids=allowed_owner_ids,
+            only_unpublished_rows=only_unpublished_rows,
         )
 
     selected_id_set = {int(aid) for aid in (selected_account_ids or [])}
@@ -3375,21 +3927,25 @@ def _build_plan_items(
     if not platform_accounts:
         raise ValueError("所选平台没有可用的已登录账号，请先在账号管理中登录")
 
-    # 读取本地已「正式发布」成功记录用于防重（排除 dry_run=1 演练记录）
+    # 读取本地已「正式发布」成功/进行中记录用于防重（排除 dry_run=1 演练记录）
     done_pairs: set[tuple[str, str, int]] = set()
     done_code_plat: set[tuple[str, str]] = set()
-    if skip_published:
+    published_any_codes: set[str] = set()
+    if skip_published or only_unpublished_rows:
         for r in conn.execute(
             """
             SELECT t.row_code, t.platform, t.account_id
             FROM tencent_batch_tasks t
             JOIN tencent_batch_runs r ON r.id = t.run_id
-            WHERE t.sheet_url = ? AND t.status = 'success' AND r.dry_run = 0
+            WHERE t.sheet_url = ?
+              AND t.status IN ('pending', 'running', 'success')
+              AND r.dry_run = 0
             """,
             (sheet_url,),
         ).fetchall():
             done_pairs.add((r["row_code"], r["platform"], int(r["account_id"])))
             done_code_plat.add((r["row_code"], r["platform"]))
+            published_any_codes.add(r["row_code"])
 
     target_rows = list(rows)
     if max_rows and max_rows > 0:
@@ -3399,6 +3955,7 @@ def _build_plan_items(
     skipped: list[dict[str, Any]] = []
     rr_cursor: dict[str, int] = {p: 0 for p in platform_accounts}
     xhs_keywords = _get_xhs_block_keywords(conn)
+    active_claims = _load_active_row_claims(conn, sheet_url)
 
     for row in target_rows:
         code = str(row.get("code") or "").strip()
@@ -3417,6 +3974,12 @@ def _build_plan_items(
             skipped.append({"row_code": code, "reason": "文案和配图均为空"})
             continue
 
+        claim = active_claims.get(code)
+        if claim and claim.get("status") == "claimed":
+            holder = claim.get("worker_id") or claim.get("owner_name") or "其他设备"
+            skipped.append({"row_code": code, "reason": f"正由 {holder} 发布中"})
+            continue
+
         xhs_allowed, xhs_matched = evaluate_xhs_eligibility(
             title=title,
             content=content,
@@ -3425,6 +3988,15 @@ def _build_plan_items(
         )
         xhs_bucket = "ok" if xhs_allowed else "blocked"
         sheet_pub = row.get("sheet_published") or {}
+
+        if only_unpublished_rows and _row_has_any_published(code, sheet_pub, published_any_codes):
+            skipped.append(
+                {
+                    "row_code": code,
+                    "reason": "已开启「仅发布完全未发布行」，该行已有发布记录，跳过",
+                }
+            )
+            continue
 
         for pkey, accs in platform_accounts.items():
             pcfg = SUPPORTED_PLATFORMS[pkey]
@@ -3527,9 +4099,8 @@ def get_config():
         owner_by_id = {o["id"]: o for o in owners}
         fifo_queues = _format_queues_view(_load_fifo_queues(conn, owners), owner_by_id)
         xhs_block_keywords = _get_xhs_block_keywords(conn)
-        active = conn.execute(
-            "SELECT id, status FROM tencent_batch_runs WHERE status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1"
-        ).fetchone()
+        active = _find_active_local_run(conn)
+        is_wb_master, cur_wid, wb_master = _is_this_node_writeback_master(conn)
     return _ok(
         {
             "sheet_url": sheet_url,
@@ -3540,14 +4111,56 @@ def get_config():
             "fifo_queues": fifo_queues,
             "xhs_block_keywords": xhs_block_keywords,
             "default_xhs_block_keywords": list(DEFAULT_XHS_BLOCK_KEYWORDS),
+            "node_info": {
+                "db_mode": _db.get_db_mode(),
+                "node_id": _db.get_node_id(),
+                "workspace_user": _get_scope_key(),
+                "worker_id": cur_wid,
+                "is_writeback_master": is_wb_master,
+                "writeback_master_node": wb_master,
+            },
             "auto_writeback_daemon": {
-                "enabled": True,
+                "enabled": is_wb_master,
+                "is_writeback_master": is_wb_master,
+                "writeback_master_node": wb_master,
                 "interval_seconds": _AUTO_WRITEBACK_POLL_SECONDS,
-                "paused_auth": _auto_wb_paused_auth,
+                "paused_auth": _auto_wb_paused_auth if is_wb_master else False,
                 "last_message": _auto_wb_last_msg,
             },
             "active_run_id": active["id"] if active else None,
         }
+    )
+
+
+@tencent_batch_bp.put("/writeback/master")
+def set_writeback_master():
+    """指定或取消当前电脑为全网唯一的腾讯文档回写主节点（仅 PG17 多设备场景需要）。"""
+    global _auto_wb_paused_auth
+    data = request.get_json(silent=True) or {}
+    enabled = bool(data.get("enabled", True))
+    with _connect() as conn:
+        cur_wid = _get_worker_id() or _db.get_node_id()
+        if enabled:
+            _set_writeback_master_node(conn, cur_wid)
+            _auto_wb_paused_auth = False
+            msg = f"已将本机（{cur_wid}）设为腾讯文档回写主节点，将自动汇总回写所有电脑的发布记录"
+        else:
+            cur_master = _get_writeback_master_node(conn)
+            if cur_master == cur_wid:
+                _set_writeback_master_node(conn, "")
+            msg = "已取消本机的腾讯文档回写主节点身份"
+        conn.commit()
+        is_wb_master, _, wb_master = _is_this_node_writeback_master(conn)
+    return _ok(
+        {
+            "db_mode": _db.get_db_mode(),
+            "node_id": _db.get_node_id(),
+            "workspace_user": _get_scope_key(),
+            "worker_id": cur_wid,
+            "is_writeback_master": is_wb_master,
+            "writeback_master_node": wb_master,
+        },
+        msg=msg,
     )
 
 
@@ -3574,36 +4187,39 @@ def update_xhs_keywords():
 def load_sheet():
     data = request.get_json(silent=True) or {}
     raw_url = data.get("sheet_url") or ""
+    force_refresh = bool(data.get("force_refresh", True))
     try:
         clean_url, _, _ = normalize_sheet_url(raw_url)
-        snap = load_sheet_snapshot(clean_url)
+    except TencentSheetError as exc:
+        return _err(str(exc), 400)
+
+    try:
+        with _connect() as conn:
+            xhs_keywords = _get_xhs_block_keywords(conn)
+            parsed = _load_sheet_rows_cached(
+                conn, clean_url, xhs_keywords, force_refresh=force_refresh
+            )
+            _save_sheet_url(conn, clean_url)
+            _sync_publish_urls_from_details(conn)
+            active_claims = _load_active_row_claims(conn, clean_url)
+            # 附加全网历史「正式发布」成功状态（排除 dry_run=1 演练记录）
+            hist_rows = conn.execute(
+                """
+                SELECT t.row_code, t.platform, t.account_name, t.publish_url,
+                       t.writeback_status, t.finished_at
+                FROM tencent_batch_tasks t
+                JOIN tencent_batch_runs r ON r.id = t.run_id
+                WHERE t.sheet_url = ? AND t.status = 'success' AND r.dry_run = 0
+                ORDER BY t.finished_at DESC
+                """,
+                (clean_url,),
+            ).fetchall()
+            conn.commit()
     except TencentSheetError as exc:
         return _err(str(exc), 400)
     except Exception as exc:
         logger.error("[tencent_batch] 拉取腾讯文档异常: %s", exc, exc_info=True)
         return _err(f"拉取腾讯文档失败: {exc}", 500)
-
-    with _connect() as conn:
-        xhs_keywords = _get_xhs_block_keywords(conn)
-        try:
-            parsed = parse_content_rows(snap, xhs_block_keywords=xhs_keywords)
-        except TencentSheetError as exc:
-            return _err(str(exc), 400)
-        _save_sheet_url(conn, clean_url)
-        _sync_publish_urls_from_details(conn)
-        # 附加本地历史「正式发布」成功状态（排除 dry_run=1 演练记录）
-        hist_rows = conn.execute(
-            """
-            SELECT t.row_code, t.platform, t.account_name, t.publish_url,
-                   t.writeback_status, t.finished_at
-            FROM tencent_batch_tasks t
-            JOIN tencent_batch_runs r ON r.id = t.run_id
-            WHERE t.sheet_url = ? AND t.status = 'success' AND r.dry_run = 0
-            ORDER BY t.finished_at DESC
-            """,
-            (clean_url,),
-        ).fetchall()
-        conn.commit()
 
     local_history: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for hr in hist_rows:
@@ -3618,6 +4234,7 @@ def load_sheet():
 
     for row in parsed["rows"]:
         row["local_published"] = local_history.get(row["code"], {})
+        row["claim_info"] = active_claims.get(row["code"])
 
     return _ok(parsed)
 
@@ -3660,6 +4277,7 @@ def preview_plan():
                 max_rows=int(data.get("max_rows") or 0),
                 dispatch_mode=dispatch_mode,
                 allowed_owner_ids=data.get("allowed_owner_ids") or None,
+                only_unpublished_rows=bool(data.get("only_unpublished_rows", True)),
             )
         plan.pop("_next_queue_ids", None)
         plan.pop("_next_owner_last_bucket", None)
@@ -3699,11 +4317,10 @@ def start_run():
 
         with _state_lock:
             with _connect() as conn:
-                running = conn.execute(
-                    "SELECT id FROM tencent_batch_runs WHERE status IN ('queued', 'running') LIMIT 1"
-                ).fetchone()
+                _db.advisory_xact_lock(conn, f"tencent_claim:{clean_url}")
+                running = _find_active_local_run(conn)
                 if running:
-                    return _err("已有批量图文任务正在执行，请等待完成或先取消", 409)
+                    return _err("本机已有批量图文任务正在执行，请等待完成或先取消", 409)
 
                 plan = _build_plan_items(
                     conn=conn,
@@ -3716,6 +4333,7 @@ def start_run():
                     max_rows=int(data.get("max_rows") or 0),
                     dispatch_mode=dispatch_mode,
                     allowed_owner_ids=data.get("allowed_owner_ids") or None,
+                    only_unpublished_rows=bool(data.get("only_unpublished_rows", True)),
                 )
                 if not plan["items"]:
                     reason_hint = ""
@@ -3725,6 +4343,8 @@ def start_run():
 
                 run_id = str(uuid.uuid4())
                 now = datetime.now().isoformat()
+                cur_wid = _get_worker_id()
+                cur_ws = _get_scope_key()
                 conn.execute(
                     """
                     INSERT INTO tencent_batch_runs
@@ -3746,10 +4366,23 @@ def start_run():
                         len(plan["items"]),
                         plan["skipped_count"],
                         now,
-                        _db.get_node_id(),
+                        cur_wid,
                     ),
                 )
+                claimed_codes: set[str] = set()
                 for item in plan["items"]:
+                    if not dry_run and item["row_code"] not in claimed_codes:
+                        _claim_row_atomic(
+                            conn=conn,
+                            sheet_url=clean_url,
+                            row_code=item["row_code"],
+                            owner_id=item.get("owner_id"),
+                            owner_name=item.get("owner_name") or "",
+                            worker_id=cur_wid,
+                            workspace_user=cur_ws,
+                            run_id=run_id,
+                        )
+                        claimed_codes.add(item["row_code"])
                     conn.execute(
                         """
                         INSERT INTO tencent_batch_tasks
@@ -3859,11 +4492,9 @@ def cancel_run(run_id: str):
 def retry_failed_tasks(run_id: str):
     with _state_lock:
         with _connect() as conn:
-            running = conn.execute(
-                "SELECT id FROM tencent_batch_runs WHERE status IN ('queued', 'running') LIMIT 1"
-            ).fetchone()
+            running = _find_active_local_run(conn)
             if running:
-                return _err("已有批量图文任务正在执行，请稍后再重试", 409)
+                return _err("本机已有批量图文任务正在执行，请稍后再重试", 409)
 
             run_row = conn.execute(
                 "SELECT * FROM tencent_batch_runs WHERE id = ?", (run_id,)
@@ -3897,11 +4528,9 @@ def retry_failed_tasks(run_id: str):
 def retry_single_task(run_id: str, task_id: str):
     with _state_lock:
         with _connect() as conn:
-            running = conn.execute(
-                "SELECT id FROM tencent_batch_runs WHERE status IN ('queued', 'running') LIMIT 1"
-            ).fetchone()
+            running = _find_active_local_run(conn)
             if running:
-                return _err("已有批量图文任务正在执行，请稍后再重试", 409)
+                return _err("本机已有批量图文任务正在执行，请稍后再重试", 409)
 
             run_row = conn.execute(
                 "SELECT * FROM tencent_batch_runs WHERE id = ?", (run_id,)
@@ -4062,6 +4691,7 @@ def _build_autopilot_payload(
             force_regenerate=force_regenerate,
             rebalance_stale=rebalance_stale,
         )
+        is_wb_master, cur_wid, wb_master = _is_this_node_writeback_master(conn)
     with _autopilot_lock:
         state = dict(_autopilot_state)
     return {
@@ -4069,10 +4699,20 @@ def _build_autopilot_payload(
         "state": state,
         "today_quota": quota,
         "daily_schedule": schedule,
+        "node_info": {
+            "db_mode": _db.get_db_mode(),
+            "node_id": _db.get_node_id(),
+            "workspace_user": _get_scope_key(),
+            "worker_id": cur_wid,
+            "is_writeback_master": is_wb_master,
+            "writeback_master_node": wb_master,
+        },
         "auto_writeback_daemon": {
-            "enabled": True,
+            "enabled": is_wb_master,
+            "is_writeback_master": is_wb_master,
+            "writeback_master_node": wb_master,
             "interval_seconds": _AUTO_WRITEBACK_POLL_SECONDS,
-            "paused_auth": _auto_wb_paused_auth,
+            "paused_auth": _auto_wb_paused_auth if is_wb_master else False,
             "last_message": _auto_wb_last_msg,
         },
     }
@@ -4132,10 +4772,12 @@ def autopilot_start():
         return _err(str(exc), 400)
 
     _ensure_autopilot_thread()
+    cur_ws_user = _db.get_workspace_user() or _db.get_saved_workspace_user()
     payload = _build_autopilot_payload(rebalance_stale=True)
     with _autopilot_lock:
         _autopilot_state["running"] = True
         _autopilot_state["phase"] = "idle"
+        _autopilot_state["workspace_user"] = cur_ws_user
         _autopilot_state["next_run_at"] = ""
         _autopilot_state["force_next_now"] = False
         quota_desc = "6天阶梯随机(W1:1-3 / W2:3-4 / W3+:4-5)" if cfg["quota_mode"] == "ramp" else f"固定上限 {cfg['daily_limit']} 条/号/天"
