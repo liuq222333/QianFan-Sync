@@ -1060,7 +1060,15 @@ def list_app_users(db_path: str | Path | None = None) -> list[dict[str, Any]]:
                 ORDER BY u.last_login_at DESC, u.username ASC
                 """
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [
+                {
+                    "username": r["username"],
+                    "created_at": r["created_at"],
+                    "last_login_at": r["last_login_at"],
+                    "account_count": int(r["account_count"] or 0),
+                }
+                for r in rows
+            ]
     except Exception as exc:
         logger.warning("[db] 查询 app_users 失败: %s", exc)
         return []

@@ -300,3 +300,36 @@ def test_create_context_sync_syncs_cookies_with_db(tmp_path, monkeypatch):
     ctx.storage_state(path=cookie_path)
     assert saved == ["zhihu_sync.json"]
 
+
+def test_list_app_users_returns_lowercase_username_under_pg_dualrow(monkeypatch):
+    """验证 PG17 DualRow 把 username 映射为 userName 时，list_app_users 仍稳定输出小写 username 键。"""
+    import db as _db
+
+    dual_rows = [
+        _db.DualRow(["username", "created_at", "last_login_at", "account_count"], ("电脑A", "2026-12-28", "2026-12-28", 10)),
+        _db.DualRow(["username", "created_at", "last_login_at", "account_count"], ("电脑B", "2026-12-29", "2026-12-29", 0)),
+    ]
+    assert "userName" in dict(dual_rows[0])
+
+    class _FakeCursor:
+        def fetchall(self):
+            return dual_rows
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def execute(self, sql, params=()):
+            return _FakeCursor()
+
+    monkeypatch.setattr(_db, "connect", lambda *a, **kw: _FakeConn())
+    monkeypatch.setattr(_db, "ensure_workspace_tables", lambda conn: None)
+
+    users = _db.list_app_users()
+    assert users == [
+        {"username": "电脑A", "created_at": "2026-12-28", "last_login_at": "2026-12-28", "account_count": 10},
+        {"username": "电脑B", "created_at": "2026-12-29", "last_login_at": "2026-12-29", "account_count": 0},
+    ]
+
+

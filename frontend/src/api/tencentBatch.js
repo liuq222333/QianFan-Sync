@@ -7,6 +7,9 @@ export const tencentBatchApi = {
   saveXhsKeywords(payload) {
     return http.put('/api/tencent-batch/xhs-keywords', payload)
   },
+  updateExcludedAccounts(payload) {
+    return http.put('/api/tencent-batch/excluded-accounts', payload)
+  },
   loadSheet(sheetUrl) {
     return http.post('/api/tencent-batch/sheet/load', { sheet_url: sheetUrl })
   },

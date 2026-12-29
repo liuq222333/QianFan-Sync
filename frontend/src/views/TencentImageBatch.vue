@@ -373,7 +373,8 @@
 
         <div v-if="todayQuota.length" class="tb-quota-bar">
           <span class="tb-quota-label">
-            今日账号配额{{ autopilotConfig.quota_mode === 'ramp' ? '（6天阶梯随机）' : '' }}：
+            今日账号配额{{ autopilotConfig.quota_mode === 'ramp' ? '（6天阶梯随机）' : '' }}
+            <small class="tb-muted">（点击账号可切换跳过/恢复）</small>：
           </span>
           <div v-for="o in todayQuota" :key="o.owner_id" class="tb-quota-owner">
             <el-tag size="small" :type="o.owner_type === 'enterprise' ? 'warning' : 'success'" effect="light">
@@ -383,13 +384,23 @@
               v-for="a in o.accounts"
               :key="a.account_id"
               class="tb-quota-acc"
-              :class="{ full: a.remaining === 0, invalid: !a.valid, cooling: Boolean(a.cooldown_until) }"
-              :title="`历史已发 ${a.sent_days} 天 · 第${a.week_stage}周(${a.min_limit}~${a.max_limit}篇/天)${a.cooldown_until ? ' · 冷却至 ' + formatSlotClock(a.cooldown_until) : ''}`"
+              :class="{
+                clickable: a.valid,
+                excluded: a.excluded,
+                full: a.remaining === 0 && !a.excluded,
+                invalid: !a.valid,
+                cooling: Boolean(a.cooldown_until) && !a.excluded
+              }"
+              :title="`${a.account_name} · ${a.excluded ? '当前已跳过（点击恢复参与发布）' : '点击设为跳过'} · 历史已发 ${a.sent_days} 天 · 第${a.week_stage}周(${a.min_limit}~${a.max_limit}篇/天)${a.cooldown_until ? ' · 冷却至 ' + formatSlotClock(a.cooldown_until) : ''}`"
+              @click="a.valid && handleToggleExcludeAccount(a.account_id, !a.excluded)"
             >
               {{ a.platform_name }}
-              <small v-if="autopilotConfig.quota_mode === 'ramp'" class="tb-quota-stage">W{{ a.week_stage }}·{{ a.sent_days }}天</small>
-              {{ a.used }}/{{ a.limit }}
-              <small v-if="a.cooldown_until" class="tb-quota-cd">冷至{{ formatSlotClock(a.cooldown_until).slice(0, 5) }}</small>
+              <small v-if="a.excluded" class="tb-quota-excl">已跳过</small>
+              <template v-else>
+                <small v-if="autopilotConfig.quota_mode === 'ramp'" class="tb-quota-stage">W{{ a.week_stage }}·{{ a.sent_days }}天</small>
+                {{ a.used }}/{{ a.limit }}
+                <small v-if="a.cooldown_until" class="tb-quota-cd">冷至{{ formatSlotClock(a.cooldown_until).slice(0, 5) }}</small>
+              </template>
             </span>
           </div>
         </div>
@@ -434,7 +445,7 @@
                     :type="o.valid_count > 0 ? '' : 'info'"
                     effect="plain"
                   >
-                    {{ idx + 1 }}. {{ o.name }} ({{ o.valid_count }}有效)
+                    {{ idx + 1 }}. {{ o.name }} ({{ o.valid_count }}有效<template v-if="o.excluded_count"> / {{ o.excluded_count }}跳过</template>)
                   </el-tag>
                 </div>
                 <div v-else class="tb-no-acc">暂无个人归属人，请先在账号管理创建</div>
@@ -453,10 +464,84 @@
                     :type="o.valid_count > 0 ? 'warning' : 'info'"
                     effect="plain"
                   >
-                    {{ idx + 1 }}. {{ o.name }} ({{ o.valid_count }}有效)
+                    {{ idx + 1 }}. {{ o.name }} ({{ o.valid_count }}有效<template v-if="o.excluded_count"> / {{ o.excluded_count }}跳过</template>)
                   </el-tag>
                 </div>
                 <div v-else class="tb-no-acc">暂无企业归属人，硬广行将被跳过</div>
+              </div>
+            </div>
+
+            <!-- 按人员精细勾选参与发布的账号（跳过指定人的指定账号，自动 FIFO 与连续托管同步生效） -->
+            <div v-if="ownersWithAccounts.length" class="tb-excl-panel">
+              <div class="tb-excl-head">
+                <span class="tb-excl-title">
+                  按人筛选参与账号
+                  <el-tag v-if="excludedAccountIds.length" size="small" type="warning" effect="light">
+                    已跳过 {{ excludedAccountIds.length }} 个账号
+                  </el-tag>
+                  <span v-else class="tb-muted">（全部有效账号均参与）</span>
+                </span>
+                <div class="tb-bar-right">
+                  <el-button
+                    v-if="excludedAccountIds.length"
+                    link
+                    type="warning"
+                    size="small"
+                    :loading="updatingExcluded"
+                    @click="handleClearAllExcludedAccounts"
+                  >
+                    全部恢复
+                  </el-button>
+                  <el-button
+                    link
+                    type="primary"
+                    size="small"
+                    @click="ownerAccountFilterOpen = !ownerAccountFilterOpen"
+                  >
+                    {{ ownerAccountFilterOpen ? '收起' : '展开选择要跳过的账号' }}
+                  </el-button>
+                </div>
+              </div>
+
+              <div v-if="ownerAccountFilterOpen" class="tb-excl-list">
+                <div v-for="entry in ownersWithAccounts" :key="entry.owner.id" class="tb-excl-owner-row">
+                  <div class="tb-excl-owner-head">
+                    <el-tag
+                      size="small"
+                      :type="entry.owner.owner_type === 'enterprise' ? 'warning' : 'success'"
+                      effect="light"
+                    >
+                      {{ entry.owner.owner_type === 'enterprise' ? '企' : '个' }}·{{ entry.owner.name }}
+                    </el-tag>
+                    <el-button
+                      v-if="entry.validIds.length"
+                      link
+                      type="primary"
+                      size="small"
+                      :disabled="updatingExcluded"
+                      @click="handleToggleOwnerAccounts(entry, !entry.allExcluded)"
+                    >
+                      {{ entry.allExcluded ? '恢复此人全部' : '跳过此人全部' }}
+                    </el-button>
+                  </div>
+                  <div class="tb-excl-chips">
+                    <el-checkbox
+                      v-for="acc in entry.accounts"
+                      :key="acc.id"
+                      :model-value="acc.valid && !acc.excluded"
+                      :disabled="!acc.valid || updatingExcluded"
+                      border
+                      size="small"
+                      :class="{ 'is-excluded': acc.valid && acc.excluded }"
+                      @change="(checked) => handleToggleExcludeAccount(acc.id, !checked)"
+                    >
+                      {{ acc.platform_name }} · {{ acc.name }}
+                      <span v-if="!acc.valid" class="tb-expired">(失效)</span>
+                      <span v-else-if="acc.excluded" class="tb-excl-tag">(跳过)</span>
+                    </el-checkbox>
+                    <span v-if="!entry.accounts.length" class="tb-muted">暂未绑定账号</span>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -1014,6 +1099,9 @@ const rowsTableRef = ref(null)
 
 const platforms = ref([])
 const accountsByPlatform = ref({})
+const excludedAccountIds = ref([])
+const ownerAccountFilterOpen = ref(false)
+const updatingExcluded = ref(false)
 const owners = ref([])
 const unboundCount = ref(0)
 const fifoQueues = ref({ personal: [], enterprise: [] })
@@ -1149,7 +1237,89 @@ function validAccountsOf(pkey) {
 
 function boundValidCountOf(pkey) {
   const list = accountsByPlatform.value[pkey] || []
-  return list.filter((a) => a.valid && a.owner_id != null).length
+  return list.filter((a) => a.valid && !a.excluded && a.owner_id != null).length
+}
+
+const ownersWithAccounts = computed(() => {
+  const allAccs = []
+  for (const p of platforms.value) {
+    for (const acc of accountsByPlatform.value[p.key] || []) {
+      allAccs.push(acc)
+    }
+  }
+  return owners.value.map((o) => {
+    const accs = allAccs.filter((a) => a.owner_id === o.id)
+    const validIds = accs.filter((a) => a.valid).map((a) => a.id)
+    const allExcluded = validIds.length > 0 && validIds.every((id) => excludedAccountIds.value.includes(id))
+    return { owner: o, accounts: accs, validIds, allExcluded }
+  })
+})
+
+function applyExcludedResponse(data) {
+  if (!data) return
+  if (Array.isArray(data.excluded_account_ids)) {
+    excludedAccountIds.value = data.excluded_account_ids
+  }
+  if (data.accounts_by_platform) {
+    accountsByPlatform.value = data.accounts_by_platform
+  }
+  if (Array.isArray(data.owners)) {
+    owners.value = data.owners
+  }
+  if (typeof data.unbound_count === 'number') {
+    unboundCount.value = data.unbound_count
+  }
+  if (data.fifo_queues) {
+    fifoQueues.value = data.fifo_queues
+  }
+  if (Array.isArray(data.today_quota)) {
+    todayQuota.value = data.today_quota
+  }
+  if (data.daily_schedule) {
+    dailySchedule.value = data.daily_schedule
+  }
+}
+
+async function handleToggleExcludeAccount(accountId, excluded) {
+  updatingExcluded.value = true
+  try {
+    const res = await tencentBatchApi.updateExcludedAccounts({
+      account_id: accountId,
+      excluded: Boolean(excluded)
+    })
+    applyExcludedResponse(res.data)
+    ElMessage.success(res.msg || (excluded ? '已跳过该账号' : '已恢复该账号'))
+  } finally {
+    updatingExcluded.value = false
+  }
+}
+
+async function handleToggleOwnerAccounts(entry, excludeAll) {
+  if (!entry.validIds.length) return
+  updatingExcluded.value = true
+  try {
+    const res = await tencentBatchApi.updateExcludedAccounts({
+      account_ids: entry.validIds,
+      excluded: Boolean(excludeAll)
+    })
+    applyExcludedResponse(res.data)
+    ElMessage.success(res.msg || (excludeAll ? `已跳过 ${entry.owner.name} 的全部账号` : `已恢复 ${entry.owner.name} 的全部账号`))
+  } finally {
+    updatingExcluded.value = false
+  }
+}
+
+async function handleClearAllExcludedAccounts() {
+  updatingExcluded.value = true
+  try {
+    const res = await tencentBatchApi.updateExcludedAccounts({
+      excluded_account_ids: []
+    })
+    applyExcludedResponse(res.data)
+    ElMessage.success('已恢复全部账号参与自动发布')
+  } finally {
+    updatingExcluded.value = false
+  }
 }
 
 function togglePlatformOnly(pkey, checked) {
@@ -1338,6 +1508,7 @@ async function refreshConfig() {
   }
   platforms.value = data.platforms || []
   accountsByPlatform.value = data.accounts_by_platform || {}
+  excludedAccountIds.value = Array.isArray(data.excluded_account_ids) ? data.excluded_account_ids : []
   owners.value = data.owners || []
   unboundCount.value = data.unbound_count || 0
   fifoQueues.value = data.fifo_queues || { personal: [], enterprise: [] }
@@ -2357,6 +2528,103 @@ onUnmounted(() => {
 
 .tb-quota-acc {
   color: var(--el-text-color-regular);
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  transition: all 0.15s;
+}
+
+.tb-quota-acc.clickable {
+  cursor: pointer;
+}
+
+.tb-quota-acc.clickable:hover {
+  border-color: var(--el-color-primary-light-5);
+  background: var(--el-bg-color);
+}
+
+.tb-quota-acc.excluded {
+  color: var(--el-text-color-placeholder);
+  text-decoration: line-through;
+  border-style: dashed;
+  border-color: var(--el-border-color);
+  opacity: 0.78;
+}
+
+.tb-quota-excl {
+  font-size: 10px;
+  color: var(--el-color-warning-dark-2);
+  margin-left: 3px;
+  text-decoration: none;
+  display: inline-block;
+}
+
+.tb-excl-panel {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  background: var(--el-fill-color-lighter);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+}
+
+.tb-excl-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tb-excl-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--el-text-color-regular);
+}
+
+.tb-excl-list {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tb-excl-owner-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tb-excl-owner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tb-excl-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tb-excl-chips :deep(.el-checkbox.is-bordered) {
+  margin-right: 0;
+  background: var(--el-bg-color);
+}
+
+.tb-excl-chips :deep(.el-checkbox.is-excluded) {
+  border-style: dashed;
+  opacity: 0.72;
+}
+
+.tb-excl-tag {
+  font-size: 11px;
+  color: var(--el-color-warning-dark-2);
+  margin-left: 3px;
 }
 
 .tb-quota-acc.full {

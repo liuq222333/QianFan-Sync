@@ -60,6 +60,7 @@ SETTING_FIFO_PERSONAL_KEY = "tencent_batch_fifo_personal"
 SETTING_FIFO_ENTERPRISE_KEY = "tencent_batch_fifo_enterprise"
 SETTING_AUTOPILOT_CFG_KEY = "tencent_batch_autopilot_config"
 SETTING_XHS_BLOCK_KEYWORDS_KEY = "tencent_batch_xhs_block_keywords"
+SETTING_EXCLUDED_ACCOUNTS_KEY = "tencent_batch_excluded_account_ids"
 SETTING_OWNER_LAST_XHS_BUCKET_KEY = "tencent_batch_owner_last_xhs_bucket"
 SETTING_WRITEBACK_MASTER_KEY = "tencent_writeback_master_node"
 DEFAULT_SHEET_URL = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
@@ -951,6 +952,34 @@ def _save_xhs_block_keywords(
     return normalized
 
 
+def _normalize_account_id_list(raw: Any) -> list[int]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out: set[int] = set()
+    for item in raw:
+        try:
+            aid = int(item)
+        except (TypeError, ValueError):
+            continue
+        if aid > 0:
+            out.add(aid)
+    return sorted(out)
+
+
+def _get_excluded_account_ids(conn: sqlite3.Connection) -> set[int]:
+    """读取批量图文发布（自动 FIFO / 连续托管）中设为跳过的账号 ID 集合。"""
+    raw = _read_setting_json(conn, SETTING_EXCLUDED_ACCOUNTS_KEY, [])
+    return set(_normalize_account_id_list(raw))
+
+
+def _save_excluded_account_ids(
+    conn: sqlite3.Connection, account_ids: list[int] | set[int]
+) -> list[int]:
+    normalized = _normalize_account_id_list(account_ids)
+    _write_setting_json(conn, SETTING_EXCLUDED_ACCOUNTS_KEY, normalized)
+    return normalized
+
+
 def _load_owner_last_xhs_bucket(conn: sqlite3.Connection) -> dict[int, str]:
     """读取各归属人上一轮领取的内容桶（'ok' | 'blocked'），用于跨批次双池轮转。"""
     raw = _read_scoped_setting_json(conn, SETTING_OWNER_LAST_XHS_BUCKET_KEY, {})
@@ -1016,6 +1045,7 @@ def _format_queues_view(
                         "name": o["name"],
                         "owner_type": o.get("owner_type") or qtype,
                         "valid_count": o.get("valid_count", 0),
+                        "excluded_count": o.get("excluded_count", 0),
                         "account_count": o.get("account_count", 0),
                         "color": o.get("color") or "#6366f1",
                     }
@@ -1071,13 +1101,15 @@ def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str
             query_params,
         ).fetchall()
 
+    excluded_ids = _get_excluded_account_ids(conn)
     for r in rows:
         pkey = _PLATFORM_ID_TO_KEY.get(int(r["type"]))
         if not pkey:
             continue
+        aid = int(r["id"])
         grouped[pkey].append(
             {
-                "id": int(r["id"]),
+                "id": aid,
                 "platform": pkey,
                 "platform_id": int(r["type"]),
                 "platform_name": SUPPORTED_PLATFORMS[pkey]["name"],
@@ -1085,6 +1117,7 @@ def _list_platform_accounts(conn: sqlite3.Connection) -> dict[str, list[dict[str
                 "filePath": r["filePath"] or "",
                 "status": int(r["status"] or 0),
                 "valid": int(r["status"] or 0) == 1,
+                "excluded": aid in excluded_ids,
                 "avatar": r["avatar"] or "",
                 "owner_id": int(r["owner_id"]) if r["owner_id"] is not None else None,
                 "owner_name": r["owner_name"] or "",
@@ -1131,7 +1164,8 @@ def _list_owners_summary(conn: sqlite3.Connection, accounts_by_platform: dict[st
                 "remark": o["remark"] or "",
                 "color": o["color"] or "#6366f1",
                 "account_count": len(owned),
-                "valid_count": sum(1 for a in owned if a.get("valid")),
+                "valid_count": sum(1 for a in owned if a.get("valid") and not a.get("excluded")),
+                "excluded_count": sum(1 for a in owned if a.get("valid") and a.get("excluded")),
             }
         )
     return out, unbound_count
@@ -2392,7 +2426,7 @@ def _compute_owner_remaining_rounds(
         for pkey, accs in accounts_by_plat.items()
         if pkey in valid_platforms
         for a in accs
-        if a.get("valid") and a.get("owner_id") is not None
+        if a.get("valid") and not a.get("excluded") and a.get("owner_id") is not None
     ]
     if not all_accs:
         return []
@@ -2557,6 +2591,7 @@ def _build_today_quota_view(
                     "platform_name": a["platform_name"],
                     "account_name": a["name"],
                     "valid": a["valid"],
+                    "excluded": bool(a.get("excluded")),
                     "used": used,
                     "limit": limit,
                     "remaining": max(0, limit - used),
@@ -2620,13 +2655,13 @@ def _pick_next_autopilot_round(
     succ_by_acc, fails_by_triple = _get_today_account_usage(conn, today_str=day)
     last_fin_map = _get_account_last_finished_map(conn, day) if enforce_cooldown else {}
 
-    # 索引：owner_id -> platform -> [valid accounts]
+    # 索引：owner_id -> platform -> [valid & non-excluded accounts]
     owner_plat_accs: dict[int, dict[str, list[dict[str, Any]]]] = {}
     all_valid_acc_ids: list[int] = []
     for pkey in valid_platforms:
         for acc in all_accounts_by_plat.get(pkey, []):
             oid = acc.get("owner_id")
-            if oid is not None and acc.get("valid"):
+            if oid is not None and acc.get("valid") and not acc.get("excluded"):
                 owner_plat_accs.setdefault(int(oid), {}).setdefault(pkey, []).append(acc)
                 all_valid_acc_ids.append(int(acc["id"]))
 
@@ -3518,6 +3553,7 @@ def _build_auto_fifo_plan(
     max_rows: int = 0,
     allowed_owner_ids: list[int] | None = None,
     only_unpublished_rows: bool = False,
+    excluded_account_ids: list[int] | set[int] | None = None,
 ) -> dict[str, Any]:
     """按表格规则 + 双 FIFO 队列生成发布计划：
 
@@ -3532,14 +3568,29 @@ def _build_auto_fifo_plan(
     owners, _ = _list_owners_summary(conn, all_accounts_by_plat)
     owner_by_id: dict[int, dict[str, Any]] = {o["id"]: o for o in owners}
     owner_by_name: dict[str, dict[str, Any]] = {o["name"].strip(): o for o in owners if o.get("name")}
+    explicit_excluded = (
+        set(_normalize_account_id_list(excluded_account_ids))
+        if excluded_account_ids is not None
+        else None
+    )
 
-    # 按 owner_id -> platform -> [valid accounts] 建索引
+    # 按 owner_id -> platform -> [valid & non-excluded accounts] 建索引
     owner_plat_accs: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    owner_plat_excluded: set[tuple[int, str]] = set()
     for pkey in valid_platforms:
         for acc in all_accounts_by_plat.get(pkey, []):
             oid = acc.get("owner_id")
-            if oid is not None and acc.get("valid"):
-                owner_plat_accs.setdefault(int(oid), {}).setdefault(pkey, []).append(acc)
+            if oid is None or not acc.get("valid"):
+                continue
+            is_excl = (
+                int(acc["id"]) in explicit_excluded
+                if explicit_excluded is not None
+                else bool(acc.get("excluded"))
+            )
+            if is_excl:
+                owner_plat_excluded.add((int(oid), pkey))
+                continue
+            owner_plat_accs.setdefault(int(oid), {}).setdefault(pkey, []).append(acc)
 
     initial_queues = _load_fifo_queues(conn, owners)
     work_queues: dict[str, list[int]] = {
@@ -3604,11 +3655,16 @@ def _build_auto_fifo_plan(
             pcfg = SUPPORTED_PLATFORMS[pkey]
             accs = plat_map.get(pkey) or []
             if not accs:
+                reason = (
+                    f"「{chosen_owner['name']}」的{pcfg['name']}账号已设为跳过"
+                    if (chosen_owner["id"], pkey) in owner_plat_excluded
+                    else f"「{chosen_owner['name']}」暂无可用的{pcfg['name']}有效账号"
+                )
                 skipped.append(
                     {
                         "row_code": cand["code"],
                         "platform": pkey,
-                        "reason": f"「{chosen_owner['name']}」暂无可用的{pcfg['name']}有效账号",
+                        "reason": reason,
                     }
                 )
                 continue
@@ -3893,6 +3949,7 @@ def _build_plan_items(
     dispatch_mode: str = "manual",
     allowed_owner_ids: list[int] | None = None,
     only_unpublished_rows: bool = False,
+    excluded_account_ids: list[int] | set[int] | None = None,
 ) -> dict[str, Any]:
     """生成待发布任务矩阵：
     - dispatch_mode='auto_fifo': 软广个人队列 / 硬广企业队列 + 指定对接销售提队首后移队尾 + 只补未发布平台
@@ -3915,6 +3972,7 @@ def _build_plan_items(
             max_rows=max_rows,
             allowed_owner_ids=allowed_owner_ids,
             only_unpublished_rows=only_unpublished_rows,
+            excluded_account_ids=excluded_account_ids,
         )
 
     selected_id_set = {int(aid) for aid in (selected_account_ids or [])}
@@ -3925,8 +3983,8 @@ def _build_plan_items(
         if selected_id_set:
             chosen = [a for a in accs if a["id"] in selected_id_set]
         else:
-            # 未显式传账号时，自动选中所选平台下所有已登录有效账号
-            chosen = [a for a in accs if a["valid"]]
+            # 未显式传账号时，自动选中所选平台下所有未设为跳过的已登录有效账号
+            chosen = [a for a in accs if a["valid"] and not a.get("excluded")]
         if chosen:
             platform_accounts[pkey] = chosen
 
@@ -4105,6 +4163,7 @@ def get_config():
         owner_by_id = {o["id"]: o for o in owners}
         fifo_queues = _format_queues_view(_load_fifo_queues(conn, owners), owner_by_id)
         xhs_block_keywords = _get_xhs_block_keywords(conn)
+        excluded_account_ids = sorted(_get_excluded_account_ids(conn))
         active = _find_active_local_run(conn)
         is_wb_master, cur_wid, wb_master = _is_this_node_writeback_master(conn)
     return _ok(
@@ -4117,6 +4176,7 @@ def get_config():
             "fifo_queues": fifo_queues,
             "xhs_block_keywords": xhs_block_keywords,
             "default_xhs_block_keywords": list(DEFAULT_XHS_BLOCK_KEYWORDS),
+            "excluded_account_ids": excluded_account_ids,
             "node_info": {
                 "db_mode": _db.get_db_mode(),
                 "node_id": _db.get_node_id(),
@@ -4186,6 +4246,63 @@ def update_xhs_keywords():
             "default_xhs_block_keywords": list(DEFAULT_XHS_BLOCK_KEYWORDS),
         },
         msg="已恢复默认小红书屏蔽词" if reset else f"已保存 {len(saved)} 个小红书外站屏蔽词",
+    )
+
+
+@tencent_batch_bp.put("/excluded-accounts")
+def update_excluded_accounts():
+    """设置批量图文发布（自动 FIFO / 连续托管）中跳过或恢复的账号 ID 列表。"""
+    data = request.get_json(silent=True) or {}
+    now = datetime.now()
+    with _connect() as conn:
+        current = _get_excluded_account_ids(conn)
+        if "excluded_account_ids" in data:
+            next_set = set(_normalize_account_id_list(data.get("excluded_account_ids")))
+            msg = f"已更新跳过账号列表（共 {len(next_set)} 个账号暂不参与自动发布）"
+        else:
+            excluded_flag = bool(data.get("excluded", True))
+            target_ids = _normalize_account_id_list(
+                data.get("account_ids")
+                if isinstance(data.get("account_ids"), list)
+                else ([data.get("account_id")] if data.get("account_id") is not None else [])
+            )
+            if not target_ids:
+                return _err("请提供 account_id、account_ids 或 excluded_account_ids", 400)
+            next_set = set(current)
+            if excluded_flag:
+                next_set.update(target_ids)
+                msg = f"已将 {len(target_ids)} 个账号设为跳过（自动 FIFO 与连续托管均跳过）"
+            else:
+                next_set.difference_update(target_ids)
+                msg = f"已恢复 {len(target_ids)} 个账号参与自动发布"
+
+        saved = _save_excluded_account_ids(conn, next_set)
+        conn.commit()
+
+        cfg = _load_autopilot_config(conn)
+        accounts_by_platform = _list_platform_accounts(conn)
+        owners, unbound_count = _list_owners_summary(conn, accounts_by_platform)
+        owner_by_id = {o["id"]: o for o in owners}
+        fifo_queues = _format_queues_view(_load_fifo_queues(conn, owners), owner_by_id)
+        today_quota = _build_today_quota_view(conn, cfg, now_dt=now)
+        daily_schedule = _ensure_today_schedule(
+            conn,
+            cfg,
+            now_dt=now,
+            force_regenerate=(cfg.get("schedule_mode") == "time_windows"),
+        )
+    _autopilot_wakeup.set()
+    return _ok(
+        {
+            "excluded_account_ids": saved,
+            "accounts_by_platform": accounts_by_platform,
+            "owners": owners,
+            "unbound_count": unbound_count,
+            "fifo_queues": fifo_queues,
+            "today_quota": today_quota,
+            "daily_schedule": daily_schedule,
+        },
+        msg=msg,
     )
 
 
@@ -4284,6 +4401,7 @@ def preview_plan():
                 dispatch_mode=dispatch_mode,
                 allowed_owner_ids=data.get("allowed_owner_ids") or None,
                 only_unpublished_rows=bool(data.get("only_unpublished_rows", True)),
+                excluded_account_ids=data.get("excluded_account_ids") if "excluded_account_ids" in data else None,
             )
         plan.pop("_next_queue_ids", None)
         plan.pop("_next_owner_last_bucket", None)
@@ -4340,6 +4458,7 @@ def start_run():
                     dispatch_mode=dispatch_mode,
                     allowed_owner_ids=data.get("allowed_owner_ids") or None,
                     only_unpublished_rows=bool(data.get("only_unpublished_rows", True)),
+                    excluded_account_ids=data.get("excluded_account_ids") if "excluded_account_ids" in data else None,
                 )
                 if not plan["items"]:
                     reason_hint = ""

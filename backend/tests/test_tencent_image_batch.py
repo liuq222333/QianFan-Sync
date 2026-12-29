@@ -2403,6 +2403,189 @@ def test_multidevice_single_writeback_master_node_and_parallel_busy(tmp_path, mo
         _db.clear_workspace_user()
 
 
+def test_excluded_accounts_per_owner_fifo_autopilot_schedule_and_api(tmp_path, monkeypatch):
+    """验证跳过某人的某些账号：覆盖自动 FIFO、连续托管、今日配额/时间表与 PUT /excluded-accounts 接口。"""
+    from datetime import datetime
+    from flask import Flask
+
+    db_file = tmp_path / "test_excluded_accs.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT DEFAULT '')")
+        conn.execute(
+            """
+            CREATE TABLE user_info (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type INTEGER NOT NULL,
+                filePath TEXT NOT NULL,
+                userName TEXT NOT NULL,
+                status INTEGER DEFAULT 0,
+                avatar TEXT DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE account_owners (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                owner_type TEXT DEFAULT 'personal',
+                remark TEXT DEFAULT '',
+                color TEXT DEFAULT '#6366f1',
+                sort_order INTEGER DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE account_owner_bindings (
+                account_id INTEGER PRIMARY KEY,
+                owner_id INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute("INSERT INTO account_owners (id, name, owner_type) VALUES (1, '张三', 'personal')")
+        conn.execute("INSERT INTO account_owners (id, name, owner_type) VALUES (2, '李四', 'personal')")
+        # 张三：抖音(11)、小红书(12)；李四：抖音(21)、小红书(22)
+        conn.executemany(
+            "INSERT INTO user_info (id, type, filePath, userName, status) VALUES (?, ?, ?, ?, 1)",
+            [
+                (11, 3, "dy_z.json", "抖音张三"),
+                (12, 1, "xhs_z.json", "小红书张三"),
+                (21, 3, "dy_l.json", "抖音李四"),
+                (22, 1, "xhs_l.json", "小红书李四"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO account_owner_bindings (account_id, owner_id) VALUES (?, ?)",
+            [(11, 1), (12, 1), (21, 2), (22, 2)],
+        )
+        conn.commit()
+
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    rows = [
+        {
+            "code": "R_OK",
+            "title": "普通拍摄技巧",
+            "content": "通用内容不带外站词",
+            "topics_raw": "#拍摄",
+            "content_category": "软广",
+            "sales_owner": "",
+            "images": [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}],
+        },
+        {
+            "code": "R_BLK",
+            "title": "淘宝运营干货",
+            "content": "淘宝店铺怎么优化",
+            "topics_raw": "#电商",
+            "content_category": "软广",
+            "sales_owner": "",
+            "images": [{"url": "https://docimg1.docs.qq.com/image/2.jpeg"}],
+        },
+    ]
+
+    # 1) 仅跳过 张三 的小红书(12)，保留 张三的抖音(11) 以及 李四全部账号(21, 22)
+    with tb._connect() as conn:
+        tb._save_excluded_account_ids(conn, [12])
+        conn.commit()
+
+        # 自动 FIFO：张三因无小红书能力优先拿 R_BLK(仅发抖音)，李四拿 R_OK(发抖音+小红书)
+        plan = tb._build_plan_items(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            selected_platforms=["douyin", "xiaohongshu"],
+            selected_account_ids=[],
+            dispatch_mode="auto_fifo",
+            skip_published=True,
+        )
+        by_owner_plats: dict[str, list[str]] = {}
+        for it in plan["items"]:
+            by_owner_plats.setdefault(it["owner_name"], []).append(it["platform"])
+        assert by_owner_plats["张三"] == ["douyin"]
+        assert sorted(by_owner_plats["李四"]) == ["douyin", "xiaohongshu"]
+
+        # 指定给张三的普通稿（可发小红书），应明确记录「张三」的小红书账号已设为跳过
+        designated_row = dict(rows[0], sales_owner="张三")
+        plan_des = tb._build_plan_items(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=[designated_row],
+            selected_platforms=["douyin", "xiaohongshu"],
+            selected_account_ids=[],
+            dispatch_mode="auto_fifo",
+            skip_published=True,
+        )
+        assert [it["platform"] for it in plan_des["items"]] == ["douyin"]
+        assert any("小红书账号已设为跳过" in s.get("reason", "") for s in plan_des["skipped"])
+
+        # 连续自动托管：张三不会发小红书(12)，且优先领 R_BLK 保留 R_OK 给能发小红书的李四
+        cfg = tb._load_autopilot_config(conn)
+        cfg["platforms"] = ["douyin", "xiaohongshu"]
+        cfg["quota_mode"] = "fixed"
+        cfg["daily_limit"] = 2
+        picked = tb._pick_next_autopilot_round(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            cfg=cfg,
+            today_str="2026-12-29",
+            now_dt=datetime(2026, 12, 29, 9, 0, 0),
+        )
+        assert picked["found"] is True
+        assert picked["owner_name"] == "张三"
+        assert picked["row_code"] == "R_BLK"
+        assert [it["account_id"] for it in picked["items"]] == [11]
+
+        # 2) 跳过张三全部账号(11, 12) -> 排程轮数只剩李四(1人 × 2轮)，托管直接跳过张三选李四
+        tb._save_excluded_account_ids(conn, [11, 12])
+        conn.commit()
+        rounds = tb._compute_owner_remaining_rounds(conn, cfg, "2026-12-29")
+        assert rounds == [2]
+        quota_view = tb._build_today_quota_view(conn, cfg, today_str="2026-12-29")
+        zhang_accs = next(o["accounts"] for o in quota_view if o["owner_name"] == "张三")
+        assert all(a["excluded"] is True for a in zhang_accs)
+        picked2 = tb._pick_next_autopilot_round(
+            conn=conn,
+            sheet_url=sheet_url,
+            rows=rows,
+            cfg=cfg,
+            today_str="2026-12-29",
+            now_dt=datetime(2026, 12, 29, 9, 0, 0),
+        )
+        assert picked2["found"] is True
+        assert picked2["owner_name"] == "李四"
+        assert sorted(it["account_id"] for it in picked2["items"]) == [21, 22]
+
+    # 3) HTTP 接口测试：单账号切换、批量切换、全部恢复、/config 同步返回
+    test_app = Flask(__name__)
+    test_app.register_blueprint(tb.tencent_batch_bp)
+    monkeypatch.setattr(tb, "_initialized", True)
+    client = test_app.test_client()
+
+    r_cfg = client.get("/api/tencent-batch/config").get_json()
+    assert r_cfg["data"]["excluded_account_ids"] == [11, 12]
+    zhang_info = next(o for o in r_cfg["data"]["owners"] if o["name"] == "张三")
+    assert zhang_info["valid_count"] == 0
+    assert zhang_info["excluded_count"] == 2
+
+    # 恢复 11（张三抖音）
+    r_one = client.put("/api/tencent-batch/excluded-accounts", json={"account_id": 11, "excluded": False}).get_json()
+    assert r_one["code"] == 200
+    assert r_one["data"]["excluded_account_ids"] == [12]
+
+    # 批量跳过 21、22（李四全部）
+    r_batch = client.put("/api/tencent-batch/excluded-accounts", json={"account_ids": [21, 22], "excluded": True}).get_json()
+    assert r_batch["data"]["excluded_account_ids"] == [12, 21, 22]
+
+    # 全部恢复
+    r_clear = client.put("/api/tencent-batch/excluded-accounts", json={"excluded_account_ids": []}).get_json()
+    assert r_clear["data"]["excluded_account_ids"] == []
+
+
+
 def test_only_unpublished_rows_default_and_filtering(tmp_path, monkeypatch):
     """验证「仅发布完全未发布行」默认开启，跳过全部已发与部分已发旧行，且保留指定了销售但未发布的新行。"""
     db_file = tmp_path / "test_unpub.db"

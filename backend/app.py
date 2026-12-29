@@ -112,13 +112,13 @@ def _clear_workspace_user(_exc=None):
 @app.route("/api/workspace/current", methods=["GET"])
 def workspace_current():
     """获取当前电脑已记住的登录用户名与所有可选用户名列表。"""
-    saved = _db.get_saved_workspace_user()
+    current_user = _db.get_workspace_user() or _db.get_saved_workspace_user()
     users = _db.list_app_users(_get_db_path())
     return jsonify({
         "code": 200,
         "msg": "ok",
         "data": {
-            "username": saved,
+            "username": current_user,
             "users": users,
             "db_mode": _db.get_db_mode(),
         },

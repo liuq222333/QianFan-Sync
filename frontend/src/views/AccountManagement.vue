@@ -1294,7 +1294,12 @@ const transferSubmitting = ref(false)
 
 const transferCandidateWorkspaces = computed(() => {
   const cur = (transferCurrentWorkspace.value || '').trim()
-  return (transferWorkspaceUsers.value || []).filter((u) => u.username && u.username !== cur)
+  return (transferWorkspaceUsers.value || [])
+    .map((u) => ({
+      ...u,
+      username: (u.username || u.userName || '').trim()
+    }))
+    .filter((u) => u.username && u.username !== cur)
 })
 
 const openTransferOwnerDialog = async (owner) => {
