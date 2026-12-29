@@ -356,6 +356,8 @@ def ensure_tables() -> None:
                 slot_index INTEGER NOT NULL DEFAULT 0,
                 scheduled_at TEXT NOT NULL,
                 window_type TEXT NOT NULL DEFAULT 'primary',
+                window_index INTEGER NOT NULL DEFAULT 0,
+                owner_id INTEGER,
                 status TEXT NOT NULL DEFAULT 'pending',
                 run_id TEXT DEFAULT '',
                 row_code TEXT DEFAULT '',
@@ -410,6 +412,8 @@ def ensure_tables() -> None:
             ("tencent_batch_tasks", "content_category", "TEXT DEFAULT ''"),
             ("tencent_batch_tasks", "assign_source", "TEXT DEFAULT ''"),
             ("tencent_autopilot_daily_slots", "worker_id", "TEXT NOT NULL DEFAULT ''"),
+            ("tencent_autopilot_daily_slots", "owner_id", "INTEGER"),
+            ("tencent_autopilot_daily_slots", "window_index", "INTEGER NOT NULL DEFAULT 0"),
         ):
             _db.add_column_if_missing(conn, tbl, col_name, col_def)
         conn.execute(
@@ -2220,7 +2224,7 @@ def _normalize_time_windows(
     allow_empty: bool = False,
     label: str = "时间段",
 ) -> list[dict[str, str]]:
-    """校验、排序并合并重叠的时间段列表。"""
+    """校验并按开始时间排序时间段列表（允许首尾相接作为独立时段，禁止时段重叠）。"""
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -2246,14 +2250,63 @@ def _normalize_time_windows(
         raise ValueError(f"请至少配置一个有效的{label}")
 
     intervals.sort(key=lambda x: (x[0], x[1]))
-    merged: list[tuple[int, int]] = [intervals[0]]
-    for s, e in intervals[1:]:
-        ps, pe = merged[-1]
-        if s <= pe:
-            merged[-1] = (ps, max(pe, e))
-        else:
-            merged.append((s, e))
-    return [{"start": _fmt_sec_to_hhmm(s), "end": _fmt_sec_to_hhmm(e)} for s, e in merged]
+    for idx in range(1, len(intervals)):
+        ps, pe = intervals[idx - 1]
+        s, e = intervals[idx]
+        if s < pe:
+            raise ValueError(
+                f"{label}存在重叠（{_fmt_sec_to_hhmm(ps)}-{_fmt_sec_to_hhmm(pe)} 与 "
+                f"{_fmt_sec_to_hhmm(s)}-{_fmt_sec_to_hhmm(e)}），请调整为互不重叠的时间段"
+            )
+    return [{"start": _fmt_sec_to_hhmm(s), "end": _fmt_sec_to_hhmm(e)} for s, e in intervals]
+
+
+def _collect_all_windows(
+    cfg: dict[str, Any],
+    *,
+    strict_overlap: bool = True,
+) -> list[dict[str, Any]]:
+    """合并主时间段与备用时间段为按时间顺序排列的统一时段列表。"""
+    combined: list[dict[str, Any]] = []
+    for w in cfg.get("time_windows") or []:
+        s_sec = _parse_hhmm_to_sec(w["start"])
+        e_sec = _parse_hhmm_to_sec(w["end"])
+        if e_sec > s_sec:
+            combined.append(
+                {
+                    "start": _fmt_sec_to_hhmm(s_sec),
+                    "end": _fmt_sec_to_hhmm(e_sec),
+                    "start_sec": s_sec,
+                    "end_sec": e_sec,
+                    "window_type": "primary",
+                }
+            )
+    for w in cfg.get("fallback_windows") or []:
+        s_sec = _parse_hhmm_to_sec(w["start"])
+        e_sec = _parse_hhmm_to_sec(w["end"])
+        if e_sec > s_sec:
+            combined.append(
+                {
+                    "start": _fmt_sec_to_hhmm(s_sec),
+                    "end": _fmt_sec_to_hhmm(e_sec),
+                    "start_sec": s_sec,
+                    "end_sec": e_sec,
+                    "window_type": "fallback",
+                }
+            )
+    combined.sort(key=lambda x: (x["start_sec"], x["end_sec"], 0 if x["window_type"] == "primary" else 1))
+    if strict_overlap:
+        for idx in range(1, len(combined)):
+            prev = combined[idx - 1]
+            cur = combined[idx]
+            if cur["start_sec"] < prev["end_sec"]:
+                raise ValueError(
+                    f"主发送时间段与备用时间段存在重叠（{prev['start']}-{prev['end']} 与 "
+                    f"{cur['start']}-{cur['end']}），请调整为互不重叠的时间段"
+                )
+    for idx, item in enumerate(combined):
+        item["idx"] = idx
+    return combined
 
 
 def _default_autopilot_config(sheet_url: str = "") -> dict[str, Any]:
@@ -2310,6 +2363,8 @@ def _normalize_autopilot_config(raw: dict[str, Any] | None, fallback_url: str = 
         allow_empty=True,
         label="备用（其他）时间段",
     )
+    if schedule_mode == "time_windows":
+        _collect_all_windows({"time_windows": time_windows, "fallback_windows": fallback_windows}, strict_overlap=True)
 
     min_slot_gap_min = max(3, min(120, int(raw.get("min_slot_gap_min", base["min_slot_gap_min"]))))
     daily_limit = max(1, min(50, int(raw.get("daily_limit", base["daily_limit"]))))
@@ -2367,11 +2422,76 @@ def _compute_ramp_stage(sent_days: int) -> tuple[int, int, int]:
     return week_stage, 4, 5
 
 
+def _get_account_owner_map(
+    conn: sqlite3.Connection,
+    account_ids: list[int],
+) -> tuple[dict[int, int], dict[int, list[int]]]:
+    """查询账号与归属人的映射，返回 (acc_to_owner, owner_to_all_accs)。
+    owner_to_all_accs 包含这些归属人名下的全部已绑定账号，便于同人多平台统一当日配额。
+    """
+    if not account_ids or not _db.table_exists(conn, "account_owner_bindings"):
+        return {}, {}
+    uniq_ids = sorted({int(aid) for aid in account_ids})
+    ph = ",".join("?" * len(uniq_ids))
+    acc_to_owner: dict[int, int] = {}
+    owner_ids: set[int] = set()
+    for r in conn.execute(
+        f"SELECT account_id, owner_id FROM account_owner_bindings WHERE account_id IN ({ph})",
+        tuple(uniq_ids),
+    ).fetchall():
+        if r["owner_id"] is None:
+            continue
+        aid = int(r["account_id"])
+        oid = int(r["owner_id"])
+        acc_to_owner[aid] = oid
+        owner_ids.add(oid)
+    owner_to_all_accs: dict[int, list[int]] = {}
+    if owner_ids:
+        oph = ",".join("?" * len(owner_ids))
+        for r in conn.execute(
+            f"SELECT account_id, owner_id FROM account_owner_bindings WHERE owner_id IN ({oph}) ORDER BY account_id ASC",
+            tuple(sorted(owner_ids)),
+        ).fetchall():
+            aid = int(r["account_id"])
+            oid = int(r["owner_id"])
+            acc_to_owner[aid] = oid
+            owner_to_all_accs.setdefault(oid, []).append(aid)
+    return acc_to_owner, owner_to_all_accs
+
+
+def _get_owner_sent_days_before(
+    conn: sqlite3.Connection,
+    today_str: str,
+) -> dict[int, int]:
+    """统计每个归属人（合并其名下所有平台账号）在 today_str 之前实际有正式发布成功记录的不同自然日天数。"""
+    if not _db.table_exists(conn, "account_owner_bindings"):
+        return {}
+    days_by_owner: dict[int, int] = {}
+    for r in conn.execute(
+        """
+        SELECT b.owner_id,
+               COUNT(DISTINCT substr(COALESCE(NULLIF(t.finished_at, ''), t.created_at), 1, 10)) AS days_cnt
+        FROM tencent_batch_tasks t
+        JOIN tencent_batch_runs r ON r.id = t.run_id
+        JOIN account_owner_bindings b ON b.account_id = t.account_id
+        WHERE r.dry_run = 0
+          AND t.status = 'success'
+          AND length(substr(COALESCE(NULLIF(t.finished_at, ''), t.created_at), 1, 10)) = 10
+          AND substr(COALESCE(NULLIF(t.finished_at, ''), t.created_at), 1, 10) < ?
+        GROUP BY b.owner_id
+        """,
+        (today_str,),
+    ).fetchall():
+        if r["owner_id"] is not None:
+            days_by_owner[int(r["owner_id"])] = int(r["days_cnt"] or 0)
+    return days_by_owner
+
+
 def _get_account_sent_days_before(
     conn: sqlite3.Connection,
     today_str: str,
 ) -> dict[int, int]:
-    """统计每个账号在 today_str 之前实际有正式发布成功记录的不同自然日天数。"""
+    """统计每个账号在 today_str 之前实际有正式发布成功记录的不同自然日天数（未绑定归属人时兜底使用）。"""
     days_by_acc: dict[int, int] = {}
     for r in conn.execute(
         """
@@ -2397,19 +2517,26 @@ def _get_or_create_daily_account_quotas(
     today_str: str,
     rng: random.Random | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """读取或首次随机生成并锁定今日各账号的阶梯养号每日配额。"""
+    """读取或首次随机生成并锁定今日各账号的阶梯养号每日配额。
+
+    同一归属人名下的所有平台账号统一共享同一套当日配额（同一已发天数、周阶段与当日随机篇数），
+    避免同一人在同一天内各平台每日发送数量不一致；未绑定归属人的账号按单账号独立计算。
+    """
     if not account_ids:
         return {}
     uniq_ids = sorted({int(aid) for aid in account_ids})
+    acc_to_owner, owner_to_all_accs = _get_account_owner_map(conn, uniq_ids)
+
+    query_ids = sorted(set(uniq_ids) | {aid for accs in owner_to_all_accs.values() for aid in accs})
     existing: dict[int, dict[str, Any]] = {}
-    placeholders = ",".join("?" * len(uniq_ids))
+    placeholders = ",".join("?" * len(query_ids))
     for r in conn.execute(
         f"""
         SELECT account_id, sent_days, week_stage, min_limit, max_limit, daily_limit
         FROM tencent_account_daily_quotas
         WHERE day = ? AND account_id IN ({placeholders})
         """,
-        (today_str, *uniq_ids),
+        (today_str, *query_ids),
     ).fetchall():
         existing[int(r["account_id"])] = {
             "sent_days": int(r["sent_days"]),
@@ -2419,29 +2546,123 @@ def _get_or_create_daily_account_quotas(
             "daily_limit": int(r["daily_limit"]),
         }
 
-    missing = [aid for aid in uniq_ids if aid not in existing]
-    if missing:
-        sent_days_map = _get_account_sent_days_before(conn, today_str)
+    # 按归属人分组；未绑定归属人的账号各自成组
+    groups: list[tuple[int | None, list[int]]] = []
+    seen_owners: set[int] = set()
+    for aid in uniq_ids:
+        oid = acc_to_owner.get(aid)
+        if oid is not None:
+            if oid not in seen_owners:
+                seen_owners.add(oid)
+                members = sorted(set(owner_to_all_accs.get(oid, [])) | {aid})
+                groups.append((oid, members))
+        else:
+            groups.append((None, [aid]))
+
+    need_write = False
+    for oid, members in groups:
+        if any(m not in existing for m in members):
+            need_write = True
+            break
+        if oid is not None and len(members) > 1:
+            first = existing[members[0]]
+            if any(existing[m] != first for m in members[1:]):
+                need_write = True
+                break
+
+    if need_write:
+        owner_sent_days_map = _get_owner_sent_days_before(conn, today_str) if seen_owners else {}
+        acc_sent_days_map = (
+            _get_account_sent_days_before(conn, today_str)
+            if any(oid is None for oid, _ in groups)
+            else {}
+        )
         rand = rng or random
         now_iso = datetime.now().isoformat()
-        for aid in missing:
-            sent_days = sent_days_map.get(aid, 0)
-            week_stage, min_lim, max_lim = _compute_ramp_stage(sent_days)
-            drawn = rand.randint(min_lim, max_lim)
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO tencent_account_daily_quotas
-                    (day, account_id, sent_days, week_stage, min_limit, max_limit, daily_limit, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (today_str, aid, sent_days, week_stage, min_lim, max_lim, drawn, now_iso),
-            )
+
+        for oid, members in groups:
+            present = [existing[m] for m in members if m in existing]
+            if present and all(p == present[0] for p in present):
+                # 同人已有统一锁定的当日配额，新增兄弟账号直接继承
+                canonical = present[0]
+            elif present:
+                # 兼容升级：若同人名下存量当日配额不一致，按该人真实阶段对齐统一
+                sent_days = (
+                    owner_sent_days_map.get(oid, 0)
+                    if oid is not None
+                    else acc_sent_days_map.get(members[0], 0)
+                )
+                week_stage, min_lim, max_lim = _compute_ramp_stage(sent_days)
+                max_prev = max(p["daily_limit"] for p in present)
+                aligned_limit = min(max_lim, max(min_lim, max_prev))
+                canonical = {
+                    "sent_days": sent_days,
+                    "week_stage": week_stage,
+                    "min_limit": min_lim,
+                    "max_limit": max_lim,
+                    "daily_limit": aligned_limit,
+                }
+            else:
+                # 今日首次为该归属人抽签：同一人只抽一次，名下全部平台共享
+                sent_days = (
+                    owner_sent_days_map.get(oid, 0)
+                    if oid is not None
+                    else acc_sent_days_map.get(members[0], 0)
+                )
+                week_stage, min_lim, max_lim = _compute_ramp_stage(sent_days)
+                drawn = rand.randint(min_lim, max_lim)
+                canonical = {
+                    "sent_days": sent_days,
+                    "week_stage": week_stage,
+                    "min_limit": min_lim,
+                    "max_limit": max_lim,
+                    "daily_limit": drawn,
+                }
+
+            for aid in members:
+                if aid not in existing:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO tencent_account_daily_quotas
+                            (day, account_id, sent_days, week_stage, min_limit, max_limit, daily_limit, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            today_str,
+                            aid,
+                            canonical["sent_days"],
+                            canonical["week_stage"],
+                            canonical["min_limit"],
+                            canonical["max_limit"],
+                            canonical["daily_limit"],
+                            now_iso,
+                        ),
+                    )
+                elif existing[aid] != canonical:
+                    conn.execute(
+                        """
+                        UPDATE tencent_account_daily_quotas
+                        SET sent_days = ?, week_stage = ?, min_limit = ?, max_limit = ?, daily_limit = ?
+                        WHERE day = ? AND account_id = ?
+                        """,
+                        (
+                            canonical["sent_days"],
+                            canonical["week_stage"],
+                            canonical["min_limit"],
+                            canonical["max_limit"],
+                            canonical["daily_limit"],
+                            today_str,
+                            aid,
+                        ),
+                    )
         conn.commit()
+        req_ph = ",".join("?" * len(uniq_ids))
+        existing = {}
         for r in conn.execute(
             f"""
             SELECT account_id, sent_days, week_stage, min_limit, max_limit, daily_limit
             FROM tencent_account_daily_quotas
-            WHERE day = ? AND account_id IN ({placeholders})
+            WHERE day = ? AND account_id IN ({req_ph})
             """,
             (today_str, *uniq_ids),
         ).fetchall():
@@ -2452,7 +2673,8 @@ def _get_or_create_daily_account_quotas(
                 "max_limit": int(r["max_limit"]),
                 "daily_limit": int(r["daily_limit"]),
             }
-    return existing
+
+    return {aid: existing[aid] for aid in uniq_ids if aid in existing}
 
 
 def _uses_ramp_quota(cfg: dict[str, Any]) -> bool:
@@ -2472,12 +2694,16 @@ def _resolve_account_quotas(
     if _uses_ramp_quota(cfg):
         return _get_or_create_daily_account_quotas(conn, account_ids, today_str, rng=rng)
     fixed_limit = max(1, int(cfg.get("daily_limit") or 2))
-    sent_days_map = _get_account_sent_days_before(conn, today_str)
+    acc_to_owner, _ = _get_account_owner_map(conn, account_ids)
+    owner_sent_days_map = _get_owner_sent_days_before(conn, today_str) if acc_to_owner else {}
+    acc_sent_days_map = _get_account_sent_days_before(conn, today_str)
     out: dict[int, dict[str, Any]] = {}
     for aid in account_ids:
-        sent_days = sent_days_map.get(int(aid), 0)
+        int_aid = int(aid)
+        oid = acc_to_owner.get(int_aid)
+        sent_days = owner_sent_days_map.get(oid, 0) if oid is not None else acc_sent_days_map.get(int_aid, 0)
         week_stage, _, _ = _compute_ramp_stage(sent_days)
-        out[int(aid)] = {
+        out[int_aid] = {
             "sent_days": sent_days,
             "week_stage": week_stage,
             "min_limit": fixed_limit,
@@ -2662,12 +2888,44 @@ def _sec_to_day_iso(day_str: str, sec: int) -> str:
 def _plan_daily_time_slots(
     day_str: str,
     now_dt: datetime,
-    owner_rounds_list: list[int],
+    owner_plans: list[dict[str, Any]] | list[int],
     cfg: dict[str, Any],
     rng: random.Random | None = None,
 ) -> dict[str, Any]:
-    """将今日各归属人所需轮次优先随机分配到主时间段，容量或单人1小时跨度不足时溢出到备用（其他）时间段。"""
-    total_needed = sum(max(0, int(r)) for r in owner_rounds_list)
+    """按「每人每时段最多 1 次、首个可用时段全员必发、其余任务随机分配到剩余时段」生成当日时间槽。
+
+    - 主时间段与备用时间段合并为统一按时间排序的时段列表
+    - 每个时间槽绑定具体的 (owner_id, owner_name, window_index)
+    - 若当日首个配置时段已过，自动把当前尚未结束的最早时段作为今日第 1 时段；剩余时段不足时多余任务计入 unscheduled_count
+    """
+    norm_plans: list[dict[str, Any]] = []
+    for i, entry in enumerate(owner_plans or []):
+        if isinstance(entry, dict):
+            rem = max(0, int(entry.get("remaining") or 0))
+            if rem <= 0:
+                continue
+            norm_plans.append(
+                {
+                    "owner_id": entry.get("owner_id"),
+                    "owner_name": str(entry.get("owner_name") or ""),
+                    "remaining": rem,
+                    "used_window_indices": {int(x) for x in (entry.get("used_window_indices") or ())},
+                }
+            )
+        else:
+            rem = max(0, int(entry or 0))
+            if rem <= 0:
+                continue
+            norm_plans.append(
+                {
+                    "owner_id": i + 1,
+                    "owner_name": f"人员{i + 1}",
+                    "remaining": rem,
+                    "used_window_indices": set(),
+                }
+            )
+
+    total_needed = sum(p["remaining"] for p in norm_plans)
     if total_needed <= 0:
         return {
             "slots": [],
@@ -2677,61 +2935,95 @@ def _plan_daily_time_slots(
             "unscheduled_count": 0,
         }
 
+    all_windows = _collect_all_windows(cfg, strict_overlap=False)
+    now_day = now_dt.strftime("%Y-%m-%d")
+    if day_str < now_day:
+        avail_windows: list[dict[str, Any]] = []
+    else:
+        cur_sec = (
+            now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+            if day_str == now_day
+            else 0
+        )
+        avail_windows = []
+        for w in all_windows:
+            eff_s = max(w["start_sec"], cur_sec)
+            if w["end_sec"] > eff_s:
+                avail_windows.append({**w, "eff_start": eff_s})
+
+    if not avail_windows:
+        return {
+            "slots": [],
+            "total_needed": total_needed,
+            "primary_count": 0,
+            "fallback_count": 0,
+            "unscheduled_count": total_needed,
+        }
+
+    rand = rng or random
     min_gap_sec = max(180, int(cfg.get("min_slot_gap_min", 3)) * 60)
     pref_gap_sec = max(min_gap_sec, int(cfg.get("between_owners_interval_min", 5)) * 60)
-    same_acc_sec = max(0, int(cfg.get("same_account_min_interval_min", 60)) * 60)
 
-    primary_segs = _clip_windows_to_segments(cfg.get("time_windows") or [], day_str, now_dt)
-    fallback_segs_raw = _clip_windows_to_segments(cfg.get("fallback_windows") or [], day_str, now_dt)
-    fallback_segs = _subtract_intervals(fallback_segs_raw, primary_segs)
+    first_w = avail_windows[0]
+    other_ws = avail_windows[1:]
+    window_buckets: dict[int, list[tuple[int | None, str]]] = {}
+    unscheduled = 0
 
-    # 1) 计算主时段容量（同时受「最小槽间距」与「单人发完后 60 分钟跨度」约束）
-    cap_primary_gap = _max_slots_in_segs(primary_segs, min_gap_sec)
-    if primary_segs and same_acc_sec > 0:
-        p_span = primary_segs[-1][1] - primary_segs[0][0]
-        max_per_owner_primary = int(max(0, p_span - 1) // same_acc_sec) + 1
-        primary_need_by_span = sum(min(r, max_per_owner_primary) for r in owner_rounds_list)
-    elif primary_segs:
-        primary_need_by_span = total_needed
-    else:
-        primary_need_by_span = 0
+    for op in norm_plans:
+        rem = op["remaining"]
+        used_w = op["used_window_indices"]
+        chosen: list[dict[str, Any]] = []
 
-    n_primary = min(total_needed, cap_primary_gap, primary_need_by_span)
-    gap_p = pref_gap_sec if n_primary <= _max_slots_in_segs(primary_segs, pref_gap_sec) else min_gap_sec
-    primary_secs = _sample_spaced_times_in_segs(primary_segs, n_primary, gap_p, rng=rng)
+        if first_w["idx"] not in used_w:
+            # 第 1 个可用时间段内，每个人员必安排 1 次发送
+            chosen.append(first_w)
+            extra_need = rem - 1
+        else:
+            extra_need = rem
 
-    # 2) 主时段排不下的溢出轮次分配到备用（其他）时间段，并保证与主时段槽位间距仍 >= min_gap_sec
-    overflow = total_needed - len(primary_secs)
-    fallback_secs: list[int] = []
-    if overflow > 0 and fallback_segs:
-        buffered = _subtract_intervals(
-            fallback_segs,
-            [(t - min_gap_sec + 1, t + min_gap_sec) for t in primary_secs],
-        )
-        cap_fb = _max_slots_in_segs(buffered, min_gap_sec)
-        n_fallback = min(overflow, cap_fb)
-        gap_f = pref_gap_sec if n_fallback <= _max_slots_in_segs(buffered, pref_gap_sec) else min_gap_sec
-        fallback_secs = _sample_spaced_times_in_segs(buffered, n_fallback, gap_f, rng=rng)
+        if extra_need > 0:
+            cand_others = [w for w in other_ws if w["idx"] not in used_w]
+            if cand_others:
+                take = min(extra_need, len(cand_others))
+                chosen.extend(rand.sample(cand_others, take))
 
-    combined = (
-        [(sec, "primary") for sec in primary_secs]
-        + [(sec, "fallback") for sec in fallback_secs]
-    )
-    combined.sort(key=lambda x: x[0])
+        unscheduled += max(0, rem - len(chosen))
+        for w in chosen:
+            window_buckets.setdefault(w["idx"], []).append((op["owner_id"], op["owner_name"]))
 
-    slots = [
-        {
-            "scheduled_at": _sec_to_day_iso(day_str, sec),
-            "window_type": wtype,
-        }
-        for sec, wtype in combined
-    ]
-    unscheduled = max(0, total_needed - len(slots))
+    slots: list[dict[str, Any]] = []
+    for w in avail_windows:
+        assigned = window_buckets.get(w["idx"]) or []
+        if not assigned:
+            continue
+        rand.shuffle(assigned)
+        seg = [(w["eff_start"], w["end_sec"])]
+        n_need = len(assigned)
+        cap_min = _max_slots_in_segs(seg, min_gap_sec)
+        n_fit = min(n_need, cap_min)
+        if n_fit < n_need:
+            unscheduled += n_need - n_fit
+        if n_fit <= 0:
+            continue
+        gap = pref_gap_sec if n_fit <= _max_slots_in_segs(seg, pref_gap_sec) else min_gap_sec
+        secs = _sample_spaced_times_in_segs(seg, n_fit, gap, rng=rand)
+        for sec, (oid, oname) in zip(secs, assigned[:n_fit]):
+            slots.append(
+                {
+                    "scheduled_at": _sec_to_day_iso(day_str, sec),
+                    "window_type": w["window_type"],
+                    "window_index": w["idx"],
+                    "owner_id": oid,
+                    "owner_name": oname,
+                }
+            )
+
+    slots.sort(key=lambda s: (s["scheduled_at"], s["window_index"]))
     return {
         "slots": slots,
         "total_needed": total_needed,
-        "primary_count": len(primary_secs),
-        "fallback_count": len(fallback_secs),
+        "primary_count": sum(1 for s in slots if s["window_type"] == "primary"),
+        "fallback_count": sum(1 for s in slots if s["window_type"] == "fallback"),
         "unscheduled_count": unscheduled,
     }
 
@@ -2762,18 +3054,18 @@ def _next_window_start_after(now_dt: datetime, cfg: dict[str, Any]) -> datetime 
     )
     if today_starts:
         return today_base + timedelta(seconds=today_starts[0])
-    # 明天优先取主时段最早开始时间
-    primary_starts = sorted(_parse_hhmm_to_sec(w["start"]) for w in (cfg.get("time_windows") or all_w))
-    return today_base + timedelta(days=1, seconds=primary_starts[0])
+    # 明天取最早一个时段的开始时间
+    earliest_starts = sorted(_parse_hhmm_to_sec(w["start"]) for w in all_w)
+    return today_base + timedelta(days=1, seconds=earliest_starts[0])
 
 
-def _compute_owner_remaining_rounds(
+def _compute_owner_remaining_plans(
     conn: sqlite3.Connection,
     cfg: dict[str, Any],
     today_str: str,
     rng: random.Random | None = None,
-) -> list[int]:
-    """计算当前所有有剩余配额的归属人今日分别还需发送的轮数列表。"""
+) -> list[dict[str, Any]]:
+    """计算当前所有有剩余配额的归属人今日还需发送的计划列表（含 owner_id、owner_name、remaining）。"""
     valid_platforms = set(p for p in (cfg.get("platforms") or []) if p in SUPPORTED_PLATFORMS)
     accounts_by_plat = _list_platform_accounts(conn)
     owners, _ = _list_owners_summary(conn, accounts_by_plat)
@@ -2793,7 +3085,7 @@ def _compute_owner_remaining_rounds(
     for a in all_accs:
         by_owner.setdefault(int(a["owner_id"]), []).append(a)
 
-    rounds_list: list[int] = []
+    plans: list[dict[str, Any]] = []
     for o in owners:
         owned = by_owner.get(o["id"]) or []
         if not owned:
@@ -2803,16 +3095,33 @@ def _compute_owner_remaining_rounds(
             default=0,
         )
         if rem > 0:
-            rounds_list.append(rem)
-    return rounds_list
+            plans.append(
+                {
+                    "owner_id": int(o["id"]),
+                    "owner_name": str(o["name"] or ""),
+                    "remaining": rem,
+                    "used_window_indices": set(),
+                }
+            )
+    return plans
+
+
+def _compute_owner_remaining_rounds(
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any],
+    today_str: str,
+    rng: random.Random | None = None,
+) -> list[int]:
+    """计算当前所有有剩余配额的归属人今日分别还需发送的轮数列表。"""
+    return [p["remaining"] for p in _compute_owner_remaining_plans(conn, cfg, today_str, rng=rng)]
 
 
 def _load_today_slots(conn: sqlite3.Connection, today_str: str, scope_key: str | None = None) -> list[dict[str, Any]]:
     wkey = _get_scope_key() if scope_key is None else scope_key
     rows = conn.execute(
         """
-        SELECT id, day, worker_id, slot_index, scheduled_at, window_type, status,
-               run_id, row_code, owner_name, note, created_at, executed_at
+        SELECT id, day, worker_id, slot_index, scheduled_at, window_type, window_index,
+               owner_id, status, run_id, row_code, owner_name, note, created_at, executed_at
         FROM tencent_autopilot_daily_slots
         WHERE day = ? AND worker_id = ?
         ORDER BY scheduled_at ASC, slot_index ASC
@@ -2844,22 +3153,46 @@ def _ensure_today_schedule(
             s["status"] == "pending" and s["scheduled_at"] < cutoff
             for s in existing
         )
+    # 兼容升级：若存在旧版未绑定 owner_id 的待发槽，自动重排为按人按时段绑定的时间槽
+    legacy_unbound_pending = any(
+        s["status"] == "pending" and s.get("owner_id") is None
+        for s in existing
+    )
 
     unscheduled_count = 0
     if cfg.get("schedule_mode", "time_windows") == "time_windows" and (
-        force_regenerate or stale_pending or not existing
+        force_regenerate or stale_pending or legacy_unbound_pending or not existing
     ):
-        running_cnt = sum(1 for s in existing if s["status"] == "running")
-        owner_rounds = _compute_owner_remaining_rounds(conn, cfg, today_str, rng=rng)
-        # 扣除当前正在运行中的轮次，避免重复排槽
-        adj_rounds = list(owner_rounds)
-        for _ in range(running_cnt):
-            if adj_rounds:
-                idx_max = max(range(len(adj_rounds)), key=lambda i: adj_rounds[i])
-                adj_rounds[idx_max] = max(0, adj_rounds[idx_max] - 1)
-                adj_rounds = [r for r in adj_rounds if r > 0]
+        owner_plans = _compute_owner_remaining_plans(conn, cfg, today_str, rng=rng)
+        # 统计每人今日已占用（已完成/运行中）的时间段，并扣除正在运行中的轮次
+        running_by_owner: dict[int, int] = {}
+        used_win_by_owner: dict[int, set[int]] = {}
+        for s in existing:
+            oid = s.get("owner_id")
+            if oid is None:
+                continue
+            oid_int = int(oid)
+            if s["status"] in ("done", "running"):
+                used_win_by_owner.setdefault(oid_int, set()).add(int(s.get("window_index") or 0))
+            if s["status"] == "running":
+                running_by_owner[oid_int] = running_by_owner.get(oid_int, 0) + 1
 
-        plan = _plan_daily_time_slots(today_str, now, adj_rounds, cfg, rng=rng)
+        adj_plans: list[dict[str, Any]] = []
+        for op in owner_plans:
+            oid_int = int(op["owner_id"])
+            rem = max(0, int(op["remaining"]) - running_by_owner.get(oid_int, 0))
+            if rem <= 0:
+                continue
+            adj_plans.append(
+                {
+                    "owner_id": oid_int,
+                    "owner_name": op["owner_name"],
+                    "remaining": rem,
+                    "used_window_indices": set(used_win_by_owner.get(oid_int, ())),
+                }
+            )
+
+        plan = _plan_daily_time_slots(today_str, now, adj_plans, cfg, rng=rng)
         unscheduled_count = plan["unscheduled_count"]
 
         conn.execute(
@@ -2876,8 +3209,9 @@ def _ensure_today_schedule(
             conn.execute(
                 """
                 INSERT INTO tencent_autopilot_daily_slots
-                    (id, day, worker_id, slot_index, scheduled_at, window_type, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                    (id, day, worker_id, slot_index, scheduled_at, window_type, window_index,
+                     owner_id, owner_name, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                 """,
                 (
                     str(uuid.uuid4()),
@@ -2886,6 +3220,9 @@ def _ensure_today_schedule(
                     base_idx + i,
                     sl["scheduled_at"],
                     sl["window_type"],
+                    int(sl.get("window_index") or 0),
+                    sl.get("owner_id"),
+                    sl.get("owner_name") or "",
                     now_iso,
                 ),
             )
@@ -2977,6 +3314,7 @@ def _pick_next_autopilot_round(
     cfg: dict[str, Any],
     today_str: str | None = None,
     now_dt: datetime | None = None,
+    target_owner_id: int | None = None,
 ) -> dict[str, Any]:
     """按账号阶梯随机上限 + 发完后 60 分钟防连发冷却 + 软广/硬广双 FIFO 队列，选出下一轮 1 条内容与 1 位归属人。
 
@@ -3241,6 +3579,8 @@ def _pick_next_autopilot_round(
         matched = owner_by_name.get(cand["sales_owner"])
         if not matched:
             continue
+        if target_owner_id is not None and int(matched["id"]) != int(target_owner_id):
+            continue
         matched_type = matched.get("owner_type") or "personal"
         if cand["req_type"] and matched_type != cand["req_type"]:
             continue
@@ -3257,6 +3597,8 @@ def _pick_next_autopilot_round(
     # 2) 未指定销售的待发内容：按 FIFO 人员顺序 + 双内容池（小红书可发 / 禁小红书）均衡取稿
     for req_type in category_order:
         for oid in list(work_queues.get(req_type) or []):
+            if target_owner_id is not None and int(oid) != int(target_owner_id):
+                continue
             owner_obj = owner_by_id.get(oid)
             if not owner_obj:
                 continue
@@ -3374,6 +3716,7 @@ def _autopilot_loop() -> None:
             continue
 
         active_slot: dict[str, Any] | None = None
+        slot_win_end_dt: datetime | None = None
         if cfg.get("schedule_mode", "time_windows") == "time_windows":
             # 确保本机今日时间槽已生成（按 worker_id 隔离，跨天自动生成新一天计划）
             with _connect() as conn:
@@ -3400,20 +3743,27 @@ def _autopilot_loop() -> None:
                     )
                     if in_win or has_more_today:
                         with _connect() as conn:
-                            _ensure_today_schedule(conn, cfg, now_dt=now, force_regenerate=True, scope_key=scope_key)
-                        continue
+                            regen = _ensure_today_schedule(conn, cfg, now_dt=now, force_regenerate=True, scope_key=scope_key)
+                        if any(s["status"] == "pending" for s in regen["slots"]):
+                            continue
                     nxt_dt = _next_window_start_after(now, cfg)
                     nxt_iso = nxt_dt.isoformat(timespec="seconds") if nxt_dt else ""
                     with _autopilot_lock:
                         if _autopilot_state["running"]:
                             _autopilot_state["phase"] = "waiting_tomorrow"
                             _autopilot_state["next_run_at"] = nxt_iso
-                            _autopilot_state["message"] = "今日主时段与备用时段均已结束，等待次日自动生成新计划"
+                            _autopilot_state["message"] = "今日可用时间段已全部安排或结束，等待次日自动生成新计划"
                 _autopilot_wakeup.wait(timeout=30)
                 _autopilot_wakeup.clear()
                 continue
 
             active_slot = pending_slots[0]
+            all_wins = _collect_all_windows(cfg, strict_overlap=False)
+            w_idx = int(active_slot.get("window_index") or 0)
+            if 0 <= w_idx < len(all_wins):
+                slot_win_end_dt = datetime.strptime(today, "%Y-%m-%d") + timedelta(
+                    seconds=all_wins[w_idx]["end_sec"]
+                )
             slot_dt = datetime.fromisoformat(active_slot["scheduled_at"])
             target_dt = slot_dt
             if between_ready_str:
@@ -3425,6 +3775,19 @@ def _autopilot_loop() -> None:
                     pass
 
             if not force_now:
+                if slot_win_end_dt is not None and target_dt >= slot_win_end_dt:
+                    with _connect() as conn:
+                        conn.execute(
+                            """
+                            UPDATE tencent_autopilot_daily_slots
+                            SET status = 'skipped', note = '已超出该发送时间段，跳过本槽'
+                            WHERE id = ?
+                            """,
+                            (active_slot["id"],),
+                        )
+                        conn.commit()
+                    continue
+
                 in_win, _ = _is_time_in_allowed_windows(target_dt, cfg)
                 if not in_win and target_dt.strftime("%Y-%m-%d") == today:
                     rem_any = (
@@ -3447,12 +3810,13 @@ def _autopilot_loop() -> None:
                 wait_sec = (target_dt - now).total_seconds()
                 if wait_sec > 0.5:
                     win_label = "备用时段" if active_slot["window_type"] == "fallback" else "主时段"
+                    slot_owner_part = f" · {active_slot['owner_name']}" if active_slot.get("owner_name") else ""
                     with _autopilot_lock:
                         if _autopilot_state["running"]:
                             _autopilot_state["phase"] = "waiting_slot"
                             _autopilot_state["next_run_at"] = target_dt.isoformat(timespec="seconds")
                             _autopilot_state["message"] = (
-                                f"等待下一发送槽（{win_label} · {target_dt.strftime('%H:%M:%S')}），"
+                                f"等待下一发送槽（时段{w_idx + 1}/{win_label}{slot_owner_part} · {target_dt.strftime('%H:%M:%S')}），"
                                 f"本机今日剩余 {len(pending_slots)} 轮"
                             )
                     _autopilot_wakeup.wait(timeout=min(wait_sec, 15))
@@ -3524,6 +3888,7 @@ def _autopilot_loop() -> None:
                         cfg=cfg,
                         today_str=today,
                         now_dt=now_dt_pick,
+                        target_owner_id=active_slot.get("owner_id") if active_slot else None,
                     )
                     if picked.get("found"):
                         claim_ok = True
@@ -3634,11 +3999,21 @@ def _autopilot_loop() -> None:
             if reason == "account_cooldown" and picked.get("ready_at"):
                 ready_iso = picked["ready_at"]
                 if active_slot:
+                    try:
+                        ready_dt_obj = datetime.fromisoformat(ready_iso)
+                    except ValueError:
+                        ready_dt_obj = None
                     with _connect() as conn:
-                        conn.execute(
-                            "UPDATE tencent_autopilot_daily_slots SET scheduled_at = ?, note = ? WHERE id = ?",
-                            (ready_iso, picked.get("message", "同账号 60 分钟冷却顺延"), active_slot["id"]),
-                        )
+                        if slot_win_end_dt is not None and ready_dt_obj is not None and ready_dt_obj >= slot_win_end_dt:
+                            conn.execute(
+                                "UPDATE tencent_autopilot_daily_slots SET status = 'skipped', note = ? WHERE id = ?",
+                                ("同账号冷却超出当前发送时间段，跳过本槽", active_slot["id"]),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE tencent_autopilot_daily_slots SET scheduled_at = ?, note = ? WHERE id = ?",
+                                (ready_iso, picked.get("message", "同账号 60 分钟冷却顺延"), active_slot["id"]),
+                            )
                         conn.commit()
                 with _autopilot_lock:
                     if _autopilot_state["running"]:
@@ -3650,6 +4025,14 @@ def _autopilot_loop() -> None:
                 continue
 
             if reason == "quota_full":
+                if active_slot and active_slot.get("owner_id") is not None:
+                    with _connect() as conn:
+                        conn.execute(
+                            "UPDATE tencent_autopilot_daily_slots SET status = 'skipped', note = '该人员今日配额已发完' WHERE day = ? AND worker_id = ? AND owner_id = ? AND status = 'pending'",
+                            (today, scope_key, active_slot["owner_id"]),
+                        )
+                        conn.commit()
+                    continue
                 if active_slot:
                     with _connect() as conn:
                         conn.execute(
@@ -3673,10 +4056,16 @@ def _autopilot_loop() -> None:
             next_dt = datetime.now() + timedelta(minutes=idle_min)
             if active_slot:
                 with _connect() as conn:
-                    conn.execute(
-                        "UPDATE tencent_autopilot_daily_slots SET scheduled_at = ?, note = ? WHERE id = ?",
-                        (next_dt.isoformat(timespec="seconds"), "暂无可发新稿，稍后自动巡检", active_slot["id"]),
-                    )
+                    if slot_win_end_dt is not None and next_dt >= slot_win_end_dt:
+                        conn.execute(
+                            "UPDATE tencent_autopilot_daily_slots SET status = 'skipped', note = ? WHERE id = ?",
+                            ("当前时间段内该人员暂无可发图文，跳过本槽", active_slot["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE tencent_autopilot_daily_slots SET scheduled_at = ?, note = ? WHERE id = ?",
+                            (next_dt.isoformat(timespec="seconds"), "暂无可发新稿，稍后自动巡检", active_slot["id"]),
+                        )
                     conn.commit()
             with _autopilot_lock:
                 if _autopilot_state["running"]:
@@ -5766,6 +6155,53 @@ def autopilot_status():
     return _ok(_build_autopilot_payload())
 
 
+def _validate_autopilot_window_capacity(
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any],
+    today_str: str | None = None,
+) -> None:
+    """校验时间段数量是否满足每人每时段最多 1 次的发送要求（任务数 > 时段数时抛 ValueError）。"""
+    if cfg.get("schedule_mode", "time_windows") != "time_windows":
+        return
+    all_windows = _collect_all_windows(cfg, strict_overlap=True)
+    total_windows = len(all_windows)
+    day = today_str or datetime.now().strftime("%Y-%m-%d")
+
+    if not _uses_ramp_quota(cfg):
+        required = max(1, int(cfg.get("daily_limit") or 2))
+        if required > total_windows:
+            raise ValueError(
+                f"每日任务数量（{required} 次/人）大于已配置时间段数量（{total_windows} 个，含主时段与备用时段）；"
+                f"每个人员在一个时间段内只能发送 1 次，请至少配置 {required} 个时间段或调低每日上限"
+            )
+        return
+
+    # 6 天阶梯随机模式：按当前所有活跃人员所在周阶段的最大可能篇数校验（W1≥3、W2≥4、W3+≥5）
+    valid_platforms = set(p for p in (cfg.get("platforms") or []) if p in SUPPORTED_PLATFORMS)
+    accounts_by_plat = _list_platform_accounts(conn)
+    all_accs = [
+        a
+        for pkey, accs in accounts_by_plat.items()
+        if pkey in valid_platforms
+        for a in accs
+        if a.get("valid") and not a.get("excluded") and a.get("owner_id") is not None
+    ]
+    if all_accs:
+        quotas = _resolve_account_quotas(conn, [a["id"] for a in all_accs], cfg, day)
+        required = max(
+            (max(int(q["max_limit"]), int(q["daily_limit"])) for q in quotas.values()),
+            default=3,
+        )
+    else:
+        required = 3
+
+    if required > total_windows:
+        raise ValueError(
+            f"当前最高阶段每日最多需发送 {required} 次/人，大于已配置时间段数量（{total_windows} 个，含主时段与备用时段）；"
+            f"每个人员在一个时间段内只能发送 1 次，请至少配置 {required} 个不重叠的时间段"
+        )
+
+
 @tencent_batch_bp.put("/autopilot/config")
 def autopilot_save_config():
     data = request.get_json(silent=True) or {}
@@ -5774,7 +6210,9 @@ def autopilot_save_config():
             normalize_sheet_url(data["sheet_url"])
         with _connect() as conn:
             merged = {**_load_autopilot_config(conn), **data}
-            cfg = _save_autopilot_config(conn, merged)
+            norm = _normalize_autopilot_config(merged, fallback_url=_get_saved_sheet_url(conn))
+            _validate_autopilot_window_capacity(conn, norm)
+            cfg = _save_autopilot_config(conn, norm)
             if cfg.get("sheet_url"):
                 _save_sheet_url(conn, cfg["sheet_url"])
             conn.commit()
@@ -5808,7 +6246,9 @@ def autopilot_start():
             merged = {**_load_autopilot_config(conn), **data}
             clean_url, _, _ = normalize_sheet_url(merged.get("sheet_url") or "")
             merged["sheet_url"] = clean_url
-            cfg = _save_autopilot_config(conn, merged)
+            norm = _normalize_autopilot_config(merged, fallback_url=_get_saved_sheet_url(conn))
+            _validate_autopilot_window_capacity(conn, norm)
+            cfg = _save_autopilot_config(conn, norm)
             _save_sheet_url(conn, clean_url)
             conn.commit()
     except (TencentSheetError, ValueError) as exc:

@@ -1751,6 +1751,7 @@ def test_ramp_stage_and_daily_account_quota_lock(tmp_path, monkeypatch):
     - 第 3 周及以上（>=12 天）：4~5 篇
     - 演练记录不计入发送天数
     - 当日首次抽签后落库锁定，同日不跳变，次日重新抽签
+    - 同一归属人名下所有平台账号统一共享同一套当日配额与阶段
     """
     import random
 
@@ -1765,11 +1766,17 @@ def test_ramp_stage_and_daily_account_quota_lock(tmp_path, monkeypatch):
     monkeypatch.setattr(tb, "DB_PATH", db_file)
     _init_xhs_dual_pool_db(
         db_file,
-        owners_spec=[(1, "P1", "personal", 1)],
+        owners_spec=[
+            (1, "P1", "personal", 1),
+            (2, "P2", "personal", 2),
+            (3, "P3", "personal", 3),
+        ],
         accs_spec=[
-            (101, 3, "a1.json", "新号W1", 1, 1),
-            (102, 1, "a2.json", "中号W2", 1, 1),
-            (103, 14, "a3.json", "老号W3", 1, 1),
+            (101, 3, "a1.json", "P1抖音", 1, 1),
+            (104, 1, "a1_xhs.json", "P1小红书", 1, 1),
+            (105, 14, "a1_zh.json", "P1知乎", 1, 1),
+            (102, 1, "a2.json", "P2小红书", 1, 2),
+            (103, 14, "a3.json", "P3知乎", 1, 3),
         ],
     )
     tb.ensure_tables()
@@ -1784,7 +1791,7 @@ def test_ramp_stage_and_daily_account_quota_lock(tmp_path, monkeypatch):
             "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('dry', ?, 1, 'done')",
             (sheet_url,),
         )
-        # 101: 仅 3 天正式 + 5 天演练（演练不计入 -> sent_days=3 -> W1）
+        # P1 (101/104/105): 仅 101 有 3 天正式 + 5 天演练（演练不计入 -> sent_days=3 -> W1），104/105 历史为 0 天
         for d in range(1, 4):
             conn.execute(
                 "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'formal', ?, 'C', 'douyin', 101, 'success', ?)",
@@ -1795,14 +1802,14 @@ def test_ramp_stage_and_daily_account_quota_lock(tmp_path, monkeypatch):
                 "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'dry', ?, 'C', 'douyin', 101, 'success', ?)",
                 (f"101-d-{d}", sheet_url, f"2026-12-{d:02d}T10:00:00"),
             )
-        # 102: 6 天正式（同一天发 2 条也只算 1 天 -> sent_days=6 -> W2）
+        # P2 (102): 6 天正式（同一天发 2 条也只算 1 天 -> sent_days=6 -> W2）
         for d in range(1, 7):
             for k in range(2):
                 conn.execute(
                     "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'formal', ?, 'C', 'xiaohongshu', 102, 'success', ?)",
                     (f"102-f-{d}-{k}", sheet_url, f"2026-12-{d:02d}T1{k}:00:00"),
                 )
-        # 103: 12 天正式（-> sent_days=12 -> W3）
+        # P3 (103): 12 天正式（-> sent_days=12 -> W3）
         for d in range(1, 13):
             conn.execute(
                 "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'formal', ?, 'C', 'zhihu', 103, 'success', ?)",
@@ -1811,7 +1818,11 @@ def test_ramp_stage_and_daily_account_quota_lock(tmp_path, monkeypatch):
         conn.commit()
 
         today = "2026-12-28"
-        q1 = tb._get_or_create_daily_account_quotas(conn, [101, 102, 103], today, rng=random.Random(42))
+        q1 = tb._get_or_create_daily_account_quotas(
+            conn, [101, 104, 105, 102, 103], today, rng=random.Random(42)
+        )
+        # P1 名下 3 个平台账号必须完全统一（同 sent_days、同 week_stage、同 daily_limit）
+        assert q1[101] == q1[104] == q1[105]
         assert q1[101]["sent_days"] == 3 and q1[101]["week_stage"] == 1
         assert 1 <= q1[101]["daily_limit"] <= 3
         assert q1[102]["sent_days"] == 6 and q1[102]["week_stage"] == 2
@@ -1820,33 +1831,95 @@ def test_ramp_stage_and_daily_account_quota_lock(tmp_path, monkeypatch):
         assert 4 <= q1[103]["daily_limit"] <= 5
 
         # 同一天换不同随机种子再次查询，必须返回完全相同的锁定配额
-        q1_again = tb._get_or_create_daily_account_quotas(conn, [101, 102, 103], today, rng=random.Random(999))
+        q1_again = tb._get_or_create_daily_account_quotas(
+            conn, [101, 104, 105, 102, 103], today, rng=random.Random(999)
+        )
         assert q1_again == q1
 
-        # 模拟 101 在 2026-12-28 又发了 3 天中的第 4 天？不，只补 3 天到达 6 天，次日 2026-12-29 应升 W2
+        # 当天中途给 P1 新增绑定账号 106，应直接继承 P1 已锁定的当日配额
+        conn.execute(
+            "INSERT INTO user_info (id, type, filePath, userName, status) VALUES (106, 6, 'a1_bjh.json', 'P1百家号', 1)"
+        )
+        conn.execute(
+            "INSERT INTO account_owner_bindings (account_id, owner_id) VALUES (106, 1)"
+        )
+        conn.commit()
+        q1_with_new = tb._get_or_create_daily_account_quotas(
+            conn, [101, 104, 105, 106], today, rng=random.Random(123)
+        )
+        assert q1_with_new[106] == q1[101]
+
+        # 模拟 P1 再补 3 个正式发送天达到 6 天，次日 2026-12-29 全平台应统一升 W2
         for extra_day in ("2026-12-20", "2026-12-21", "2026-12-28"):
             conn.execute(
                 "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'formal', ?, 'C', 'douyin', 101, 'success', ?)",
                 (f"101-e-{extra_day}", sheet_url, f"{extra_day}T11:00:00"),
             )
         conn.commit()
-        q_next = tb._get_or_create_daily_account_quotas(conn, [101], "2026-12-29", rng=random.Random(7))
+        q_next = tb._get_or_create_daily_account_quotas(
+            conn, [101, 104, 105, 106], "2026-12-29", rng=random.Random(7)
+        )
+        assert q_next[101] == q_next[104] == q_next[105] == q_next[106]
         assert q_next[101]["sent_days"] == 6
         assert q_next[101]["week_stage"] == 2
         assert 3 <= q_next[101]["daily_limit"] <= 4
 
 
+def test_owner_quota_reconciles_legacy_inconsistent_rows(tmp_path, monkeypatch):
+    """验证升级兼容：若数据库当日已存在同人各平台配额不一致的旧记录，读取时自动对齐统一。"""
+    db_file = tmp_path / "test_reconcile_quota.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    _init_xhs_dual_pool_db(
+        db_file,
+        owners_spec=[(1, "张三", "personal", 1)],
+        accs_spec=[
+            (201, 3, "z_dy.json", "张抖音", 1, 1),
+            (202, 1, "z_xhs.json", "张小红书", 1, 1),
+            (203, 14, "z_zh.json", "张知乎", 1, 1),
+        ],
+    )
+    tb.ensure_tables()
+    today = "2026-12-29"
+
+    with tb._connect() as conn:
+        # 模拟旧逻辑写入的同人不同平台配额（3 / 1 / 2）
+        conn.execute(
+            "INSERT INTO tencent_account_daily_quotas (day, account_id, sent_days, week_stage, min_limit, max_limit, daily_limit, created_at) VALUES (?, 201, 0, 1, 1, 3, 3, '')",
+            (today,),
+        )
+        conn.execute(
+            "INSERT INTO tencent_account_daily_quotas (day, account_id, sent_days, week_stage, min_limit, max_limit, daily_limit, created_at) VALUES (?, 202, 0, 1, 1, 3, 1, '')",
+            (today,),
+        )
+        conn.execute(
+            "INSERT INTO tencent_account_daily_quotas (day, account_id, sent_days, week_stage, min_limit, max_limit, daily_limit, created_at) VALUES (?, 203, 0, 1, 1, 3, 2, '')",
+            (today,),
+        )
+        conn.commit()
+
+        unified = tb._get_or_create_daily_account_quotas(conn, [201, 202, 203], today)
+        assert unified[201] == unified[202] == unified[203]
+        assert unified[201]["daily_limit"] == 3
+
+        # 验证前端配额看板中该归属人全部平台上限完全一致
+        view = tb._build_today_quota_view(conn, {"quota_mode": "ramp"}, today_str=today)
+        assert len(view) == 1
+        limits = {a["limit"] for a in view[0]["accounts"]}
+        assert limits == {3}
+
+
 def test_time_window_weighted_random_min_gap_and_fallback_spillover():
-    """验证多时间段加权随机排程：
-    1. 正常情况下全部落入主时段，相邻间距严格 >= 3 分钟
-    2. 主时段剩余时间不足时自动溢出到备用（其他）时间段，且主/备交界间距也 >= 3 分钟
-    3. 单人多轮超出主时段 60 分钟跨度容量时自动溢出到备用时段
-    4. 主+备均不足时绝不越界，多余轮次记入 unscheduled_count
+    """验证新版按人员+时间段调度规则：
+    1. 主时段与备用时段合并为统一时段列表，相邻首尾相接算多个独立时段
+    2. 每个人员在任意一个时间段内最多只分配 1 次任务
+    3. 第 1 个可用时间段内，每个活跃人员必分配 1 次任务
+    4. 其余任务从剩余时间段中随机分配到互不相同的时段
+    5. 若第 1 个配置时段已过期，把今天尚未结束的最早时段作为第 1 时段；剩余时段数不足时多余任务记入 unscheduled_count
     """
     import random
     from datetime import datetime
 
-    # 场景 1：充裕主时段 06:00-10:00 & 14:00-16:00，排 10 轮
+    # 场景 1：3 个时段（06:00-10:00 主、10:00-12:00 备、14:00-16:00 主），4 位人员分别需 [3, 2, 2, 1] 轮
     cfg1 = {
         "time_windows": [{"start": "06:00", "end": "10:00"}, {"start": "14:00", "end": "16:00"}],
         "fallback_windows": [{"start": "10:00", "end": "12:00"}],
@@ -1854,77 +1927,206 @@ def test_time_window_weighted_random_min_gap_and_fallback_spillover():
         "between_owners_interval_min": 5,
         "same_account_min_interval_min": 60,
     }
+    plans1 = [
+        {"owner_id": 1, "owner_name": "张三", "remaining": 3},
+        {"owner_id": 2, "owner_name": "李四", "remaining": 2},
+        {"owner_id": 3, "owner_name": "王五", "remaining": 2},
+        {"owner_id": 4, "owner_name": "赵六", "remaining": 1},
+    ]
     res1 = tb._plan_daily_time_slots(
         "2026-12-28",
         datetime(2026, 12, 28, 5, 30, 0),
-        [3, 3, 2, 2],
+        plans1,
         cfg1,
         rng=random.Random(123),
     )
-    assert res1["total_needed"] == 10
-    assert res1["primary_count"] == 10
-    assert res1["fallback_count"] == 0
+    assert res1["total_needed"] == 8
     assert res1["unscheduled_count"] == 0
-    times1 = [datetime.fromisoformat(s["scheduled_at"]) for s in res1["slots"]]
-    for t in times1:
-        in_w, wtype = tb._is_time_in_allowed_windows(t, cfg1)
-        assert in_w and wtype == "primary"
-    for a, b in zip(times1, times1[1:]):
-        assert (b - a).total_seconds() >= 180
+    assert len(res1["slots"]) == 8
 
-    # 场景 2：09:50 启动，主时段 06:00-10:00 仅剩 10 分钟，需发 6 轮 -> 主时段最多放 4 轮(间距3分)，其余溢出到备用 10:00-12:00
-    cfg2 = {
-        "time_windows": [{"start": "06:00", "end": "10:00"}],
-        "fallback_windows": [{"start": "10:00", "end": "12:00"}],
-        "min_slot_gap_min": 3,
-        "between_owners_interval_min": 5,
-        "same_account_min_interval_min": 0,
-    }
+    # 验证第 1 个时段（window_index == 0）全员 4 人必各发 1 次
+    w0_owners = [s["owner_id"] for s in res1["slots"] if s["window_index"] == 0]
+    assert sorted(w0_owners) == [1, 2, 3, 4]
+
+    # 验证每个人员在任意同一时间段最多出现 1 次，且总次数等于各自 remaining
+    by_owner: dict[int, list[int]] = {}
+    for s in res1["slots"]:
+        by_owner.setdefault(s["owner_id"], []).append(s["window_index"])
+    assert sorted(by_owner[1]) == [0, 1, 2]
+    assert len(by_owner[2]) == 2 and len(set(by_owner[2])) == 2 and 0 in by_owner[2]
+    assert len(by_owner[3]) == 2 and len(set(by_owner[3])) == 2 and 0 in by_owner[3]
+    assert by_owner[4] == [0]
+
+    # 验证同一时间段内相邻槽间隔 >= min_slot_gap_min (180s)
+    for widx in (0, 1, 2):
+        wtimes = sorted(
+            datetime.fromisoformat(s["scheduled_at"])
+            for s in res1["slots"]
+            if s["window_index"] == widx
+        )
+        for a, b in zip(wtimes, wtimes[1:]):
+            assert (b - a).total_seconds() >= 180
+
+    # 场景 2：10:30 启动，第 1 个配置时段 06:00-10:00 已过 -> 10:00-12:00(idx=1) 成为今日第 1 可用时段
+    # 共剩 2 个可用时段（idx=1, idx=2），人员需 [3, 2] -> 每人最多排 2 次，第 1 人多余 1 次计入 unscheduled_count
     res2 = tb._plan_daily_time_slots(
         "2026-12-28",
-        datetime(2026, 12, 28, 9, 50, 0),
-        [2, 2, 2],
-        cfg2,
+        datetime(2026, 12, 28, 10, 30, 0),
+        [
+            {"owner_id": 1, "owner_name": "张三", "remaining": 3},
+            {"owner_id": 2, "owner_name": "李四", "remaining": 2},
+        ],
+        cfg1,
         rng=random.Random(99),
     )
-    assert res2["primary_count"] == 4
-    assert res2["fallback_count"] == 2
-    assert res2["unscheduled_count"] == 0
-    times2 = [datetime.fromisoformat(s["scheduled_at"]) for s in res2["slots"]]
-    for a, b in zip(times2, times2[1:]):
-        assert (b - a).total_seconds() >= 180
-    assert any(s["window_type"] == "fallback" for s in res2["slots"])
+    assert len(res2["slots"]) == 4
+    assert res2["unscheduled_count"] == 1
+    assert sorted(s["owner_id"] for s in res2["slots"] if s["window_index"] == 1) == [1, 2]
+    assert sorted(s["owner_id"] for s in res2["slots"] if s["window_index"] == 2) == [1, 2]
 
-    # 场景 3：仅 1 位人员今日需发 3 轮，09:00 启动，主时段仅剩 1 小时（单人 60 分钟跨度仅够 1 轮），其余 2 轮溢出到 10:00-12:00 备用时段
-    cfg3 = {
-        "time_windows": [{"start": "06:00", "end": "10:00"}],
-        "fallback_windows": [{"start": "10:00", "end": "12:00"}],
-        "min_slot_gap_min": 3,
-        "between_owners_interval_min": 5,
-        "same_account_min_interval_min": 60,
-    }
+    # 场景 3：15:55 启动，仅剩最后时段 14:00-16:00 的 5 分钟（间距3分最多放 2 槽），3 人各需 1 次 -> 放 2 槽、unscheduled=1
     res3 = tb._plan_daily_time_slots(
         "2026-12-28",
-        datetime(2026, 12, 28, 9, 0, 0),
-        [3],
-        cfg3,
-        rng=random.Random(7),
-    )
-    assert res3["primary_count"] == 1
-    assert res3["fallback_count"] == 2
-    assert res3["unscheduled_count"] == 0
-
-    # 场景 4：11:55 启动，主时段已过，备用时段仅剩 5 分钟（最多放 2 轮）却需 5 轮 -> 不越界，unscheduled_count == 3
-    res4 = tb._plan_daily_time_slots(
-        "2026-12-28",
-        datetime(2026, 12, 28, 11, 55, 0),
-        [3, 2],
-        cfg2,
+        datetime(2026, 12, 28, 15, 55, 0),
+        [1, 1, 1],
+        cfg1,
         rng=random.Random(5),
     )
-    assert res4["primary_count"] == 0
-    assert res4["fallback_count"] == 2
-    assert res4["unscheduled_count"] == 3
+    assert len(res3["slots"]) == 2
+    assert res3["unscheduled_count"] == 1
+
+
+def test_autopilot_save_config_validates_window_count_and_overlap(tmp_path, monkeypatch):
+    """验证保存托管参数时：
+    1. 固定上限模式：daily_limit > 总时间段数（主+备）时返回 400 错误
+    2. 6天阶梯随机模式：按最高活跃人员周阶段最大可能篇数（W1=3 / W2=4 / W3+=5）校验，不足时返回 400 错误
+    3. 相邻首尾相接的时间段保留为多个独立时段；真正重叠的时间段返回 400 错误
+    4. target_owner_id 精确限定单槽仅由绑定人员领稿
+    """
+    from flask import Flask
+
+    db_file = tmp_path / "test_ap_validate.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    monkeypatch.setattr(tb, "_initialized", True)
+    _init_xhs_dual_pool_db(
+        db_file,
+        owners_spec=[(1, "张三", "personal", 1), (2, "李四", "personal", 2)],
+        accs_spec=[
+            (11, 3, "a1.json", "张抖音", 1, 1),
+            (21, 3, "b1.json", "李抖音", 1, 2),
+        ],
+    )
+    tb.ensure_tables()
+
+    app = Flask(__name__)
+    app.register_blueprint(tb.tencent_batch_bp)
+    client = app.test_client()
+
+    # 1) 固定上限 4 > 3 个时间段 -> 保存报错
+    r1 = client.put(
+        "/api/tencent-batch/autopilot/config",
+        json={
+            "schedule_mode": "time_windows",
+            "quota_mode": "fixed",
+            "daily_limit": 4,
+            "time_windows": [{"start": "08:00", "end": "10:00"}, {"start": "14:00", "end": "16:00"}],
+            "fallback_windows": [{"start": "10:00", "end": "12:00"}],
+            "platforms": ["douyin"],
+        },
+    )
+    assert r1.status_code == 400
+    assert "大于已配置时间段数量" in r1.get_json()["msg"]
+
+    # 2) 固定上限 3 == 3 个首尾相接的独立时间段 -> 保存成功且不合并相邻时段
+    r2 = client.put(
+        "/api/tencent-batch/autopilot/config",
+        json={
+            "schedule_mode": "time_windows",
+            "quota_mode": "fixed",
+            "daily_limit": 3,
+            "time_windows": [{"start": "08:00", "end": "10:00"}, {"start": "12:00", "end": "14:00"}],
+            "fallback_windows": [{"start": "10:00", "end": "12:00"}],
+            "platforms": ["douyin"],
+        },
+    )
+    assert r2.status_code == 200
+    saved_cfg = r2.get_json()["data"]["config"]
+    assert len(saved_cfg["time_windows"]) == 2
+    assert len(saved_cfg["fallback_windows"]) == 1
+
+    # 3) 重叠时间段 -> 保存报错
+    r3 = client.put(
+        "/api/tencent-batch/autopilot/config",
+        json={
+            "schedule_mode": "time_windows",
+            "quota_mode": "fixed",
+            "daily_limit": 2,
+            "time_windows": [{"start": "08:00", "end": "10:30"}],
+            "fallback_windows": [{"start": "10:00", "end": "12:00"}],
+            "platforms": ["douyin"],
+        },
+    )
+    assert r3.status_code == 400
+    assert "重叠" in r3.get_json()["msg"]
+
+    # 4) 6天阶梯随机模式：给张三制造 6 天历史发送（升至 W2，最大 4 篇/天），3 个时间段应保存报错，4 个时间段通过
+    with tb._connect() as conn:
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, status) VALUES ('r-hist', 'u', 0, 'done')"
+        )
+        for d in range(1, 7):
+            conn.execute(
+                "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, finished_at) VALUES (?, 'r-hist', 'u', 'C', 'douyin', 11, 'success', ?)",
+                (f"hist-{d}", f"2026-11-{d:02d}T10:00:00"),
+            )
+        conn.commit()
+
+    r4 = client.put(
+        "/api/tencent-batch/autopilot/config",
+        json={
+            "schedule_mode": "time_windows",
+            "quota_mode": "ramp",
+            "time_windows": [{"start": "08:00", "end": "10:00"}, {"start": "14:00", "end": "16:00"}],
+            "fallback_windows": [{"start": "10:00", "end": "12:00"}],
+            "platforms": ["douyin"],
+        },
+    )
+    assert r4.status_code == 400
+    assert "4 次/人" in r4.get_json()["msg"]
+
+    r5 = client.put(
+        "/api/tencent-batch/autopilot/config",
+        json={
+            "schedule_mode": "time_windows",
+            "quota_mode": "ramp",
+            "time_windows": [
+                {"start": "08:00", "end": "10:00"},
+                {"start": "12:00", "end": "14:00"},
+                {"start": "14:00", "end": "16:00"},
+            ],
+            "fallback_windows": [{"start": "10:00", "end": "12:00"}],
+            "platforms": ["douyin"],
+        },
+    )
+    assert r5.status_code == 200
+
+    # 5) 验证 target_owner_id 严格限定领稿归属人
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    img = [{"url": "https://docimg1.docs.qq.com/image/1.jpeg"}]
+    rows = [
+        {"code": "C1", "title": "T1", "content": "文案1", "topics_raw": "#t", "content_category": "软广", "sales_owner": "", "images": img, "sheet_published": {}},
+    ]
+    with tb._connect() as conn:
+        picked = tb._pick_next_autopilot_round(
+            conn,
+            sheet_url,
+            rows,
+            {"platforms": ["douyin"], "quota_mode": "fixed", "daily_limit": 2},
+            today_str="2026-12-28",
+            target_owner_id=2,
+        )
+        assert picked["found"] is True
+        assert picked["owner_name"] == "李四"
 
 
 def test_autopilot_same_account_60min_cooldown_from_finished_at(tmp_path, monkeypatch):

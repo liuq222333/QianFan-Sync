@@ -503,9 +503,12 @@ def migrate_database():
     CREATE TABLE IF NOT EXISTS tencent_autopilot_daily_slots (
         id TEXT PRIMARY KEY,
         day TEXT NOT NULL,
+        worker_id TEXT NOT NULL DEFAULT '',
         slot_index INTEGER NOT NULL DEFAULT 0,
         scheduled_at TEXT NOT NULL,
         window_type TEXT NOT NULL DEFAULT 'primary',
+        window_index INTEGER NOT NULL DEFAULT 0,
+        owner_id INTEGER,
         status TEXT NOT NULL DEFAULT 'pending',
         run_id TEXT DEFAULT '',
         row_code TEXT DEFAULT '',
@@ -527,6 +530,9 @@ def migrate_database():
         ("tencent_batch_tasks", "owner_type", "TEXT DEFAULT ''"),
         ("tencent_batch_tasks", "content_category", "TEXT DEFAULT ''"),
         ("tencent_batch_tasks", "assign_source", "TEXT DEFAULT ''"),
+        ("tencent_autopilot_daily_slots", "worker_id", "TEXT NOT NULL DEFAULT ''"),
+        ("tencent_autopilot_daily_slots", "owner_id", "INTEGER"),
+        ("tencent_autopilot_daily_slots", "window_index", "INTEGER NOT NULL DEFAULT 0"),
         ("guanghe_runs", "worker_id", "TEXT DEFAULT ''"),
     ):
         if _db.table_exists(conn, tbl):

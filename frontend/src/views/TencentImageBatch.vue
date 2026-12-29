@@ -239,7 +239,7 @@
         <div v-if="autopilotConfig.schedule_mode === 'time_windows'" class="tb-ap-windows-wrap">
           <div class="tb-ap-win-group">
             <div class="tb-ap-win-head">
-              <span class="tb-ap-win-title">主发送时间段（按时长加权随机分配）</span>
+              <span class="tb-ap-win-title">主发送时间段（每人每时段最多 1 次，首时段全员必发，其余随机分配）</span>
               <el-button link type="primary" size="small" @click="addTimeWindow('primary')">+ 添加时段</el-button>
             </div>
             <div class="tb-ap-win-list">
@@ -266,7 +266,7 @@
 
           <div class="tb-ap-win-group">
             <div class="tb-ap-win-head">
-              <span class="tb-ap-win-title">其他/备用时间段（主时段排不下时自动启用）</span>
+              <span class="tb-ap-win-title">其他/备用时间段（与主时段合并计入总时段数，不可重叠）</span>
               <el-button link type="warning" size="small" @click="addTimeWindow('fallback')">+ 添加备用时段</el-button>
             </div>
             <div v-if="autopilotConfig.fallback_windows.length" class="tb-ap-win-list">
@@ -365,7 +365,7 @@
               :key="sl.id"
               class="tb-slot-chip"
               :class="[`status-${sl.status}`, sl.window_type === 'fallback' ? 'is-fallback' : '']"
-              :title="sl.note || `${sl.scheduled_at} (${sl.window_type === 'fallback' ? '备用时段' : '主时段'})`"
+              :title="sl.note || `${sl.scheduled_at} · 时段${(sl.window_index ?? 0) + 1}(${sl.window_type === 'fallback' ? '备用时段' : '主时段'})${sl.owner_name ? ' · ' + sl.owner_name : ''}`"
             >
               <span class="tb-slot-time">{{ formatSlotClock(sl.scheduled_at) }}</span>
               <span v-if="sl.window_type === 'fallback'" class="tb-slot-badge">备</span>
@@ -2204,14 +2204,20 @@ function formatSlotClock(iso) {
 }
 
 function slotStatusShort(sl) {
+  const winTag = sl.window_index !== undefined && sl.window_index !== null ? `时段${Number(sl.window_index) + 1}` : ''
   if (sl.status === 'done') {
     return sl.owner_name ? `${sl.owner_name}·${sl.row_code || '已发'}` : '已发'
   }
   if (sl.status === 'running') {
     return sl.owner_name ? `发中·${sl.owner_name}` : '发布中'
   }
-  if (sl.status === 'skipped') return '跳过'
-  return '待发'
+  if (sl.status === 'skipped') {
+    return sl.owner_name ? `跳过·${sl.owner_name}` : '跳过'
+  }
+  if (sl.owner_name) {
+    return winTag ? `${winTag}·${sl.owner_name}` : sl.owner_name
+  }
+  return winTag ? `${winTag}·待发` : '待发'
 }
 
 async function loadAutopilotStatus(applyConfig = false) {
