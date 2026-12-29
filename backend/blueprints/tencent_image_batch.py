@@ -66,6 +66,7 @@ SETTING_WRITEBACK_MASTER_KEY = "tencent_writeback_master_node"
 DEFAULT_SHEET_URL = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
 _DRY_RUN_SENTINEL = "演练模式未实际发布"
 _AUTO_WRITEBACK_POLL_SECONDS = 90
+_AUTO_WRITEBACK_FAILED_RETRY_SECONDS = 600
 _AUTOPILOT_MAX_FAILS_PER_DAY = 2
 _RAMP_DAYS_PER_WEEK = 6
 _ROW_CLAIM_LEASE_MINUTES = 30
@@ -194,6 +195,7 @@ _cancel_events: dict[str, threading.Event] = {}
 _auto_wb_started = False
 _auto_wb_paused_auth = False
 _auto_wb_last_msg = ""
+_auto_wb_failed_retry_after: dict[str, float] = {}
 
 # 连续自动托管（Auto-Pilot）运行时状态：服务重启后默认 running=False，需人工点击启动
 _autopilot_lock = threading.Lock()
@@ -285,7 +287,8 @@ def ensure_tables() -> None:
                 message TEXT DEFAULT '',
                 created_at TEXT DEFAULT '',
                 finished_at TEXT DEFAULT '',
-                worker_id TEXT DEFAULT ''
+                worker_id TEXT DEFAULT '',
+                workspace_user TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -396,6 +399,7 @@ def ensure_tables() -> None:
             ("tencent_batch_runs", "dispatch_mode", "TEXT NOT NULL DEFAULT 'auto_fifo'"),
             ("tencent_batch_runs", "interval_jitter_seconds", "INTEGER NOT NULL DEFAULT 0"),
             ("tencent_batch_runs", "worker_id", "TEXT DEFAULT ''"),
+            ("tencent_batch_runs", "workspace_user", "TEXT NOT NULL DEFAULT ''"),
             ("tencent_batch_tasks", "owner_id", "INTEGER"),
             ("tencent_batch_tasks", "owner_name", "TEXT DEFAULT ''"),
             ("tencent_batch_tasks", "owner_type", "TEXT DEFAULT ''"),
@@ -523,6 +527,8 @@ def _save_sheet_url(conn: sqlite3.Connection, url: str) -> None:
 
 
 def _read_setting_json(conn, key: str, default: Any) -> Any:
+    if not _db.table_exists(conn, "settings"):
+        return default
     try:
         row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
     except _db.OperationalError:
@@ -744,6 +750,54 @@ def _claim_row_atomic(
         ),
     )
     return True
+
+
+def _sync_autopilot_slot_for_run(
+    conn,
+    run_id: str,
+    slot_status: str,
+    note: str = "",
+) -> None:
+    """将批次运行/取消/恢复/完成状态同步回对应的今日定时时间槽（如存在）。"""
+    if not run_id or not _db.table_exists(conn, "tencent_autopilot_daily_slots"):
+        return
+    conn.execute(
+        "UPDATE tencent_autopilot_daily_slots SET status = ?, note = ? WHERE run_id = ?",
+        (slot_status, note, run_id),
+    )
+
+
+def _reclaim_rows_for_retry(
+    conn,
+    run_row: dict[str, Any],
+    task_rows: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    """恢复/重试已失败或已取消任务前，在正式模式下重新抢占行级锁，避免多机并发重复发同一稿件。"""
+    if bool(run_row.get("dry_run")) or not _db.table_exists(conn, "tencent_row_claims"):
+        return True, ""
+    cur_wid = _get_worker_id()
+    cur_ws = _get_scope_key()
+    sheet_url = run_row.get("sheet_url") or ""
+    run_id = run_row.get("id") or ""
+    claimed_codes: set[str] = set()
+    for t in task_rows:
+        code = (t.get("row_code") or "").strip()
+        if not code or code in claimed_codes:
+            continue
+        ok = _claim_row_atomic(
+            conn=conn,
+            sheet_url=sheet_url or (t.get("sheet_url") or ""),
+            row_code=code,
+            owner_id=t.get("owner_id"),
+            owner_name=t.get("owner_name") or "",
+            worker_id=cur_wid,
+            workspace_user=cur_ws,
+            run_id=run_id,
+        )
+        if not ok:
+            return False, f"稿件 {code} 已被其他电脑或人员认领发布，无法恢复"
+        claimed_codes.add(code)
+    return True, ""
 
 
 def _finalize_run_claims(conn, run_id: str, dry_run: bool) -> None:
@@ -1027,7 +1081,7 @@ def _format_xhs_block_reason(matched_keywords: list[str]) -> str:
     preview = "、".join(matched_keywords[:5])
     if len(matched_keywords) > 5:
         preview += f" 等{len(matched_keywords)}词"
-    return f"内容含外站推广词（{preview}），小红书禁发"
+    return f"高风险禁止发送小红书：含外站推广词（{preview}）"
 
 
 def _format_queues_view(
@@ -1417,44 +1471,122 @@ def _execute_single_task(
     else:
         article_html = ""
 
-    # 2) 写入 publish_batches + publish_details（接入发布历史和 work_stats_sync 回链）
+    # 2) 写入 publish_batches + publish_details（接入发布历史和 work_stats_sync 回链，并补齐 workspace_user 供多机抓链）
     platform_label = pcfg["name"] if work_type == "image" else pkey
+    run_workspace_user = str(task.get("_run_workspace_user") or "").strip()
+    run_worker_id = str(task.get("_run_worker_id") or "").strip()
     with _connect() as conn:
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO publish_batches
-                (id, type, title, description, image_material_ids,
-                 landscape_cover_material_id, portrait_cover_material_id,
-                 account_count, status, created_at, updated_at, source)
-            VALUES (?, ?, ?, ?, ?, '', '', 1, 'pending', ?, ?, 'tencent_batch')
-            """,
-            (
-                batch_id,
-                work_type,
-                eff_title,
-                content[:200],
-                json.dumps(image_ids, ensure_ascii=False),
-                now,
-                now,
-            ),
-        )
-        conn.execute(
-            """
-            INSERT INTO publish_details
-                (id, batch_id, account_id, account_name, platform, account_configs,
-                 status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'running', ?)
-            """,
-            (
-                detail_id,
-                batch_id,
-                task["account_id"],
-                task["account_name"],
-                platform_label,
-                json.dumps(account_configs, ensure_ascii=False),
-                now,
-            ),
-        )
+        ws_user = run_workspace_user or _db.get_workspace_user()
+        if not ws_user and _db.table_exists(conn, "account_workspaces"):
+            ws_row = conn.execute(
+                "SELECT username FROM account_workspaces WHERE account_id = ?",
+                (task["account_id"],),
+            ).fetchone()
+            if ws_row and ws_row["username"]:
+                ws_user = str(ws_row["username"]).strip()
+        if not ws_user and (getattr(conn, "is_postgres", False) or _db.is_postgres()):
+            ws_user = _db.get_saved_workspace_user()
+        eff_worker_id = (run_worker_id or "").strip() or _get_worker_id(ws_user or None)
+
+        pb_cols = _db.get_table_columns(conn, "publish_batches")
+        if "workspace_user" in pb_cols:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO publish_batches
+                    (id, type, title, description, image_material_ids,
+                     landscape_cover_material_id, portrait_cover_material_id,
+                     account_count, status, created_at, updated_at, source, workspace_user)
+                VALUES (?, ?, ?, ?, ?, '', '', 1, 'pending', ?, ?, 'tencent_batch', ?)
+                """,
+                (
+                    batch_id,
+                    work_type,
+                    eff_title,
+                    content[:200],
+                    json.dumps(image_ids, ensure_ascii=False),
+                    now,
+                    now,
+                    ws_user,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO publish_batches
+                    (id, type, title, description, image_material_ids,
+                     landscape_cover_material_id, portrait_cover_material_id,
+                     account_count, status, created_at, updated_at, source)
+                VALUES (?, ?, ?, ?, ?, '', '', 1, 'pending', ?, ?, 'tencent_batch')
+                """,
+                (
+                    batch_id,
+                    work_type,
+                    eff_title,
+                    content[:200],
+                    json.dumps(image_ids, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+
+        pd_cols = _db.get_table_columns(conn, "publish_details")
+        if "workspace_user" in pd_cols and "worker_id" in pd_cols:
+            conn.execute(
+                """
+                INSERT INTO publish_details
+                    (id, batch_id, account_id, account_name, platform, account_configs,
+                     status, created_at, worker_id, workspace_user)
+                VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
+                """,
+                (
+                    detail_id,
+                    batch_id,
+                    task["account_id"],
+                    task["account_name"],
+                    platform_label,
+                    json.dumps(account_configs, ensure_ascii=False),
+                    now,
+                    eff_worker_id,
+                    ws_user,
+                ),
+            )
+        elif "workspace_user" in pd_cols:
+            conn.execute(
+                """
+                INSERT INTO publish_details
+                    (id, batch_id, account_id, account_name, platform, account_configs,
+                     status, created_at, workspace_user)
+                VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)
+                """,
+                (
+                    detail_id,
+                    batch_id,
+                    task["account_id"],
+                    task["account_name"],
+                    platform_label,
+                    json.dumps(account_configs, ensure_ascii=False),
+                    now,
+                    ws_user,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO publish_details
+                    (id, batch_id, account_id, account_name, platform, account_configs,
+                     status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'running', ?)
+                """,
+                (
+                    detail_id,
+                    batch_id,
+                    task["account_id"],
+                    task["account_name"],
+                    platform_label,
+                    json.dumps(account_configs, ensure_ascii=False),
+                    now,
+                ),
+            )
         conn.commit()
 
     # 3) 调用平台底层发布实现
@@ -1580,7 +1712,11 @@ def _refresh_run_counters(conn: sqlite3.Connection, run_id: str) -> dict[str, in
 
 
 def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, Any]:
-    """将对接销售、发布日期、各平台发布账号与发布链接批量回写到腾讯文档。"""
+    """将对接销售、发布日期、各平台发布账号与发布链接批量回写到腾讯文档。
+
+    对高风险（命中外站屏蔽词、禁止发送小红书）的图文行，自动在「小红书发布账号」回填对应小红书账号，
+    在「小红书发布链接」写明高风险禁发原因（均启用 preserve_if_exists 避免覆盖已有记录）。
+    """
     global _auto_wb_paused_auth, _auto_wb_last_msg
 
     with _connect() as conn:
@@ -1589,7 +1725,8 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
             rows = conn.execute(
                 """
                 SELECT id, row_code, platform, account_id, account_name,
-                       owner_name, publish_url, writeback_status, finished_at
+                       owner_id, owner_name, title, content, topics_raw,
+                       publish_url, writeback_status, finished_at
                 FROM tencent_batch_tasks
                 WHERE run_id = ?
                   AND status = 'success'
@@ -1598,11 +1735,23 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
                 """,
                 (run_id,),
             ).fetchall()
+            xhs_succeeded_codes = {
+                r["row_code"]
+                for r in conn.execute(
+                    """
+                    SELECT DISTINCT row_code
+                    FROM tencent_batch_tasks
+                    WHERE run_id = ? AND platform = 'xiaohongshu' AND status = 'success'
+                    """,
+                    (run_id,),
+                ).fetchall()
+            }
         else:
             rows = conn.execute(
                 """
                 SELECT t.id, t.row_code, t.platform, t.account_id, t.account_name,
-                       t.owner_name, t.publish_url, t.writeback_status, t.finished_at
+                       t.owner_id, t.owner_name, t.title, t.content, t.topics_raw,
+                       t.publish_url, t.writeback_status, t.finished_at
                 FROM tencent_batch_tasks t
                 JOIN tencent_batch_runs r ON r.id = t.run_id
                 WHERE t.sheet_url = ?
@@ -1613,19 +1762,83 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
                 """,
                 (sheet_url,),
             ).fetchall()
+            xhs_succeeded_codes = {
+                r["row_code"]
+                for r in conn.execute(
+                    """
+                    SELECT DISTINCT t.row_code
+                    FROM tencent_batch_tasks t
+                    JOIN tencent_batch_runs r ON r.id = t.run_id
+                    WHERE t.sheet_url = ?
+                      AND t.platform = 'xiaohongshu'
+                      AND t.status = 'success'
+                      AND r.dry_run = 0
+                    """,
+                    (sheet_url,),
+                ).fetchall()
+            }
 
-        # 兜底：若存量旧任务 owner_name 为空，实时从 account_owner_bindings 补齐
+        xhs_keywords = _get_xhs_block_keywords(conn)
+        excluded_ids = _get_excluded_account_ids(conn)
+
+        # 兜底：若存量旧任务 owner_id / owner_name 为空，实时从 account_owner_bindings 补齐
         acc_owner_map: dict[int, str] = {}
-        has_owner_tbl = _db.table_exists(conn, "account_owner_bindings")
+        acc_owner_id_map: dict[int, int] = {}
+        owner_name_to_id: dict[str, int] = {}
+        has_owner_tbl = _db.table_exists(conn, "account_owner_bindings") and _db.table_exists(conn, "account_owners")
         if has_owner_tbl:
             for br in conn.execute(
                 """
-                SELECT b.account_id, o.name AS owner_name
+                SELECT b.account_id, b.owner_id, o.name AS owner_name
                 FROM account_owner_bindings b
                 JOIN account_owners o ON o.id = b.owner_id
                 """
             ).fetchall():
-                acc_owner_map[int(br["account_id"])] = br["owner_name"] or ""
+                aid = int(br["account_id"])
+                oid = int(br["owner_id"])
+                oname = (br["owner_name"] or "").strip()
+                acc_owner_map[aid] = oname
+                acc_owner_id_map[aid] = oid
+                if oname:
+                    owner_name_to_id[oname] = oid
+
+        # 为高风险禁发小红书的行查找归属人名下对应的小红书账号（优先有效未跳过 > 有效 > 任意已绑定）
+        owner_xhs_acc_map: dict[int, str] = {}
+        single_valid_xhs_acc = ""
+        if _db.table_exists(conn, "user_info"):
+            xhs_pid = SUPPORTED_PLATFORMS["xiaohongshu"]["id"]
+            if has_owner_tbl:
+                owner_xhs_candidates: dict[int, list[tuple[int, int, str]]] = {}
+                for xr in conn.execute(
+                    """
+                    SELECT u.id, u.userName, u.filePath, u.status, b.owner_id
+                    FROM user_info u
+                    JOIN account_owner_bindings b ON b.account_id = u.id
+                    WHERE u.type = ?
+                    ORDER BY u.status DESC, u.id ASC
+                    """,
+                    (xhs_pid,),
+                ).fetchall():
+                    aid = int(xr["id"])
+                    oid = int(xr["owner_id"])
+                    acc_name = (xr["userName"] or Path(xr["filePath"] or "").stem).strip()
+                    if not acc_name:
+                        continue
+                    is_valid = int(xr["status"] or 0) == 1
+                    is_excl = aid in excluded_ids
+                    rank = 0 if (is_valid and not is_excl) else (1 if is_valid else 2)
+                    owner_xhs_candidates.setdefault(oid, []).append((rank, aid, acc_name))
+                for oid, cands in owner_xhs_candidates.items():
+                    cands.sort(key=lambda x: (x[0], x[1]))
+                    owner_xhs_acc_map[oid] = cands[0][2]
+
+            valid_xhs_rows = conn.execute(
+                "SELECT id, userName, filePath FROM user_info WHERE type = ? AND status = 1 ORDER BY id ASC",
+                (xhs_pid,),
+            ).fetchall()
+            if len(valid_xhs_rows) == 1:
+                xr = valid_xhs_rows[0]
+                single_valid_xhs_acc = (xr["userName"] or Path(xr["filePath"] or "").stem).strip()
 
     if not rows:
         return {"written": 0, "tasks": 0, "message": "暂无需要回写的任务"}
@@ -1633,9 +1846,18 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
     today_str = datetime.now().strftime("%Y-%m-%d")
     updates: list[dict[str, Any]] = []
     task_map: dict[str, sqlite3.Row] = {}
+    xhs_blocked_emitted: set[str] = set()
+    xhs_col_pair = PLATFORM_SHEET_COLUMNS.get("xiaohongshu")
     for r in rows:
         task_map[r["id"]] = r
-        owner_name = (r["owner_name"] or acc_owner_map.get(int(r["account_id"]), "")).strip()
+        acc_id = int(r["account_id"])
+        owner_name = (r["owner_name"] or acc_owner_map.get(acc_id, "")).strip()
+        raw_owner_id = r["owner_id"]
+        eff_owner_id: int | None = (
+            int(raw_owner_id)
+            if raw_owner_id is not None
+            else acc_owner_id_map.get(acc_id) or owner_name_to_id.get(owner_name)
+        )
         pub_date = (str(r["finished_at"] or "")[:10] or today_str)
         if len(pub_date) != 10 or pub_date[4] != "-":
             pub_date = today_str
@@ -1697,6 +1919,56 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
                     }
                 )
 
+        # 4) 高风险禁止发送小红书：同步在「小红书发布账号」回填账号，在「小红书发布链接」写明禁发原因
+        row_code = r["row_code"]
+        if xhs_col_pair and row_code not in xhs_succeeded_codes and row_code not in xhs_blocked_emitted:
+            xhs_allowed, xhs_matched = evaluate_xhs_eligibility(
+                title=r["title"] or "",
+                content=r["content"] or "",
+                topics_raw=r["topics_raw"] or "",
+                keywords=xhs_keywords,
+            )
+            if not xhs_allowed:
+                xhs_blocked_emitted.add(row_code)
+                xhs_acc_aliases, xhs_url_aliases = xhs_col_pair
+                xhs_acc_name = ""
+                if eff_owner_id is not None and eff_owner_id in owner_xhs_acc_map:
+                    xhs_acc_name = owner_xhs_acc_map[eff_owner_id]
+                elif eff_owner_id is None and single_valid_xhs_acc:
+                    xhs_acc_name = single_valid_xhs_acc
+                elif owner_name:
+                    xhs_acc_name = f"{owner_name}（未绑定小红书账号）"
+                else:
+                    xhs_acc_name = "未绑定小红书账号"
+
+                xhs_reason = _format_xhs_block_reason(xhs_matched)
+                updates.append(
+                    {
+                        "task_id": r["id"],
+                        "field": "xhs_blocked_account",
+                        "row_code": row_code,
+                        "col_header": xhs_acc_aliases[0],
+                        "col_aliases": xhs_acc_aliases,
+                        "value": xhs_acc_name,
+                        "append_newline": False,
+                        "preserve_if_exists": True,
+                        "optional_col": True,
+                    }
+                )
+                updates.append(
+                    {
+                        "task_id": r["id"],
+                        "field": "xhs_blocked_url",
+                        "row_code": row_code,
+                        "col_header": xhs_url_aliases[0],
+                        "col_aliases": xhs_url_aliases,
+                        "value": xhs_reason,
+                        "append_newline": False,
+                        "preserve_if_exists": True,
+                        "optional_col": True,
+                    }
+                )
+
     if not updates:
         return {"written": 0, "tasks": len(rows), "message": "无可写入的字段"}
 
@@ -1717,11 +1989,13 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
         if tid:
             by_task.setdefault(tid, []).append(item)
 
+    failed_tasks = 0
     with _connect() as conn:
         for tid, items in by_task.items():
             row = task_map[tid]
             errs = [it["error"] for it in items if not it.get("ok") and it.get("error")]
             if errs:
+                failed_tasks += 1
                 conn.execute(
                     "UPDATE tencent_batch_tasks SET writeback_status = 'failed', writeback_error = ? WHERE id = ?",
                     ("; ".join(errs), tid),
@@ -1748,11 +2022,17 @@ def _perform_writeback(sheet_url: str, run_id: str | None = None) -> dict[str, A
                 )
         conn.commit()
 
+    if failed_tasks > 0:
+        _auto_wb_failed_retry_after[sheet_url] = time.time() + _AUTO_WRITEBACK_FAILED_RETRY_SECONDS
+    else:
+        _auto_wb_failed_retry_after.pop(sheet_url, None)
+
     msg = f"已完成回写确认 {res.get('written', 0)} 个单元格"
     _auto_wb_last_msg = f"{datetime.now().strftime('%H:%M:%S')} {msg}"
     return {
         "written": res.get("written", 0),
         "tasks": len(by_task),
+        "failed_tasks": failed_tasks,
         "results": res.get("results", []),
         "message": msg,
     }
@@ -1770,12 +2050,13 @@ def _auto_writeback_tick() -> None:
     with _db.advisory_lock("tencent_writeback") as acquired:
         if not acquired:
             return
+        now_ts = time.time()
         with _connect() as conn:
             _sync_publish_urls_from_details(conn)
             # 找出需要立刻回写的 sheet_url（覆盖全部电脑的正式成功任务）：
             # 1) writeback_status='pending_account'（首次账号/日期/销售还没写）
             # 2) writeback_status='pending_url' 且 publish_url 已由 work_stats_sync 抓回
-            pending_sheets = [
+            immediate_sheets = [
                 r["sheet_url"]
                 for r in conn.execute(
                     """
@@ -1792,6 +2073,29 @@ def _auto_writeback_tick() -> None:
                     """
                 ).fetchall()
             ]
+            # 3) 仅剩瞬时回写失败（排除表中未找到编号/列等结构性错误）的表格，按冷却间隔自动补试
+            failed_candidates = [
+                r["sheet_url"]
+                for r in conn.execute(
+                    """
+                    SELECT DISTINCT t.sheet_url
+                    FROM tencent_batch_tasks t
+                    JOIN tencent_batch_runs r ON r.id = t.run_id
+                    WHERE r.dry_run = 0
+                      AND r.auto_writeback = 1
+                      AND t.status = 'success'
+                      AND t.writeback_status = 'failed'
+                      AND COALESCE(t.writeback_error, '') NOT LIKE '表中未找到%'
+                    """
+                ).fetchall()
+            ]
+        immediate_set = set(immediate_sheets)
+        retry_failed_sheets = [
+            url
+            for url in failed_candidates
+            if url not in immediate_set and now_ts >= _auto_wb_failed_retry_after.get(url, 0.0)
+        ]
+        pending_sheets = immediate_sheets + retry_failed_sheets
         for sheet_url in pending_sheets:
             try:
                 res = _perform_writeback(sheet_url)
@@ -1802,8 +2106,10 @@ def _auto_writeback_tick() -> None:
                     _auto_wb_paused_auth = True
                     _auto_wb_last_msg = str(exc)
                     break
+                _auto_wb_failed_retry_after[sheet_url] = time.time() + _AUTO_WRITEBACK_FAILED_RETRY_SECONDS
             except Exception as exc:
                 logger.warning("[tencent_batch] 后台自动补写异常: %s", exc)
+                _auto_wb_failed_retry_after[sheet_url] = time.time() + _AUTO_WRITEBACK_FAILED_RETRY_SECONDS
 
 
 def _start_auto_writeback_daemon() -> None:
@@ -3189,8 +3495,8 @@ def _autopilot_loop() -> None:
                                 INSERT INTO tencent_batch_runs
                                     (id, sheet_url, sheet_title, dispatch_mode, strategy, html_layout, dry_run,
                                      auto_writeback, interval_seconds, interval_jitter_seconds, status, total_tasks,
-                                     skipped_count, message, created_at, worker_id)
-                                VALUES (?, ?, ?, 'auto_fifo', 'autopilot', ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)
+                                     skipped_count, message, created_at, worker_id, workspace_user)
+                                VALUES (?, ?, ?, 'auto_fifo', 'autopilot', ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?)
                                 """,
                                 (
                                     run_id,
@@ -3205,6 +3511,7 @@ def _autopilot_loop() -> None:
                                     f"自动托管：{picked['row_code']} → {picked['owner_name']}",
                                     now_iso,
                                     cur_worker_id,
+                                    eff_ws,
                                 ),
                             )
                             for item in picked["items"]:
@@ -3416,6 +3723,8 @@ def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
     interval_sec = max(0, int(run_cfg.get("interval_seconds") or 0))
     jitter_sec = max(0, int(run_cfg.get("interval_jitter_seconds") or 0))
     auto_writeback = bool(run_cfg.get("auto_writeback", 1))
+    run_ws_user = (run_cfg.get("workspace_user") or "").strip()
+    run_worker_id = (run_cfg.get("worker_id") or "").strip()
 
     for idx, task in enumerate(tasks):
         if cancel_event.is_set():
@@ -3434,6 +3743,7 @@ def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
                     "UPDATE tencent_batch_runs SET status = 'cancelled', message = '已取消', finished_at = ? WHERE id = ?",
                     (datetime.now().isoformat(), run_id),
                 )
+                _sync_autopilot_slot_for_run(conn, run_id, "skipped", "批次状态: cancelled")
                 conn.commit()
             return
 
@@ -3445,8 +3755,13 @@ def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
             )
             conn.commit()
 
+        task_payload = dict(task)
+        if run_ws_user:
+            task_payload["_run_workspace_user"] = run_ws_user
+        if run_worker_id:
+            task_payload["_run_worker_id"] = run_worker_id
         ok, err_msg, batch_id, detail_id = _execute_single_task(
-            task=task,
+            task=task_payload,
             dry_run=dry_run,
             html_layout=html_layout,
         )
@@ -3482,7 +3797,7 @@ def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
     # 批次收尾：先落盘行认领终态；如本机是回写主节点且非演练模式，尝试把已成功的发布账号写回腾讯文档
     with _connect() as conn:
         _finalize_run_claims(conn, run_id, dry_run)
-        is_wb_master, _, wb_master_id = _is_this_node_writeback_master(conn)
+        is_wb_master, _, wb_master_id = _is_this_node_writeback_master(conn, ws_user=run_ws_user or None)
         conn.commit()
 
     final_msg = "批次执行完成"
@@ -3508,6 +3823,12 @@ def _run_batch_worker(run_id: str, cancel_event: threading.Event) -> None:
         conn.execute(
             "UPDATE tencent_batch_runs SET status = ?, message = ?, finished_at = ? WHERE id = ?",
             (final_status, final_msg, datetime.now().isoformat(), run_id),
+        )
+        _sync_autopilot_slot_for_run(
+            conn,
+            run_id,
+            "done" if final_status == "done" else "skipped",
+            "" if final_status == "done" else f"批次状态: {final_status}",
         )
         conn.commit()
     logger.info("[tencent_batch] 批次结束 run_id=%s status=%s", run_id, final_status)
@@ -4475,8 +4796,8 @@ def start_run():
                     INSERT INTO tencent_batch_runs
                         (id, sheet_url, sheet_title, dispatch_mode, strategy, html_layout, dry_run,
                          auto_writeback, interval_seconds, status, total_tasks,
-                         skipped_count, message, created_at, worker_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, '已入队等待执行', ?, ?)
+                         skipped_count, message, created_at, worker_id, workspace_user)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, '已入队等待执行', ?, ?, ?)
                     """,
                     (
                         run_id,
@@ -4492,6 +4813,7 @@ def start_run():
                         plan["skipped_count"],
                         now,
                         cur_wid,
+                        cur_ws,
                     ),
                 )
                 claimed_codes: set[str] = set()
@@ -4556,10 +4878,65 @@ def start_run():
         return _err(f"启动批量任务失败: {exc}", 500)
 
 
+def _active_workspace_filter(conn) -> str:
+    """若当前处于工作区隔离上下文且存在 account_workspaces 表，返回当前工作区用户名，否则返回空串。"""
+    ws_user = _db.get_workspace_user()
+    if not ws_user and (getattr(conn, "is_postgres", False) or _db.is_postgres()):
+        ws_user = _db.get_saved_workspace_user()
+    if ws_user and _db.table_exists(conn, "account_workspaces"):
+        return ws_user
+    return ""
+
+
 @tencent_batch_bp.get("/runs")
 def list_runs():
     with _connect() as conn:
         _sync_publish_urls_from_details(conn)
+        ws_user = _active_workspace_filter(conn)
+        if ws_user:
+            rows = conn.execute(
+                """
+                SELECT r.*
+                FROM tencent_batch_runs r
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM tencent_batch_tasks t
+                    JOIN account_workspaces w ON w.account_id = t.account_id
+                    WHERE t.run_id = r.id AND w.username = ?
+                )
+                ORDER BY r.created_at DESC
+                LIMIT 30
+                """,
+                (ws_user,),
+            ).fetchall()
+            result = [dict(r) for r in rows]
+            if result:
+                run_ids = [r["id"] for r in result]
+                ph = ",".join("?" * len(run_ids))
+                agg_rows = conn.execute(
+                    f"""
+                    SELECT t.run_id,
+                           COUNT(*) AS total_tasks,
+                           SUM(CASE WHEN t.status = 'success' THEN 1 ELSE 0 END) AS success_count,
+                           SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+                           SUM(CASE WHEN t.status IN ('skipped', 'cancelled') THEN 1 ELSE 0 END) AS skipped_count
+                    FROM tencent_batch_tasks t
+                    JOIN account_workspaces w ON w.account_id = t.account_id
+                    WHERE w.username = ? AND t.run_id IN ({ph})
+                    GROUP BY t.run_id
+                    """,
+                    (ws_user, *run_ids),
+                ).fetchall()
+                agg_map = {a["run_id"]: a for a in agg_rows}
+                for item in result:
+                    a = agg_map.get(item["id"])
+                    if a:
+                        item["total_tasks"] = int(a["total_tasks"] or 0)
+                        item["success_count"] = int(a["success_count"] or 0)
+                        item["failed_count"] = int(a["failed_count"] or 0)
+                        item["skipped_count"] = int(a["skipped_count"] or 0)
+            return _ok(result)
+
         rows = conn.execute(
             "SELECT * FROM tencent_batch_runs ORDER BY created_at DESC LIMIT 30"
         ).fetchall()
@@ -4576,20 +4953,48 @@ def get_run_detail(run_id: str):
         if not run_row:
             return _err("批次不存在", 404)
         order_col = "seq" if getattr(conn, "is_postgres", False) else "rowid"
-        tasks = [
-            dict(r)
-            for r in conn.execute(
-                f"SELECT * FROM tencent_batch_tasks WHERE run_id = ? ORDER BY {order_col} ASC",
-                (run_id,),
-            ).fetchall()
-        ]
+        ws_user = _active_workspace_filter(conn)
+        run_dict = dict(run_row)
+        if ws_user:
+            tasks = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT t.*
+                    FROM tencent_batch_tasks t
+                    JOIN account_workspaces w ON w.account_id = t.account_id
+                    WHERE t.run_id = ? AND w.username = ?
+                    ORDER BY t.{order_col} ASC
+                    """,
+                    (run_id, ws_user),
+                ).fetchall()
+            ]
+            if not tasks:
+                has_any = conn.execute(
+                    "SELECT 1 FROM tencent_batch_tasks WHERE run_id = ? LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                if has_any:
+                    return _err("该批次中无当前电脑绑定账号的任务", 404)
+            run_dict["total_tasks"] = len(tasks)
+            run_dict["success_count"] = sum(1 for t in tasks if t.get("status") == "success")
+            run_dict["failed_count"] = sum(1 for t in tasks if t.get("status") == "failed")
+            run_dict["skipped_count"] = sum(1 for t in tasks if t.get("status") in ("skipped", "cancelled"))
+        else:
+            tasks = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT * FROM tencent_batch_tasks WHERE run_id = ? ORDER BY {order_col} ASC",
+                    (run_id,),
+                ).fetchall()
+            ]
     for t in tasks:
         t["platform_name"] = SUPPORTED_PLATFORMS.get(t["platform"], {}).get("name", t["platform"])
         try:
             t["image_count"] = len(json.loads(t.get("images_json") or "[]"))
         except Exception:
             t["image_count"] = 0
-    return _ok({"run": dict(run_row), "tasks": tasks})
+    return _ok({"run": run_dict, "tasks": tasks})
 
 
 @tencent_batch_bp.post("/runs/<run_id>/cancel")
@@ -4626,22 +5031,60 @@ def retry_failed_tasks(run_id: str):
             ).fetchone()
             if not run_row:
                 return _err("批次不存在", 404)
+            run_dict = dict(run_row)
 
+            ws_user = _active_workspace_filter(conn)
+            if ws_user:
+                target_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT id, sheet_url, row_code, owner_id, owner_name, status
+                        FROM tencent_batch_tasks
+                        WHERE run_id = ?
+                          AND status IN ('failed', 'cancelled')
+                          AND account_id IN (SELECT account_id FROM account_workspaces WHERE username = ?)
+                        """,
+                        (run_id, ws_user),
+                    ).fetchall()
+                ]
+            else:
+                target_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT id, sheet_url, row_code, owner_id, owner_name, status
+                        FROM tencent_batch_tasks
+                        WHERE run_id = ? AND status IN ('failed', 'cancelled')
+                        """,
+                        (run_id,),
+                    ).fetchall()
+                ]
+            if not target_rows:
+                return _err("该批次没有需要恢复或重试的失败/取消任务", 400)
+
+            claim_ok, claim_err = _reclaim_rows_for_retry(conn, run_dict, target_rows)
+            if not claim_ok:
+                return _err(claim_err, 409)
+
+            target_ids = [t["id"] for t in target_rows]
+            placeholders = ",".join("?" for _ in target_ids)
             changed = conn.execute(
-                """
+                f"""
                 UPDATE tencent_batch_tasks
                 SET status = 'pending', error_message = '', started_at = '', finished_at = ''
-                WHERE run_id = ? AND status IN ('failed', 'cancelled')
+                WHERE run_id = ? AND id IN ({placeholders}) AND status IN ('failed', 'cancelled')
                 """,
-                (run_id,),
+                [run_id, *target_ids],
             ).rowcount
-            if changed == 0:
-                return _err("该批次没有需要重试的失败或取消任务", 400)
 
+            has_cancelled = any(t["status"] == "cancelled" for t in target_rows)
+            run_msg = "恢复取消任务已入队" if has_cancelled else "重试任务已入队"
             conn.execute(
-                "UPDATE tencent_batch_runs SET status = 'queued', message = '重试任务已入队', finished_at = '' WHERE id = ?",
-                (run_id,),
+                "UPDATE tencent_batch_runs SET status = 'queued', message = ?, finished_at = '' WHERE id = ?",
+                (run_msg, run_id),
             )
+            _sync_autopilot_slot_for_run(conn, run_id, "running", "已手动恢复执行")
             _refresh_run_counters(conn, run_id)
             conn.commit()
 
@@ -4662,15 +5105,29 @@ def retry_single_task(run_id: str, task_id: str):
             ).fetchone()
             if not run_row:
                 return _err("批次不存在", 404)
+            run_dict = dict(run_row)
 
             task_row = conn.execute(
-                "SELECT id, status FROM tencent_batch_tasks WHERE id = ? AND run_id = ?",
+                "SELECT id, sheet_url, row_code, owner_id, owner_name, status, account_id FROM tencent_batch_tasks WHERE id = ? AND run_id = ?",
                 (task_id, run_id),
             ).fetchone()
             if not task_row:
                 return _err("任务不存在", 404)
-            if task_row["status"] not in ("failed", "cancelled"):
-                return _err("仅支持重试失败或已取消的任务", 400)
+            task_dict = dict(task_row)
+            ws_user = _active_workspace_filter(conn)
+            if ws_user:
+                owned = conn.execute(
+                    "SELECT 1 FROM account_workspaces WHERE account_id = ? AND username = ?",
+                    (task_dict["account_id"], ws_user),
+                ).fetchone()
+                if not owned:
+                    return _err("该任务对应的账号不在当前电脑工作区中，无法在本机重试", 403)
+            if task_dict["status"] not in ("failed", "cancelled"):
+                return _err("仅支持恢复或重试失败/已取消的任务", 400)
+
+            claim_ok, claim_err = _reclaim_rows_for_retry(conn, run_dict, [task_dict])
+            if not claim_ok:
+                return _err(claim_err, 409)
 
             conn.execute(
                 """
@@ -4680,10 +5137,12 @@ def retry_single_task(run_id: str, task_id: str):
                 """,
                 (task_id, run_id),
             )
+            run_msg = "单条取消任务已恢复入队" if task_dict["status"] == "cancelled" else "单条重试任务已入队"
             conn.execute(
-                "UPDATE tencent_batch_runs SET status = 'queued', message = '单条重试任务已入队', finished_at = '' WHERE id = ?",
-                (run_id,),
+                "UPDATE tencent_batch_runs SET status = 'queued', message = ?, finished_at = '' WHERE id = ?",
+                (run_msg, run_id),
             )
+            _sync_autopilot_slot_for_run(conn, run_id, "running", "已手动恢复执行")
             _refresh_run_counters(conn, run_id)
             conn.commit()
 
@@ -4749,30 +5208,166 @@ def writeback_to_sheet():
     run_id = (data.get("run_id") or "").strip() or None
     raw_url = (data.get("sheet_url") or "").strip()
     trigger_sync = bool(data.get("trigger_sync", False))
+    include_all_success = bool(data.get("include_all_success", False))
 
-    if run_id and not raw_url:
-        with _connect() as conn:
+    run_dry_run = False
+    with _connect() as conn:
+        is_wb_master, _, wb_master = _is_this_node_writeback_master(conn)
+        ws_user = _active_workspace_filter(conn)
+        if run_id:
             r = conn.execute(
-                "SELECT sheet_url FROM tencent_batch_runs WHERE id = ?", (run_id,)
+                "SELECT sheet_url, dry_run FROM tencent_batch_runs WHERE id = ?", (run_id,)
             ).fetchone()
             if r:
-                raw_url = r["sheet_url"]
-    if not raw_url:
-        with _connect() as conn:
+                if not raw_url:
+                    raw_url = r["sheet_url"]
+                run_dry_run = bool(r["dry_run"])
+        if not raw_url:
             raw_url = _get_saved_sheet_url(conn)
+
+        missing_detail_ids: list[str] = []
+        if trigger_sync and run_id:
+            _sync_publish_urls_from_details(conn, run_id=run_id)
+            if ws_user:
+                rows_missing = conn.execute(
+                    """
+                    SELECT t.detail_id
+                    FROM tencent_batch_tasks t
+                    JOIN account_workspaces w ON w.account_id = t.account_id
+                    WHERE t.run_id = ? AND w.username = ?
+                      AND t.status = 'success'
+                      AND COALESCE(t.detail_id, '') != ''
+                      AND COALESCE(t.publish_url, '') = ''
+                    """,
+                    (run_id, ws_user),
+                ).fetchall()
+            else:
+                rows_missing = conn.execute(
+                    """
+                    SELECT detail_id
+                    FROM tencent_batch_tasks
+                    WHERE run_id = ?
+                      AND status = 'success'
+                      AND COALESCE(detail_id, '') != ''
+                      AND COALESCE(publish_url, '') = ''
+                    """,
+                    (run_id,),
+                ).fetchall()
+            missing_detail_ids = [row["detail_id"] for row in rows_missing]
 
     try:
         clean_url, _, _ = normalize_sheet_url(raw_url)
         if trigger_sync:
             try:
                 from services import work_stats_sync
-                work_stats_sync.trigger_sync()
-                time.sleep(1)
+                if run_id:
+                    if missing_detail_ids:
+                        work_stats_sync.trigger_sync(detail_ids=missing_detail_ids)
+                        time.sleep(1)
+                else:
+                    work_stats_sync.trigger_sync()
+                    time.sleep(1)
             except Exception as exc:
                 logger.warning("[tencent_batch] 触发回链同步失败(继续回写已有数据): %s", exc)
 
+        # PG17 多机模式下非回写主节点不在本机拉起 Edge，而是把任务入队交由唯一回写主节点统一写表
+        if _db.is_postgres() and not is_wb_master:
+            if not wb_master:
+                return _err(
+                    "当前尚未指定腾讯文档回写主节点，请先在主节点电脑右上角点击「设本机为回写主节点」并登录腾讯文档",
+                    400,
+                )
+            if run_id and run_dry_run:
+                return _err(
+                    "演练模式批次不会由主节点后台自动回写，如需验证回写请在主节点执行或使用正式发布",
+                    400,
+                )
+            with _connect() as conn:
+                _sync_publish_urls_from_details(conn, run_id=run_id)
+                if run_id:
+                    conn.execute(
+                        "UPDATE tencent_batch_runs SET auto_writeback = 1 WHERE id = ? AND dry_run = 0",
+                        (run_id,),
+                    )
+                    status_cond = "" if include_all_success else " AND writeback_status = 'failed'"
+                    if ws_user:
+                        queued = conn.execute(
+                            f"""
+                            UPDATE tencent_batch_tasks
+                            SET writeback_status = CASE
+                                WHEN COALESCE(publish_url, '') != '' THEN 'pending_url'
+                                ELSE 'pending_account'
+                            END,
+                            writeback_error = ''
+                            WHERE run_id = ? AND status = 'success'{status_cond}
+                              AND account_id IN (SELECT account_id FROM account_workspaces WHERE username = ?)
+                            """,
+                            (run_id, ws_user),
+                        ).rowcount
+                    else:
+                        queued = conn.execute(
+                            f"""
+                            UPDATE tencent_batch_tasks
+                            SET writeback_status = CASE
+                                WHEN COALESCE(publish_url, '') != '' THEN 'pending_url'
+                                ELSE 'pending_account'
+                            END,
+                            writeback_error = ''
+                            WHERE run_id = ? AND status = 'success'{status_cond}
+                            """,
+                            (run_id,),
+                        ).rowcount
+                else:
+                    status_cond = "" if include_all_success else " AND writeback_status = 'failed'"
+                    if ws_user:
+                        queued = conn.execute(
+                            f"""
+                            UPDATE tencent_batch_tasks
+                            SET writeback_status = CASE
+                                WHEN COALESCE(publish_url, '') != '' THEN 'pending_url'
+                                ELSE 'pending_account'
+                            END,
+                            writeback_error = ''
+                            WHERE sheet_url = ? AND status = 'success'{status_cond}
+                              AND run_id IN (SELECT id FROM tencent_batch_runs WHERE dry_run = 0)
+                              AND account_id IN (SELECT account_id FROM account_workspaces WHERE username = ?)
+                            """,
+                            (clean_url, ws_user),
+                        ).rowcount
+                    else:
+                        queued = conn.execute(
+                            f"""
+                            UPDATE tencent_batch_tasks
+                            SET writeback_status = CASE
+                                WHEN COALESCE(publish_url, '') != '' THEN 'pending_url'
+                                ELSE 'pending_account'
+                            END,
+                            writeback_error = ''
+                            WHERE sheet_url = ? AND status = 'success'{status_cond}
+                              AND run_id IN (SELECT id FROM tencent_batch_runs WHERE dry_run = 0)
+                            """,
+                            (clean_url,),
+                        ).rowcount
+                conn.commit()
+            msg = (
+                f"已将 {queued} 条任务提交给回写主节点（{wb_master}），后台约 {_AUTO_WRITEBACK_POLL_SECONDS} 秒内自动补写"
+                if queued > 0
+                else f"暂无可重新提交的任务（已由主节点 {wb_master} 统一负责回写）"
+            )
+            return _ok(
+                {
+                    "written": 0,
+                    "tasks": queued,
+                    "queued_for_master": True,
+                    "queued_tasks": queued,
+                    "writeback_master_node": wb_master,
+                    "message": msg,
+                },
+                msg=msg,
+            )
+
         # 允许用户把演练或已 done 但新拿到 publish_url 的任务也纳入回写检查
-        if run_id and data.get("include_all_success"):
+        if run_id and include_all_success:
             with _connect() as conn:
                 _sync_publish_urls_from_details(conn, run_id=run_id)
                 conn.execute(
@@ -4781,14 +5376,19 @@ def writeback_to_sheet():
                     SET writeback_status = CASE
                         WHEN COALESCE(publish_url, '') != '' THEN 'pending_url'
                         ELSE 'pending_account'
-                    END
+                    END,
+                    writeback_error = ''
                     WHERE run_id = ? AND status = 'success'
                     """,
                     (run_id,),
                 )
                 conn.commit()
 
-        res = _perform_writeback(clean_url, run_id=run_id)
+        _auto_wb_failed_retry_after.pop(clean_url, None)
+        with _db.advisory_lock("tencent_writeback") as acquired:
+            if not acquired:
+                return _err("当前已有腾讯文档回写任务正在执行，请稍后再试", 409)
+            res = _perform_writeback(clean_url, run_id=run_id)
         return _ok(res, msg=res.get("message", "回写完成"))
     except TencentSheetError as exc:
         return _err(str(exc), 400)

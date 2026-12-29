@@ -60,6 +60,13 @@
       :closable="false"
       title="后台自动补写腾讯文档已暂停：腾讯文档登录态已过期，请点击右上角「登录腾讯文档」重新登录后自动恢复补写。"
     />
+    <el-alert
+      v-else-if="nodeInfo.db_mode === 'postgres' && !nodeInfo.writeback_master_node"
+      type="warning"
+      show-icon
+      :closable="false"
+      title="多机共享数据库模式下尚未指定腾讯文档回写主节点：当前各电脑发布记录仅入库，不会自动回填腾讯文档。请在负责回写的电脑右上角点击「设本机为回写主节点」并登录腾讯文档。"
+    />
 
     <!-- ========== Tab 1: 发布计划 ========== -->
     <template v-if="activeTab === 'plan'">
@@ -828,15 +835,25 @@
                 >
                   {{ row.claim_info.worker_id || row.claim_info.owner_name }} 发布中
                 </el-tag>
-                <el-tag
-                  v-for="p in displayStatusPlatforms(row)"
-                  :key="p.key"
-                  size="small"
-                  :type="hasPublished(row, p.key) ? 'success' : 'info'"
-                  effect="plain"
-                >
-                  {{ p.name }}: {{ hasPublished(row, p.key) ? '已发' : '未发' }}
-                </el-tag>
+                <template v-for="p in displayStatusPlatforms(row)" :key="p.key">
+                  <el-tooltip
+                    v-if="isXhsBlockedWriteback(row, p.key)"
+                    :content="row.sheet_published?.xiaohongshu?.url || '高风险禁止发送小红书'"
+                    placement="top"
+                  >
+                    <el-tag size="small" type="danger" effect="plain">
+                      {{ p.name }}: 高风险禁发
+                    </el-tag>
+                  </el-tooltip>
+                  <el-tag
+                    v-else
+                    size="small"
+                    :type="hasPublished(row, p.key) ? 'success' : 'info'"
+                    effect="plain"
+                  >
+                    {{ p.name }}: {{ hasPublished(row, p.key) ? '已发' : '未发' }}
+                  </el-tag>
+                </template>
               </div>
             </template>
           </el-table-column>
@@ -936,9 +953,9 @@
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="进度" width="170">
+          <el-table-column label="进度" width="205">
             <template #default="{ row }">
-              成功 {{ row.success_count }} / 失败 {{ row.failed_count }} / 共 {{ row.total_tasks }}
+              成功 {{ row.success_count }} / 失败 {{ row.failed_count }}<template v-if="row.skipped_count > 0"> / 取消 {{ row.skipped_count }}</template> / 共 {{ row.total_tasks }}
             </template>
           </el-table-column>
           <el-table-column label="状态" width="95">
@@ -969,27 +986,39 @@
               取消剩余任务
             </el-button>
             <el-button
-              v-if="!['queued', 'running'].includes(currentRun.status) && currentRun.failed_count > 0"
+              v-if="!['queued', 'running'].includes(currentRun.status) && hasRetryableTasks"
               size="small"
               type="warning"
               @click="handleRetryRun"
             >
-              重试失败任务
+              {{ retryRunButtonText }}
             </el-button>
             <el-button
               size="small"
               type="success"
               plain
               :loading="writebackLoading"
+              :disabled="nodeInfo.db_mode === 'postgres' && !nodeInfo.is_writeback_master && !nodeInfo.writeback_master_node"
               @click="handleWriteback(true)"
             >
-              立即手动补写（兜底）
+              {{
+                nodeInfo.db_mode === 'postgres' && !nodeInfo.is_writeback_master
+                  ? (nodeInfo.writeback_master_node ? '提交主节点补写' : '未指定回写主节点')
+                  : '立即手动补写（兜底）'
+              }}
             </el-button>
             <el-button size="small" @click="selectRun(currentRun.id)">刷新详情</el-button>
           </div>
         </div>
         <p class="tb-hint" style="margin-top: -6px">
-          正式发布结束后系统会<strong>自动回写</strong>对接销售、发布日期与平台账号，并在平台抓回作品链接后由后台每 90 秒<strong>自动补写</strong>链接，通常无需手动点击。
+          <template v-if="nodeInfo.db_mode === 'postgres' && !nodeInfo.is_writeback_master">
+            多机模式下本机发布后会自动把记录与抓取到的作品链接写入共享数据库，由回写主节点
+            <strong>{{ nodeInfo.writeback_master_node || '（尚未指定）' }}</strong>
+            每 90 秒统一回填腾讯文档；点击「提交主节点补写」可将本批次重新加入主节点回写队列（不会在本机打开腾讯文档）。
+          </template>
+          <template v-else>
+            正式发布结束后系统会<strong>自动回写</strong>对接销售、发布日期与平台账号（高风险禁发小红书的行也会自动回填小红书账号与禁发原因），并在平台抓回作品链接后由后台每 90 秒<strong>自动补写</strong>链接，通常无需手动点击。
+          </template>
         </p>
 
         <el-progress
@@ -1034,7 +1063,7 @@
           <el-table-column label="操作" width="88" fixed="right" align="center">
             <template #default="{ row }">
               <el-button
-                v-if="row.status === 'failed'"
+                v-if="row.status === 'failed' || row.status === 'cancelled'"
                 size="small"
                 type="warning"
                 plain
@@ -1042,7 +1071,7 @@
                 :disabled="['queued', 'running'].includes(currentRun.status) || Boolean(retryingTaskId)"
                 @click="handleRetryTask(row)"
               >
-                重试
+                {{ row.status === 'cancelled' ? '恢复' : '重试' }}
               </el-button>
               <span v-else class="tb-muted">-</span>
             </template>
@@ -1439,6 +1468,13 @@ const canRun = computed(() => {
   return selectedAccountIds.value.length > 0
 })
 
+function isXhsBlockedWriteback(row, pkey) {
+  if (pkey !== 'xiaohongshu') return false
+  const urlVal = String(row.sheet_published?.xiaohongshu?.url || '').trim()
+  if (!urlVal || /^https?:\/\//i.test(urlVal)) return false
+  return urlVal.includes('禁止发送小红书') || urlVal.includes('禁发') || urlVal.includes('高风险')
+}
+
 function hasPublished(row, pkey) {
   const sheetUrlVal = row.sheet_published?.[pkey]?.url
   const localArr = row.local_published?.[pkey] || []
@@ -1745,6 +1781,12 @@ async function handleToggleWritebackMaster(enable) {
 async function loadRuns() {
   const res = await tencentBatchApi.listRuns()
   runs.value = res.data || []
+  const validIds = new Set(runs.value.map((r) => r.id))
+  if (currentRun.value && !validIds.has(currentRun.value.id)) {
+    currentRun.value = null
+    currentTasks.value = []
+    stopPolling()
+  }
   if (!currentRun.value && runs.value.length) {
     await selectRun(runs.value[0].id)
   }
@@ -1770,6 +1812,7 @@ function schedulePolling() {
         runs.value = listRes.data || []
         if (!currentRun.value || !['queued', 'running'].includes(currentRun.value.status)) {
           stopPolling()
+          loadAutopilotStatus(false).catch(() => {})
         }
       } catch {
         stopPolling()
@@ -1791,6 +1834,21 @@ const runProgress = computed(() => {
   return Math.min(100, Math.round((done / currentRun.value.total_tasks) * 100))
 })
 
+const failedTaskCount = computed(() =>
+  currentTasks.value.filter(t => t.status === 'failed').length
+)
+const cancelledTaskCount = computed(() =>
+  currentTasks.value.filter(t => t.status === 'cancelled').length
+)
+const hasRetryableTasks = computed(() =>
+  failedTaskCount.value > 0 || cancelledTaskCount.value > 0
+)
+const retryRunButtonText = computed(() => {
+  if (cancelledTaskCount.value > 0 && failedTaskCount.value > 0) return '恢复取消 / 重试失败任务'
+  if (cancelledTaskCount.value > 0) return '恢复已取消任务'
+  return '重试失败任务'
+})
+
 async function handleCancelRun() {
   if (!currentRun.value) return
   await tencentBatchApi.cancelRun(currentRun.value.id)
@@ -1802,7 +1860,11 @@ async function handleRetryRun() {
   if (!currentRun.value) return
   const res = await tencentBatchApi.retryRun(currentRun.value.id)
   ElMessage.success(res.msg || '已重新入队')
-  await selectRun(currentRun.value.id)
+  await Promise.all([
+    selectRun(currentRun.value.id),
+    loadRuns(),
+    loadAutopilotStatus(false).catch(() => {})
+  ])
 }
 
 async function handleRetryTask(task) {
@@ -1811,7 +1873,11 @@ async function handleRetryTask(task) {
   try {
     const res = await tencentBatchApi.retryTask(currentRun.value.id, task.id)
     ElMessage.success(res.msg || '已重新入队该任务')
-    await selectRun(currentRun.value.id)
+    await Promise.all([
+      selectRun(currentRun.value.id),
+      loadRuns(),
+      loadAutopilotStatus(false).catch(() => {})
+    ])
   } catch {
     // 错误提示已由请求拦截器统一处理
   } finally {

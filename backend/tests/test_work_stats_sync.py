@@ -638,5 +638,115 @@ class TestStatsEndpoints(unittest.TestCase):
         self.assertEqual(data['workStatsBindWindowDays'], 2)
 
 
+class TestMultiDeviceWorkspaceBindAndSync(unittest.TestCase):
+    """PG17 多机工作区隔离下的作品回链与统计同步：
+    - 兼容 publish_details.workspace_user 为空串（存量/批量图文）时通过 account_workspaces 归属回本机；
+    - 分布式锁按工作区分隔（work_stats_bind:<ws> / work_stats_sync:<ws>），多机互不阻塞；
+    - 绑定轮自动调 _db.ensure_cookie_file 同步账号 Cookie。
+    """
+
+    def setUp(self):
+        self._tmpdir = tempfile.mkdtemp()
+        self.db_path = Path(self._tmpdir) / "multi.db"
+        self.cookie_dir = Path(self._tmpdir) / "cookiesFile"
+        self.cookie_dir.mkdir(parents=True, exist_ok=True)
+        (self.cookie_dir / "pc1.json").write_text("{}", encoding="utf-8")
+        (self.cookie_dir / "pc2.json").write_text("{}", encoding="utf-8")
+
+        conn = sqlite3.connect(str(self.db_path))
+        conn.executescript(_SCHEMA_SQL)
+        conn.execute("ALTER TABLE publish_details ADD COLUMN workspace_user TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE TABLE account_workspaces (account_id INTEGER PRIMARY KEY, username TEXT NOT NULL)"
+        )
+        now_dt = datetime.now()
+        old_fin = (now_dt - timedelta(minutes=3)).isoformat(timespec="seconds")
+        created = now_dt.isoformat(timespec="seconds")
+        conn.execute("INSERT INTO user_info (id, type, filePath, userName) VALUES (1, 3, 'pc1.json', 'PC1抖音')")
+        conn.execute("INSERT INTO user_info (id, type, filePath, userName) VALUES (2, 3, 'pc2.json', 'PC2抖音')")
+        conn.execute("INSERT INTO account_workspaces (account_id, username) VALUES (1, 'PC1')")
+        conn.execute("INSERT INTO account_workspaces (account_id, username) VALUES (2, 'PC2')")
+        conn.execute(
+            "INSERT INTO publish_batches (id, type, title, status, created_at) VALUES ('b1', 'image', '批次1', 'success', ?)",
+            (created,),
+        )
+        conn.executemany(
+            "INSERT INTO publish_details (id, batch_id, account_id, account_name, platform, account_configs, status, workspace_user, created_at, finished_at) "
+            "VALUES (?, 'b1', ?, ?, '抖音', ?, 'success', ?, ?, ?)",
+            [
+                ("d_pc1_ws", 1, "PC1抖音", json.dumps({"title": "PC1显式图文"}), "PC1", created, old_fin),
+                ("d_pc1_legacy", 1, "PC1抖音", json.dumps({"title": "PC1历史空工作区图文"}), "", created, old_fin),
+                ("d_pc2_legacy", 2, "PC2抖音", json.dumps({"title": "PC2历史空工作区图文"}), "", created, old_fin),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+    def test_bind_and_sync_respect_workspace_and_rescue_empty_workspace_rows(self):
+        from contextlib import contextmanager
+        import db as _db
+
+        locks_used = []
+        ensured_cookies = []
+
+        @contextmanager
+        def _fake_lock(name):
+            locks_used.append(name)
+            yield True
+
+        def _local_connect(_p=None, *, timeout=15.0, row_factory=None):
+            c = sqlite3.connect(str(self.db_path), timeout=timeout)
+            if row_factory is not None:
+                c.row_factory = row_factory
+            return c
+
+        def _fake_ensure_cookie(fname, _db_path=None):
+            ensured_cookies.append(fname)
+            return self.cookie_dir / fname
+
+        def _fake_list_works(_pid, cookie_file, _limit, work_type):
+            if cookie_file == "pc1.json":
+                return [
+                    _make_work(work_id="w11", work_type=work_type, title="PC1显式图文", url="https://dy/11"),
+                    _make_work(work_id="w12", work_type=work_type, title="PC1历史空工作区图文", url="https://dy/12"),
+                ]
+            return [
+                _make_work(work_id="w21", work_type=work_type, title="PC2历史空工作区图文", url="https://dy/21"),
+            ]
+
+        with patch.object(wss, "DB_PATH", self.db_path), \
+             patch.object(wss, "_publish_running", return_value=False), \
+             patch.object(wss, "_call_list_works", side_effect=_fake_list_works), \
+             patch.object(_db, "is_postgres", return_value=True), \
+             patch.object(_db, "connect", side_effect=_local_connect), \
+             patch.object(_db, "advisory_lock", side_effect=_fake_lock), \
+             patch.object(_db, "ensure_cookie_file", side_effect=_fake_ensure_cookie):
+            # 1) PC1 跑绑定轮：按 PC1 锁名加锁，绑回显式 PC1 与历史空 workspace_user 的 PC1 明细，不动 PC2
+            with patch.object(_db, "get_saved_workspace_user", return_value="PC1"):
+                wss._bind_round()
+
+            conn = sqlite3.connect(str(self.db_path))
+            conn.row_factory = sqlite3.Row
+            rows = {r["id"]: r["publish_url"] for r in conn.execute("SELECT id, publish_url FROM publish_details").fetchall()}
+            conn.close()
+            self.assertEqual(locks_used, ["work_stats_bind:PC1"])
+            self.assertEqual(ensured_cookies, ["pc1.json"])
+            self.assertEqual(rows["d_pc1_ws"], "https://dy/11")
+            self.assertEqual(rows["d_pc1_legacy"], "https://dy/12")
+            self.assertEqual(rows["d_pc2_legacy"], "")
+
+            # 2) PC2 跑统计同步轮：按 PC2 锁名加锁，顺带绑回 PC2 的历史空 workspace_user 明细
+            with patch.object(_db, "get_saved_workspace_user", return_value="PC2"):
+                ran = wss._sync_round()
+            self.assertTrue(ran)
+            self.assertEqual(locks_used, ["work_stats_bind:PC1", "work_stats_sync:PC2"])
+
+            conn = sqlite3.connect(str(self.db_path))
+            conn.row_factory = sqlite3.Row
+            rows2 = {r["id"]: r["publish_url"] for r in conn.execute("SELECT id, publish_url FROM publish_details").fetchall()}
+            conn.close()
+            self.assertEqual(rows2["d_pc2_legacy"], "https://dy/21")
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -2784,6 +2784,686 @@ def test_only_unpublished_rows_default_and_filtering(tmp_path, monkeypatch):
         assert [it["platform"] for it in picked_backfill["items"]] == ["zhihu"]
 
 
+def test_runs_and_run_detail_isolated_by_workspace_accounts(tmp_path, monkeypatch):
+    """验证批量图文运行记录与批次任务详情仅展示当前电脑工作区已绑定账号的任务：
+    - 仅含 PC2 账号的批次在 PC1 下不可见，直接查详情返回 404
+    - 同时含 PC1 与 PC2 账号的混合批次（例如迁移归属人后的历史批次），PC1 仅看到 PC1 账号的任务与统计数
+    - 无绑定账号的 PC3 看到空列表
+    - 单条/批量重试也禁止跨工作区重试他人账号任务
+    """
+    from flask import Flask
+    import db as _db
+
+    db_file = tmp_path / "test_runs_ws.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    monkeypatch.setattr(tb, "_initialized", True)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute("CREATE TABLE publish_details (id TEXT PRIMARY KEY, publish_url TEXT DEFAULT '')")
+        _db.ensure_workspace_tables(conn)
+        conn.executemany(
+            "INSERT INTO account_workspaces (account_id, username) VALUES (?, ?)",
+            [(11, "PC1"), (21, "PC2")],
+        )
+        conn.commit()
+    tb.ensure_tables()
+
+    enqueued: list[str] = []
+    monkeypatch.setattr(tb, "_enqueue_run", lambda rid: enqueued.append(rid))
+
+    app = Flask(__name__)
+    app.register_blueprint(tb.tencent_batch_bp)
+    client = app.test_client()
+
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    with tb._connect() as conn:
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_runs (id, sheet_url, status, total_tasks, success_count, failed_count, created_at)
+            VALUES (?, ?, 'done', ?, ?, ?, ?)
+            """,
+            [
+                ("run-pc1", sheet_url, 1, 1, 0, "2026-12-29T08:00:00"),
+                ("run-pc2", sheet_url, 1, 0, 1, "2026-12-29T09:00:00"),
+                ("run-mix", sheet_url, 2, 1, 1, "2026-12-29T10:00:00"),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, account_name, status)
+            VALUES (?, ?, ?, ?, 'douyin', ?, ?, ?)
+            """,
+            [
+                ("t-pc1", "run-pc1", sheet_url, "C1", 11, "PC1号", "success"),
+                ("t-pc2", "run-pc2", sheet_url, "C2", 21, "PC2号", "failed"),
+                ("t-mix-1", "run-mix", sheet_url, "C3", 11, "PC1号", "success"),
+                ("t-mix-2", "run-mix", sheet_url, "C3", 21, "PC2号", "failed"),
+            ],
+        )
+        conn.commit()
+
+    try:
+        # 1) PC1 视角：只看到 run-mix 和 run-pc1，看不到 run-pc2；run-mix 只展示 account_id=11
+        _db.set_workspace_user("PC1")
+        r_list = client.get("/api/tencent-batch/runs").get_json()["data"]
+        assert [r["id"] for r in r_list] == ["run-mix", "run-pc1"]
+        mix_summary = r_list[0]
+        assert mix_summary["total_tasks"] == 1
+        assert mix_summary["success_count"] == 1
+        assert mix_summary["failed_count"] == 0
+
+        r_mix = client.get("/api/tencent-batch/runs/run-mix").get_json()["data"]
+        assert [t["id"] for t in r_mix["tasks"]] == ["t-mix-1"]
+        assert r_mix["run"]["total_tasks"] == 1
+        assert r_mix["run"]["failed_count"] == 0
+
+        # 直接访问属于 PC2 的批次返回 404
+        assert client.get("/api/tencent-batch/runs/run-pc2").status_code == 404
+        # PC1 不能重试混合批次中属于 PC2 的失败任务 t-mix-2
+        assert client.post("/api/tencent-batch/runs/run-mix/tasks/t-mix-2/retry").status_code == 403
+        assert client.post("/api/tencent-batch/runs/run-mix/retry").status_code == 400
+
+        # 2) PC2 视角：只看到 run-mix 和 run-pc2，run-mix 只展示 account_id=21
+        _db.set_workspace_user("PC2")
+        r_list2 = client.get("/api/tencent-batch/runs").get_json()["data"]
+        assert [r["id"] for r in r_list2] == ["run-mix", "run-pc2"]
+        r_mix2 = client.get("/api/tencent-batch/runs/run-mix").get_json()["data"]
+        assert [t["id"] for t in r_mix2["tasks"]] == ["t-mix-2"]
+        assert r_mix2["run"]["total_tasks"] == 1
+        assert r_mix2["run"]["failed_count"] == 1
+        assert client.get("/api/tencent-batch/runs/run-pc1").status_code == 404
+
+        # 3) PC3（无任何绑定账号）：运行记录为空
+        _db.set_workspace_user("PC3")
+        assert client.get("/api/tencent-batch/runs").get_json()["data"] == []
+    finally:
+        _db.clear_workspace_user()
+
+
+def test_perform_writeback_fills_xhs_account_and_reason_for_high_risk_rows(tmp_path, monkeypatch):
+    """验证高风险（禁止发送小红书）图文在回填腾讯文档时：
+    1) 自动在「小红书发布账号」回填归属人对应的小红书账号，在「小红书发布链接」写明高风险禁发原因
+    2) 同一行多平台（如抖音 + 知乎）都成功时，小红书高风险回填只生成 1 次不重复
+    3) 归属人未绑定小红书账号时，账号列兜底填写「{姓名}（未绑定小红书账号）」
+    4) 低风险图文或已经正式成功发布过小红书的图文，不写入小红书禁发原因
+    """
+    db_file = tmp_path / "test_wb_xhs_block.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE publish_details (
+                id TEXT PRIMARY KEY,
+                publish_url TEXT DEFAULT ''
+            );
+            CREATE TABLE user_info (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type INTEGER NOT NULL,
+                filePath TEXT NOT NULL,
+                userName TEXT NOT NULL,
+                status INTEGER DEFAULT 0,
+                avatar TEXT DEFAULT ''
+            );
+            CREATE TABLE account_owners (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                owner_type TEXT NOT NULL DEFAULT 'personal',
+                remark TEXT DEFAULT '',
+                color TEXT DEFAULT '#6366f1',
+                sort_order INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE account_owner_bindings (
+                account_id INTEGER PRIMARY KEY,
+                owner_id INTEGER NOT NULL,
+                bound_at TEXT DEFAULT ''
+            );
+            """
+        )
+        conn.executemany(
+            "INSERT INTO account_owners (id, name, owner_type, sort_order) VALUES (?, ?, 'personal', ?)",
+            [
+                (1, "张晓宁", 1),
+                (2, "李四", 2),
+            ],
+        )
+        # 张晓宁有抖音(101)、知乎(102)、有效小红书(103)、失效小红书(104)
+        # 李四只有抖音(201)，无小红书账号
+        conn.executemany(
+            "INSERT INTO user_info (id, type, filePath, userName, status) VALUES (?, ?, ?, ?, ?)",
+            [
+                (101, 3, "dy1.json", "抖音号：78033803623", 1),
+                (102, 14, "zh1.json", "知乎小宁", 1),
+                (103, 1, "xhs1.json", "化妆师-晴天", 1),
+                (104, 1, "xhs1_old.json", "旧失效小红书", 0),
+                (201, 3, "dy2.json", "李四抖音", 1),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO account_owner_bindings (account_id, owner_id) VALUES (?, ?)",
+            [(101, 1), (102, 1), (103, 1), (104, 1), (201, 2)],
+        )
+        conn.commit()
+
+    tb.ensure_tables()
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    with tb._connect() as conn:
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, auto_writeback, status) VALUES ('r-xhs', ?, 0, 1, 'done')",
+            (sheet_url,),
+        )
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, title, content, topics_raw,
+                 platform, account_id, account_name, account_file,
+                 owner_id, owner_name, status, writeback_status, finished_at)
+            VALUES (?, 'r-xhs', ?, ?, ?, ?, ?, ?, ?, ?, 'f.json', ?, ?, 'success', 'pending_account', '2026-12-29T11:20:00')
+            """,
+            [
+                # R_HIGH: 高风险（含淘宝/逛逛），抖音和知乎都成功 -> 只回填 1 组小红书账号(化妆师-晴天)与禁发原因
+                ("t1", sheet_url, "R_HIGH", "淘宝逛逛入口怎么发", "打开淘宝千牛发布", "#电商", "douyin", 101, "抖音号：78033803623", 1, "张晓宁"),
+                ("t2", sheet_url, "R_HIGH", "淘宝逛逛入口怎么发", "打开淘宝千牛发布", "#电商", "zhihu", 102, "知乎小宁", 1, "张晓宁"),
+                # R_HIGH_NOXHS: 高风险（含京东），归属人李四未绑定小红书账号 -> 兜底填写 李四（未绑定小红书账号） + 禁发原因
+                ("t3", sheet_url, "R_HIGH_NOXHS", "京东视频怎么拍", "京麦后台操作", "#电商", "douyin", 201, "李四抖音", 2, "李四"),
+                # R_SAFE: 低风险，不应触发小红书禁发回填
+                ("t4", sheet_url, "R_SAFE", "产品拍摄打光技巧", "三步拍出高质感主图", "#电商拍摄", "douyin", 101, "抖音号：78033803623", 1, "张晓宁"),
+                # R_ALREADY_XHS: 即使含外站词，但本批已真实发布小红书成功 -> 不写禁发原因
+                ("t5", sheet_url, "R_ALREADY_XHS", "淘宝逛逛旧稿", "淘宝内容", "#电商", "xiaohongshu", 103, "化妆师-晴天", 1, "张晓宁"),
+            ],
+        )
+        conn.commit()
+
+    captured: dict = {}
+
+    def _fake_write(url, updates):
+        captured["url"] = url
+        captured["updates"] = updates
+        return {"written": len(updates), "results": [{**u, "ok": True, "error": ""} for u in updates]}
+
+    monkeypatch.setattr(tb, "write_cells_by_code", _fake_write)
+    res = tb._perform_writeback(sheet_url, run_id="r-xhs")
+    assert res["written"] > 0
+
+    updates = captured["updates"]
+    xhs_blk_updates = [u for u in updates if u["field"] in ("xhs_blocked_account", "xhs_blocked_url")]
+
+    # R_HIGH 只生成 1 对小红书高风险回填（不因抖音+知乎双平台重复生成）
+    r_high_xhs = {u["col_header"]: u for u in xhs_blk_updates if u["row_code"] == "R_HIGH"}
+    assert len([u for u in xhs_blk_updates if u["row_code"] == "R_HIGH"]) == 2
+    assert r_high_xhs["小红书发布账号"]["value"] == "化妆师-晴天"
+    assert r_high_xhs["小红书发布账号"]["preserve_if_exists"] is True
+    assert "高风险禁止发送小红书" in r_high_xhs["小红书发布链接"]["value"]
+    assert "淘宝" in r_high_xhs["小红书发布链接"]["value"]
+    assert "逛逛" in r_high_xhs["小红书发布链接"]["value"]
+    assert r_high_xhs["小红书发布链接"]["preserve_if_exists"] is True
+
+    # R_HIGH_NOXHS 归属人无小红书账号时兜底填入归属人标注
+    r_noxhs = {u["col_header"]: u for u in xhs_blk_updates if u["row_code"] == "R_HIGH_NOXHS"}
+    assert r_noxhs["小红书发布账号"]["value"] == "李四（未绑定小红书账号）"
+    assert "高风险禁止发送小红书" in r_noxhs["小红书发布链接"]["value"]
+    assert "京东" in r_noxhs["小红书发布链接"]["value"]
+
+    # R_SAFE 与 R_ALREADY_XHS 不应触发小红书禁发回填
+    assert not any(u["row_code"] == "R_SAFE" for u in xhs_blk_updates)
+    assert not any(u["row_code"] == "R_ALREADY_XHS" for u in xhs_blk_updates)
+
+
+def test_cancel_and_resume_run_and_slot_sync(tmp_path, monkeypatch):
+    """验证批次取消后可整批恢复或单条恢复，同步更新今日时间槽与行认领锁，并拦住多机冲突。"""
+    import threading
+    from flask import Flask
+
+    db_file = tmp_path / "test_cancel_resume.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    monkeypatch.setattr(tb, "_initialized", True)
+    tb.ensure_tables()
+
+    enqueued: list[str] = []
+    monkeypatch.setattr(tb, "_enqueue_run", lambda run_id: enqueued.append(run_id))
+    monkeypatch.setattr(
+        tb,
+        "_execute_single_task",
+        lambda task, dry_run, html_layout: (True, "", "b-1", f"d-{task['id']}"),
+    )
+
+    app = Flask(__name__)
+    app.register_blueprint(tb.tencent_batch_bp)
+    client = app.test_client()
+
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    with tb._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO tencent_batch_runs
+                (id, sheet_url, status, dry_run, auto_writeback, total_tasks, worker_id, created_at)
+            VALUES ('run-c1', ?, 'queued', 0, 0, 2, 'pc-local', '2026-12-29T10:00:00')
+            """,
+            (sheet_url,),
+        )
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, platform, account_id, owner_id, owner_name, status, created_at)
+            VALUES (?, 'run-c1', ?, 'ROW_C1', ?, ?, 10, '张三', 'pending', '2026-12-29T10:00:00')
+            """,
+            [
+                ("tc-1", sheet_url, "douyin", 1),
+                ("tc-2", sheet_url, "zhihu", 2),
+            ],
+        )
+        conn.execute(
+            """
+            INSERT INTO tencent_autopilot_daily_slots
+                (id, day, worker_id, slot_index, scheduled_at, window_type, status, run_id, row_code, owner_name, created_at)
+            VALUES ('slot-c1', '2026-12-29', 'default', 1, '2026-12-29T10:00:00', 'primary', 'running', 'run-c1', 'ROW_C1', '张三', '2026-12-29T09:00:00')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO tencent_row_claims
+                (sheet_url, row_code, owner_id, owner_name, worker_id, workspace_user, run_id, status, claimed_at, lease_expires_at)
+            VALUES (?, 'ROW_C1', 10, '张三', 'pc-local', 'default', 'run-c1', 'claimed', '2026-12-29T10:00:00', '2026-12-29T12:00:00')
+            """,
+            (sheet_url,),
+        )
+        conn.commit()
+
+    # 1) 取消批次：剩余任务标记 cancelled，时间槽标 skipped，0 成功释放行认领锁
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    tb._run_batch_worker("run-c1", cancel_ev)
+
+    with tb._connect() as conn:
+        run_r = conn.execute("SELECT status, skipped_count FROM tencent_batch_runs WHERE id = 'run-c1'").fetchone()
+        slot_r = conn.execute("SELECT status, note FROM tencent_autopilot_daily_slots WHERE id = 'slot-c1'").fetchone()
+        claim_r = conn.execute("SELECT status FROM tencent_row_claims WHERE row_code = 'ROW_C1'").fetchone()
+    assert dict(run_r) == {"status": "cancelled", "skipped_count": 2}
+    assert slot_r["status"] == "skipped"
+    assert "cancelled" in slot_r["note"]
+    assert claim_r is None
+
+    # 2) 若取消期间被另一台电脑认领了同一篇稿件，恢复应返回 409 防重复发布
+    with tb._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO tencent_row_claims
+                (sheet_url, row_code, owner_id, owner_name, worker_id, workspace_user, run_id, status, claimed_at, lease_expires_at)
+            VALUES (?, 'ROW_C1', 20, '李四', 'pc-other', 'other', 'run-other', 'claimed', '2026-12-29T10:05:00', '2099-12-29T12:00:00')
+            """,
+            (sheet_url,),
+        )
+        conn.commit()
+    resp_other = client.post("/api/tencent-batch/runs/run-c1/retry")
+    assert resp_other.status_code == 409
+    assert enqueued == []
+
+    # 清理冲突认领，继续测试单条恢复与整批恢复
+    with tb._connect() as conn:
+        conn.execute("DELETE FROM tencent_row_claims WHERE row_code = 'ROW_C1'")
+        conn.commit()
+
+    # 3) 单条恢复 tc-1：仅 tc-1 变为 pending，tc-2 仍为 cancelled，时间槽回到 running，重新拿到行锁
+    resp_one = client.post("/api/tencent-batch/runs/run-c1/tasks/tc-1/retry")
+    assert resp_one.status_code == 200
+    assert enqueued == ["run-c1"]
+    with tb._connect() as conn:
+        st_map = {
+            r["id"]: r["status"]
+            for r in conn.execute("SELECT id, status FROM tencent_batch_tasks WHERE run_id = 'run-c1'").fetchall()
+        }
+        slot_r = conn.execute("SELECT status FROM tencent_autopilot_daily_slots WHERE id = 'slot-c1'").fetchone()
+        claim_r = conn.execute("SELECT status, run_id FROM tencent_row_claims WHERE row_code = 'ROW_C1'").fetchone()
+    assert st_map == {"tc-1": "pending", "tc-2": "cancelled"}
+    assert slot_r["status"] == "running"
+    assert dict(claim_r) == {"status": "claimed", "run_id": "run-c1"}
+
+    # 执行 tc-1 完成后，再整批恢复剩余的 tc-2 并执行完成
+    tb._run_batch_worker("run-c1", threading.Event())
+    resp_all = client.post("/api/tencent-batch/runs/run-c1/retry")
+    assert resp_all.status_code == 200
+    assert resp_all.get_json()["data"]["retried"] == 1
+
+    tb._run_batch_worker("run-c1", threading.Event())
+    with tb._connect() as conn:
+        run_final = conn.execute(
+            "SELECT status, success_count, skipped_count FROM tencent_batch_runs WHERE id = 'run-c1'"
+        ).fetchone()
+        slot_final = conn.execute(
+            "SELECT status, note FROM tencent_autopilot_daily_slots WHERE id = 'slot-c1'"
+        ).fetchone()
+        claim_final = conn.execute(
+            "SELECT status FROM tencent_row_claims WHERE row_code = 'ROW_C1'"
+        ).fetchone()
+    assert dict(run_final) == {"status": "done", "success_count": 2, "skipped_count": 0}
+    assert dict(slot_final) == {"status": "done", "note": ""}
+    assert claim_final["status"] == "done"
+
+
+def test_execute_single_task_writes_workspace_user_and_worker_id(tmp_path, monkeypatch):
+    """验证批量图文任务写入 publish_batches / publish_details 时落库 workspace_user 与 worker_id（含后台线程从 account_workspaces 兜底）。"""
+    import db as _db
+
+    db_file = tmp_path / "test_exec_ws.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE publish_batches (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                image_material_ids TEXT DEFAULT '[]',
+                landscape_cover_material_id TEXT DEFAULT '',
+                portrait_cover_material_id TEXT DEFAULT '',
+                account_count INTEGER NOT NULL DEFAULT 0,
+                success_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                source TEXT NOT NULL DEFAULT '',
+                workspace_user TEXT NOT NULL DEFAULT '',
+                created_at TEXT DEFAULT '',
+                finished_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT ''
+            );
+            CREATE TABLE publish_details (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                account_id INTEGER,
+                account_name TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL DEFAULT '',
+                account_configs TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                error_message TEXT DEFAULT '',
+                publish_url TEXT DEFAULT '',
+                worker_id TEXT DEFAULT '',
+                workspace_user TEXT NOT NULL DEFAULT '',
+                created_at TEXT DEFAULT '',
+                finished_at TEXT DEFAULT ''
+            );
+            CREATE TABLE account_workspaces (
+                account_id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL
+            );
+            INSERT INTO account_workspaces (account_id, username) VALUES (101, 'PC2');
+            """
+        )
+        conn.commit()
+    tb.ensure_tables()
+
+    class _FakePlatform:
+        def publish_article(self, **kwargs):
+            return True
+
+    monkeypatch.setattr(tb, "get_platform", lambda _pid: _FakePlatform())
+    monkeypatch.setattr(_db, "ensure_cookie_file", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_db, "get_node_id", lambda: "WIN-OFFICE")
+
+    # 模拟 publish-executor 后台线程：线程上下文 workspace_user 为空，靠 account_workspaces 补齐
+    _db.clear_workspace_user()
+    ok, err, batch_id, detail_id = tb._execute_single_task(
+        task={
+            "run_id": "run-ws-1",
+            "row_code": "WS001",
+            "title": "测试标题",
+            "content": "测试正文内容",
+            "topics_raw": "#话题",
+            "images_json": "[]",
+            "platform": "zhihu",
+            "account_id": 101,
+            "account_name": "知乎测试号",
+            "account_file": "zhihu_101.json",
+            "_run_worker_id": "PC2@WIN-OFFICE",
+        },
+        dry_run=False,
+        html_layout="interleave",
+    )
+    assert ok is True
+    assert err == ""
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.row_factory = sqlite3.Row
+        pb = conn.execute("SELECT workspace_user, source FROM publish_batches WHERE id = ?", (batch_id,)).fetchone()
+        pd = conn.execute("SELECT workspace_user, worker_id, status FROM publish_details WHERE id = ?", (detail_id,)).fetchone()
+    assert dict(pb) == {"workspace_user": "PC2", "source": "tencent_batch"}
+    assert dict(pd) == {"workspace_user": "PC2", "worker_id": "PC2@WIN-OFFICE", "status": "success"}
+
+
+def test_auto_writeback_tick_retries_transient_failed_with_backoff_and_skips_permanent(tmp_path, monkeypatch):
+    """验证 90s 自动补写巡检对瞬时 failed 任务按冷却期自动补试，但跳过「表中未找到」等永久错误。"""
+    from contextlib import contextmanager
+    import db as _db
+
+    db_file = tmp_path / "test_wb_retry.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT DEFAULT '')")
+        conn.execute("CREATE TABLE publish_details (id TEXT PRIMARY KEY, publish_url TEXT DEFAULT '')")
+        conn.commit()
+    tb.ensure_tables()
+
+    def _local_sqlite_connect():
+        c = sqlite3.connect(str(db_file), timeout=15)
+        c.row_factory = sqlite3.Row
+        return c
+
+    @contextmanager
+    def _fake_advisory_lock(_name):
+        yield True
+
+    monkeypatch.setattr(tb, "_connect", _local_sqlite_connect)
+    monkeypatch.setattr(_db, "is_postgres", lambda: True)
+    monkeypatch.setattr(_db, "advisory_lock", _fake_advisory_lock)
+    monkeypatch.setattr(_db, "get_node_id", lambda: "WIN-MASTER")
+    monkeypatch.setattr(tb, "_auto_wb_paused_auth", False)
+    tb._auto_wb_failed_retry_after.clear()
+
+    sheet_transient = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=t1"
+    sheet_permanent = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=t2"
+
+    with tb._connect() as conn:
+        tb._set_writeback_master_node(conn, "PC1@WIN-MASTER")
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, auto_writeback, status, worker_id) VALUES ('r1', ?, 0, 1, 'done', 'PC2@WIN-SLAVE')",
+            (sheet_transient,),
+        )
+        conn.execute(
+            "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, writeback_status, writeback_error) "
+            "VALUES ('t1', 'r1', ?, 'C1', 'douyin', 1, 'success', 'failed', '已提交写入但回读未确认')",
+            (sheet_transient,),
+        )
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, auto_writeback, status, worker_id) VALUES ('r2', ?, 0, 1, 'done', 'PC2@WIN-SLAVE')",
+            (sheet_permanent,),
+        )
+        conn.execute(
+            "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, status, writeback_status, writeback_error) "
+            "VALUES ('t2', 'r2', ?, 'C999', 'douyin', 1, 'success', 'failed', '表中未找到编号 C999')",
+            (sheet_permanent,),
+        )
+        conn.commit()
+
+    calls: list[str] = []
+
+    def _fake_perform(url, run_id=None):
+        calls.append(url)
+        if len(calls) == 1:
+            tb._auto_wb_failed_retry_after[url] = tb.time.time() + 600
+            return {"written": 0, "tasks": 1, "failed_tasks": 1, "message": "still failed"}
+        with tb._connect() as c:
+            c.execute("UPDATE tencent_batch_tasks SET writeback_status = 'done', writeback_error = '' WHERE id = 't1'")
+            c.commit()
+        tb._auto_wb_failed_retry_after.pop(url, None)
+        return {"written": 1, "tasks": 1, "failed_tasks": 0, "message": "ok"}
+
+    monkeypatch.setattr(tb, "_perform_writeback", _fake_perform)
+
+    try:
+        _db.set_workspace_user("PC1")
+        # 第 1 次巡检：仅重试瞬时失败的 sheet_transient，不触发永久错误的 sheet_permanent
+        tb._auto_writeback_tick()
+        assert calls == [sheet_transient]
+
+        # 冷却期内第 2 次巡检：不重复刷表
+        tb._auto_writeback_tick()
+        assert calls == [sheet_transient]
+
+        # 冷却期满后第 3 次巡检：再次自动重试并成功转 done
+        tb._auto_wb_failed_retry_after[sheet_transient] = 0.0
+        tb._auto_writeback_tick()
+        assert calls == [sheet_transient, sheet_transient]
+    finally:
+        _db.clear_workspace_user()
+        tb._auto_wb_failed_retry_after.clear()
+
+
+def test_manual_writeback_multidevice_slave_queues_for_master_and_master_uses_lock(tmp_path, monkeypatch):
+    """验证 PG17 多机模式下手动回写：
+    - 未指定主节点时从节点返回 400；
+    - 已指定主节点时从节点不拉起本地 Edge，而是触发本机缺链明细同步并将任务入队交由主节点回写；
+    - 主节点执行手动回写时受 advisory_lock('tencent_writeback') 保护（冲突返回 409）。
+    """
+    from contextlib import contextmanager
+    from flask import Flask
+    import db as _db
+    from services import work_stats_sync as wss
+
+    db_file = tmp_path / "test_manual_wb_multi.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    monkeypatch.setattr(tb, "_initialized", True)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT DEFAULT '');
+            CREATE TABLE publish_details (id TEXT PRIMARY KEY, publish_url TEXT DEFAULT '');
+            CREATE TABLE account_workspaces (account_id INTEGER PRIMARY KEY, username TEXT NOT NULL);
+            INSERT INTO account_workspaces (account_id, username) VALUES (11, 'PC1');
+            INSERT INTO account_workspaces (account_id, username) VALUES (21, 'PC2');
+            INSERT INTO publish_details (id, publish_url) VALUES ('d-pc2-url', 'https://douyin.com/note/21');
+            INSERT INTO publish_details (id, publish_url) VALUES ('d-pc2-miss', '');
+            """
+        )
+        conn.commit()
+    tb.ensure_tables()
+
+    def _local_sqlite_connect():
+        c = sqlite3.connect(str(db_file), timeout=15)
+        c.row_factory = sqlite3.Row
+        return c
+
+    lock_state = {"acquired": True, "names": []}
+
+    @contextmanager
+    def _fake_advisory_lock(name):
+        lock_state["names"].append(name)
+        yield lock_state["acquired"]
+
+    wb_calls: list[tuple[str, str | None]] = []
+    sync_calls: list[list[str] | None] = []
+
+    monkeypatch.setattr(tb, "_connect", _local_sqlite_connect)
+    monkeypatch.setattr(_db, "is_postgres", lambda: True)
+    monkeypatch.setattr(_db, "advisory_lock", _fake_advisory_lock)
+    monkeypatch.setattr(_db, "get_node_id", lambda: "WIN-OFFICE")
+    monkeypatch.setattr(tb, "_perform_writeback", lambda url, run_id=None: wb_calls.append((url, run_id)) or {"written": 2, "message": "ok"})
+    monkeypatch.setattr(wss, "trigger_sync", lambda detail_ids=None: sync_calls.append(detail_ids) or True)
+    monkeypatch.setattr(tb.time, "sleep", lambda _s: None)
+
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    with tb._connect() as conn:
+        conn.execute(
+            "INSERT INTO tencent_batch_runs (id, sheet_url, dry_run, auto_writeback, status, worker_id, workspace_user) "
+            "VALUES ('r-pc2', ?, 0, 0, 'done', 'PC2@WIN-OFFICE', 'PC2')",
+            (sheet_url,),
+        )
+        conn.execute(
+            "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, detail_id, status, writeback_status, writeback_error) "
+            "VALUES ('t-pc2-1', 'r-pc2', ?, 'C1', 'douyin', 21, 'd-pc2-url', 'success', 'failed', 'timeout')",
+            (sheet_url,),
+        )
+        conn.execute(
+            "INSERT INTO tencent_batch_tasks (id, run_id, sheet_url, row_code, platform, account_id, detail_id, status, writeback_status, writeback_error) "
+            "VALUES ('t-pc2-2', 'r-pc2', ?, 'C2', 'zhihu', 21, 'd-pc2-miss', 'success', 'done', '')",
+            (sheet_url,),
+        )
+        conn.commit()
+
+    app = Flask(__name__)
+    app.register_blueprint(tb.tencent_batch_bp)
+    client = app.test_client()
+
+    try:
+        # 1) 尚未指定主节点时，从节点手动回写返回 400，且不执行本地 _perform_writeback
+        _db.set_workspace_user("PC2")
+        r_no_master = client.post(
+            "/api/tencent-batch/writeback",
+            json={"run_id": "r-pc2", "sheet_url": sheet_url, "trigger_sync": False, "include_all_success": True},
+        )
+        assert r_no_master.status_code == 400
+        assert "回写主节点" in r_no_master.get_json()["msg"]
+        assert wb_calls == []
+
+        # 2) 指定 PC1 为主节点后，从节点 PC2 点击补写：仅触发缺失链接明细同步 + 标记待主节点回写，不本地跑 Edge
+        with tb._connect() as conn:
+            tb._set_writeback_master_node(conn, "PC1@WIN-OFFICE")
+            conn.commit()
+
+        r_slave = client.post(
+            "/api/tencent-batch/writeback",
+            json={"run_id": "r-pc2", "sheet_url": sheet_url, "trigger_sync": True, "include_all_success": True},
+        )
+        assert r_slave.status_code == 200
+        body = r_slave.get_json()["data"]
+        assert body["queued_for_master"] is True
+        assert body["writeback_master_node"] == "PC1@WIN-OFFICE"
+        assert body["queued_tasks"] == 2
+        assert wb_calls == []
+        # d-pc2-url 已在 publish_details 有链接，因此仅针对缺链的 d-pc2-miss 触发同步
+        assert sync_calls == [["d-pc2-miss"]]
+
+        with tb._connect() as conn:
+            run_row = conn.execute("SELECT auto_writeback FROM tencent_batch_runs WHERE id = 'r-pc2'").fetchone()
+            task_rows = {
+                r["id"]: (r["writeback_status"], r["publish_url"], r["writeback_error"])
+                for r in conn.execute("SELECT id, writeback_status, publish_url, writeback_error FROM tencent_batch_tasks WHERE run_id = 'r-pc2'").fetchall()
+            }
+        assert run_row["auto_writeback"] == 1
+        assert task_rows["t-pc2-1"] == ("pending_url", "https://douyin.com/note/21", "")
+        assert task_rows["t-pc2-2"] == ("pending_account", "", "")
+
+        # 3) 切到主节点 PC1：锁被占用返回 409；锁空闲则立刻执行 _perform_writeback
+        _db.set_workspace_user("PC1")
+        lock_state["acquired"] = False
+        r_busy = client.post(
+            "/api/tencent-batch/writeback",
+            json={"run_id": "r-pc2", "sheet_url": sheet_url, "trigger_sync": False, "include_all_success": False},
+        )
+        assert r_busy.status_code == 409
+        assert wb_calls == []
+
+        lock_state["acquired"] = True
+        r_master = client.post(
+            "/api/tencent-batch/writeback",
+            json={"run_id": "r-pc2", "sheet_url": sheet_url, "trigger_sync": False, "include_all_success": False},
+        )
+        assert r_master.status_code == 200
+        assert wb_calls == [(sheet_url, "r-pc2")]
+        assert "tencent_writeback" in lock_state["names"]
+    finally:
+        _db.clear_workspace_user()
+
+
+
+
+
+
 
 
 

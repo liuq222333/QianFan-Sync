@@ -463,6 +463,43 @@ def _bind_one(conn, d: dict, works: list[dict], now: datetime) -> dict:
     return _bind_result(d, False, reason)
 
 
+def _resolve_cookie_path(cookie_file: str) -> Path | None:
+    """解析账号 Cookie 文件路径：PG17 多机模式自动从 account_cookies 同步最新副本。"""
+    if not cookie_file:
+        return None
+    if _db.is_postgres():
+        return _db.ensure_cookie_file(cookie_file, DB_PATH)
+    return Path(BASE_DIR) / "cookiesFile" / cookie_file
+
+
+def _workspace_filter_sql(conn, saved_ws: str) -> tuple[str, list]:
+    """PG17 多机工作区隔离条件：
+    - 优先按 publish_details.workspace_user 匹配本机工作区；
+    - 兼容存量/批量任务 workspace_user 为空串的明细，通过 account_workspaces 归属回对应电脑。
+    """
+    if not saved_ws:
+        return "", []
+    detail_cols = _db.get_table_columns(conn, "publish_details")
+    has_ws_col = "workspace_user" in detail_cols
+    has_aw_tbl = _db.table_exists(conn, "account_workspaces")
+    if has_ws_col and has_aw_tbl:
+        return (
+            " AND (d.workspace_user = ? OR (COALESCE(d.workspace_user, '') = '' "
+            "AND EXISTS (SELECT 1 FROM account_workspaces aw "
+            "WHERE aw.account_id = d.account_id AND aw.username = ?)))",
+            [saved_ws, saved_ws],
+        )
+    if has_ws_col:
+        return " AND d.workspace_user = ?", [saved_ws]
+    if has_aw_tbl:
+        return (
+            " AND EXISTS (SELECT 1 FROM account_workspaces aw "
+            "WHERE aw.account_id = d.account_id AND aw.username = ?)",
+            [saved_ws],
+        )
+    return "", []
+
+
 def _bind_details(conn, rows, now: datetime) -> list[dict]:
     """对给定明细执行一轮绑定（分组调 list_works + §2.2 匹配规则）。
 
@@ -483,9 +520,7 @@ def _bind_details(conn, rows, now: datetime) -> list[dict]:
         group_key = (platform_id, work_type, account_id)
         try:
             # user_info 查不到或 cookie 文件不存在 → 整组跳过
-            cookie_path = (
-                Path(BASE_DIR) / "cookiesFile" / cookie_file if cookie_file else None
-            )
+            cookie_path = _resolve_cookie_path(cookie_file)
             if not platform_id or not cookie_path or not cookie_path.is_file():
                 for d in group:
                     results.append(_bind_result(d, False, "账号不存在或 cookie 文件缺失"))
@@ -533,22 +568,20 @@ def _bind_round() -> None:
     if not _round_lock.acquire(blocking=False):
         return  # 已有手动/同步轮在执行
     try:
-        with _db.advisory_lock("work_stats_bind") as got_dist_lock:
+        saved_ws = _db.get_saved_workspace_user() if _db.is_postgres() else ""
+        lock_name = f"work_stats_bind:{saved_ws}" if saved_ws else "work_stats_bind"
+        with _db.advisory_lock(lock_name) as got_dist_lock:
             if not got_dist_lock:
                 return
             is_running = True
             window_days = _get_setting_int("workStatsBindWindowDays", 2)
-            saved_ws = _db.get_saved_workspace_user() if _db.is_postgres() else ""
             conn = _db.connect(DB_PATH, row_factory=sqlite3.Row)
             try:
-                ws_cond = ""
-                ws_params: tuple = (_utc_cutoff_str(window_days),)
-                if saved_ws and "workspace_user" in _db.get_table_columns(conn, "publish_details"):
-                    ws_cond = " AND d.workspace_user = ?"
-                    ws_params = (_utc_cutoff_str(window_days), saved_ws)
+                ws_cond, ws_extra = _workspace_filter_sql(conn, saved_ws)
+                ws_params: tuple = (_utc_cutoff_str(window_days), *ws_extra)
                 rows = conn.execute(
                     _DETAIL_SELECT
-                    + " WHERE d.status='success' AND d.publish_url=''"
+                    + " WHERE d.status='success' AND COALESCE(d.publish_url,'')=''"
                     " AND COALESCE(d.work_id,'')='' AND COALESCE(d.bind_exhausted,0)=0"
                     f" AND d.created_at >= ?{ws_cond}",
                     ws_params,
@@ -640,7 +673,9 @@ def _sync_round(detail_ids=None, wait_lock: bool = False) -> bool:
     if not _round_lock.acquire(blocking=wait_lock):
         return False
     try:
-        with _db.advisory_lock("work_stats_sync") as got_dist_lock:
+        saved_ws = _db.get_saved_workspace_user() if _db.is_postgres() else ""
+        lock_name = f"work_stats_sync:{saved_ws}" if saved_ws else "work_stats_sync"
+        with _db.advisory_lock(lock_name) as got_dist_lock:
             if not got_dist_lock and not detail_ids:
                 return False
             is_running = True
@@ -656,10 +691,10 @@ def _sync_round(detail_ids=None, wait_lock: bool = False) -> bool:
                     window_days = _get_setting_int("workStatsSyncWindowDays", 30)
                     conds.append("d.created_at >= ?")
                     params.append(_utc_cutoff_str(window_days))
-                    saved_ws = _db.get_saved_workspace_user() if _db.is_postgres() else ""
-                    if saved_ws and "workspace_user" in _db.get_table_columns(conn, "publish_details"):
-                        conds.append("d.workspace_user = ?")
-                        params.append(saved_ws)
+                    ws_cond, ws_extra = _workspace_filter_sql(conn, saved_ws)
+                    if ws_cond:
+                        conds.append(ws_cond.lstrip().removeprefix("AND "))
+                        params.extend(ws_extra)
                 rows = conn.execute(
                     _DETAIL_SELECT + " WHERE " + " AND ".join(conds), params
                 ).fetchall()
@@ -683,9 +718,7 @@ def _sync_round(detail_ids=None, wait_lock: bool = False) -> bool:
                         platform_id = first.get("platform_id")
                         cookie_file = (first.get("cookie_file") or "").strip()
                         # user_info 查不到或 cookie 文件不存在 → 该组跳过
-                        cookie_path = (
-                            _db.ensure_cookie_file(cookie_file, DB_PATH) if cookie_file else None
-                        )
+                        cookie_path = _resolve_cookie_path(cookie_file)
                         if not platform_id or not cookie_path or not cookie_path.is_file():
                             continue
                         if idx > 0:
