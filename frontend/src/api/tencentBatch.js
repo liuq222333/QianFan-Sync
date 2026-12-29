@@ -34,6 +34,12 @@ export const tencentBatchApi = {
   retryTask(runId, taskId) {
     return http.post(`/api/tencent-batch/runs/${runId}/tasks/${taskId}/retry`)
   },
+  listFailedTasks(date) {
+    return http.get('/api/tencent-batch/failed-tasks', { date })
+  },
+  retryFailedTasksByDate(date) {
+    return http.post('/api/tencent-batch/failed-tasks/retry', { date })
+  },
   checkAuth(sheetUrl) {
     return http.get('/api/tencent-batch/auth/status', { sheet_url: sheetUrl })
   },

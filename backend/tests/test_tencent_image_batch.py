@@ -3460,6 +3460,216 @@ def test_manual_writeback_multidevice_slave_queues_for_master_and_master_uses_lo
         _db.clear_workspace_user()
 
 
+def test_list_runs_attaches_owner_names(tmp_path, monkeypatch):
+    """验证 /runs 返回每个批次涉及的归属人员名称（去重保序、兼容存量空字段兜底与工作区隔离）。"""
+    from flask import Flask
+    import db as _db
+
+    db_file = tmp_path / "test_list_runs_owners.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    monkeypatch.setattr(tb, "_initialized", True)
+    monkeypatch.setattr(tb, "_sync_publish_urls_from_details", lambda conn, run_id=None: None)
+    monkeypatch.setattr(_db, "is_postgres", lambda: False)
+    monkeypatch.setattr(_db, "get_workspace_user", lambda: "")
+    monkeypatch.setattr(_db, "get_saved_workspace_user", lambda: "")
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE account_owners (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL
+            );
+            CREATE TABLE account_owner_bindings (
+                account_id INTEGER PRIMARY KEY,
+                owner_id INTEGER NOT NULL
+            );
+            CREATE TABLE account_workspaces (
+                account_id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL
+            );
+            INSERT INTO account_owners (id, name) VALUES (1, '张晓宁'), (2, '李四'), (3, '王五');
+            INSERT INTO account_owner_bindings (account_id, owner_id) VALUES (101, 1), (102, 2), (103, 3);
+            INSERT INTO account_workspaces (account_id, username) VALUES (101, 'pc1'), (102, 'pc2'), (103, 'pc1');
+            """
+        )
+    tb.ensure_tables()
+
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    with tb._connect() as conn:
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_runs (id, sheet_url, status, created_at)
+            VALUES (?, ?, 'done', ?)
+            """,
+            [
+                ("r-multi", sheet_url, "2026-12-29T10:00:00"),
+                ("r-fallback", sheet_url, "2026-12-29T09:00:00"),
+                ("r-empty", sheet_url, "2026-12-29T08:00:00"),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, platform, account_id, owner_name, status)
+            VALUES (?, ?, ?, 'C1', ?, ?, ?, 'success')
+            """,
+            [
+                ("t1", "r-multi", sheet_url, "douyin", 101, "张晓宁"),
+                ("t2", "r-multi", sheet_url, "xiaohongshu", 101, "张晓宁"),
+                ("t3", "r-multi", sheet_url, "zhihu", 102, "李四"),
+                ("t4", "r-fallback", sheet_url, "douyin", 103, ""),
+                ("t5", "r-empty", sheet_url, "douyin", 999, ""),
+            ],
+        )
+        conn.commit()
+
+    app = Flask(__name__)
+    app.register_blueprint(tb.tencent_batch_bp)
+    client = app.test_client()
+
+    # 1) 无工作区过滤：去重保序 + 兜底查绑定表 + 未绑定为空串
+    resp = client.get("/api/tencent-batch/runs")
+    assert resp.status_code == 200
+    by_id = {r["id"]: r for r in resp.get_json()["data"]}
+    assert by_id["r-multi"]["owner_names"] == "张晓宁、李四"
+    assert by_id["r-fallback"]["owner_names"] == "王五"
+    assert by_id["r-empty"]["owner_names"] == ""
+
+    # 2) 开启工作区过滤 pc1：仅统计 pc1 账号对应的归属人
+    monkeypatch.setattr(_db, "get_workspace_user", lambda: "pc1")
+    resp_ws = client.get("/api/tencent-batch/runs")
+    assert resp_ws.status_code == 200
+    by_id_ws = {r["id"]: r for r in resp_ws.get_json()["data"]}
+    assert set(by_id_ws.keys()) == {"r-multi", "r-fallback"}
+    assert by_id_ws["r-multi"]["owner_names"] == "张晓宁"
+    assert by_id_ws["r-fallback"]["owner_names"] == "王五"
+
+
+def test_failed_tasks_list_and_retry_by_date(tmp_path, monkeypatch):
+    """验证失败任务单日筛选查询、人员名称兜底、工作区隔离以及按日期一键重试跨批次失败任务。"""
+    from flask import Flask
+    import db as _db
+
+    db_file = tmp_path / "test_failed_by_date.db"
+    monkeypatch.setattr(tb, "DB_PATH", db_file)
+    monkeypatch.setattr(tb, "_initialized", True)
+    monkeypatch.setattr(_db, "is_postgres", lambda: False)
+    monkeypatch.setattr(_db, "get_workspace_user", lambda: "")
+    monkeypatch.setattr(_db, "get_saved_workspace_user", lambda: "")
+
+    enqueued: list[str] = []
+    monkeypatch.setattr(tb, "_enqueue_run", lambda run_id: enqueued.append(run_id))
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE account_owners (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL
+            );
+            CREATE TABLE account_owner_bindings (
+                account_id INTEGER PRIMARY KEY,
+                owner_id INTEGER NOT NULL
+            );
+            CREATE TABLE account_workspaces (
+                account_id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL
+            );
+            INSERT INTO account_owners (id, name) VALUES (1, '张晓宁'), (2, '李四');
+            INSERT INTO account_owner_bindings (account_id, owner_id) VALUES (101, 1), (102, 2);
+            INSERT INTO account_workspaces (account_id, username) VALUES (101, 'pc1'), (102, 'pc2');
+            """
+        )
+    tb.ensure_tables()
+
+    sheet_url = "https://docs.qq.com/sheet/DQm94TW5idGhQcmxL?tab=n8rylw"
+    with tb._connect() as conn:
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_runs
+                (id, sheet_url, sheet_title, dry_run, status, total_tasks, success_count, failed_count, created_at, finished_at)
+            VALUES (?, ?, '测试文档', 1, 'done', 2, 1, 1, ?, ?)
+            """,
+            [
+                ("r-day1-a", sheet_url, "2026-12-29T09:00:00", "2026-12-29T09:05:00"),
+                ("r-day1-b", sheet_url, "2026-12-29T14:00:00", "2026-12-29T14:05:00"),
+                ("r-day2", sheet_url, "2026-12-28T10:00:00", "2026-12-28T10:05:00"),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO tencent_batch_tasks
+                (id, run_id, sheet_url, row_code, title, platform, account_id, account_name, owner_name, status, error_message, created_at, finished_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("t-ok", "r-day1-a", sheet_url, "C1", "成功稿", "douyin", 101, "张抖音", "张晓宁", "success", "", "2026-12-29T09:00:00", "2026-12-29T09:01:00"),
+                ("t-f1", "r-day1-a", sheet_url, "C1", "失败稿1", "xiaohongshu", 101, "张小红书", "张晓宁", "failed", "上传失败", "2026-12-29T09:00:00", "2026-12-29T09:02:00"),
+                ("t-f2", "r-day1-b", sheet_url, "C2", "失败稿2", "zhihu", 102, "李知乎", "", "failed", "登录过期", "2026-12-29T14:00:00", "2026-12-29T14:03:00"),
+                ("t-prev", "r-day2", sheet_url, "C3", "昨天失败稿", "douyin", 101, "张抖音", "张晓宁", "failed", "网络超时", "2026-12-28T10:00:00", "2026-12-28T10:02:00"),
+            ],
+        )
+        conn.commit()
+
+    app = Flask(__name__)
+    app.register_blueprint(tb.tencent_batch_bp)
+    client = app.test_client()
+
+    # 1) 非法日期返回 400
+    assert client.get("/api/tencent-batch/failed-tasks?date=2026/12/29").status_code == 400
+    assert client.post("/api/tencent-batch/failed-tasks/retry", json={"date": "bad-date"}).status_code == 400
+
+    # 2) 按单日筛选 2026-12-29：仅返回当天 2 条失败任务，且 t-f2 的空 owner_name 自动兜底为「李四」
+    resp = client.get("/api/tencent-batch/failed-tasks?date=2026-12-29")
+    assert resp.status_code == 200
+    data = resp.get_json()["data"]
+    assert data["date"] == "2026-12-29"
+    assert data["total"] == 2
+    assert data["has_active_local_run"] is False
+    assert [t["id"] for t in data["tasks"]] == ["t-f2", "t-f1"]
+    assert data["tasks"][0]["owner_name"] == "李四"
+    assert data["tasks"][1]["owner_name"] == "张晓宁"
+
+    # 3) 工作区过滤 pc1：仅见 pc1 账号的任务 t-f1
+    monkeypatch.setattr(_db, "get_workspace_user", lambda: "pc1")
+    resp_ws = client.get("/api/tencent-batch/failed-tasks?date=2026-12-29")
+    assert [t["id"] for t in resp_ws.get_json()["data"]["tasks"]] == ["t-f1"]
+    monkeypatch.setattr(_db, "get_workspace_user", lambda: "")
+
+    # 4) 无失败任务的日期一键重试返回 400
+    assert client.post("/api/tencent-batch/failed-tasks/retry", json={"date": "2026-12-20"}).status_code == 400
+
+    # 5) 一键重试 2026-12-29：跨 2 个批次的 t-f1、t-f2 均重置为 pending 并按时间正序入队；昨天 t-prev 不受影响
+    resp_retry = client.post("/api/tencent-batch/failed-tasks/retry", json={"date": "2026-12-29"})
+    assert resp_retry.status_code == 200
+    rdata = resp_retry.get_json()["data"]
+    assert rdata["retried"] == 2
+    assert rdata["runs"] == 2
+    assert rdata["run_ids"] == ["r-day1-a", "r-day1-b"]
+    assert enqueued == ["r-day1-a", "r-day1-b"]
+
+    with tb._connect() as conn:
+        statuses = {
+            r["id"]: (r["status"], r["error_message"])
+            for r in conn.execute("SELECT id, status, error_message FROM tencent_batch_tasks").fetchall()
+        }
+        run_statuses = {
+            r["id"]: r["status"]
+            for r in conn.execute("SELECT id, status FROM tencent_batch_runs").fetchall()
+        }
+    assert statuses["t-ok"] == ("success", "")
+    assert statuses["t-f1"] == ("pending", "")
+    assert statuses["t-f2"] == ("pending", "")
+    assert statuses["t-prev"] == ("failed", "网络超时")
+    assert run_statuses == {"r-day1-a": "queued", "r-day1-b": "queued", "r-day2": "done"}
+
+    # 6) 已有排队/执行中批次时再点一键重试返回 409
+    assert client.post("/api/tencent-batch/failed-tasks/retry", json={"date": "2026-12-28"}).status_code == 409
+
+
+
+
 
 
 

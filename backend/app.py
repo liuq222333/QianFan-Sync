@@ -276,6 +276,10 @@ from blueprints.owners_bp import owners_bp  # noqa: E402
 app.register_blueprint(owners_bp)
 logger.info("[Startup] owners_bp registered OK")
 
+from blueprints.platform_config_bp import platform_config_bp  # noqa: E402
+app.register_blueprint(platform_config_bp)
+logger.info("[Startup] platform_config_bp registered OK")
+
 FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
 logger.info(f"[Startup] Frontend dir: {FRONTEND_DIR} (exists={FRONTEND_DIR.exists()})")
 

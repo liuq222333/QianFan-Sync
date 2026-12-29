@@ -141,7 +141,7 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   HomeFilled, User, Picture, Upload,
   Clock, Setting, Expand, Fold, UserFilled, Document, Notebook, ChatDotRound,
-  Sunny, Moon, Coffee, Promotion, EditPen, Files
+  Sunny, Moon, Coffee, Promotion, EditPen, Files, Tools
 } from '@element-plus/icons-vue'
 import { useAppStore } from '@/stores/app'
 import { http, getWorkspaceUser, setWorkspaceUser } from '@/utils/request'
@@ -208,6 +208,7 @@ const navItems = [
   { path: '/guanghe-batch', icon: Promotion, title: '光合批量发布' },
   { path: '/image-publish', icon: Picture, title: '图集发布' },
   { path: '/tencent-image-batch', icon: Files, title: '批量图文发布' },
+  { path: '/platform-config', icon: Tools, title: '平台配置' },
   { path: '/article-publish', icon: EditPen, title: '文章发布' },
   { path: '/drafts', icon: Document, title: '草稿箱' },
   { path: '/publish-history', icon: Clock, title: '发布历史' },

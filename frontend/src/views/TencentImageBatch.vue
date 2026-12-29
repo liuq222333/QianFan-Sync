@@ -49,6 +49,7 @@
         <el-radio-group v-model="activeTab" size="default">
           <el-radio-button value="plan">发布计划</el-radio-button>
           <el-radio-button value="runs" @click="loadRuns">运行记录</el-radio-button>
+          <el-radio-button value="failed">失败任务</el-radio-button>
         </el-radio-group>
       </div>
     </header>
@@ -920,7 +921,7 @@
     </template>
 
     <!-- ========== Tab 2: 运行记录 & 回写 ========== -->
-    <template v-else>
+    <template v-else-if="activeTab === 'runs'">
       <section class="tb-card">
         <div class="tb-bar">
           <h2>历史批次</h2>
@@ -944,6 +945,12 @@
             width="145"
             show-overflow-tooltip
           />
+          <el-table-column label="人员名称" prop="owner_names" width="130" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span v-if="row.owner_names">{{ row.owner_names }}</span>
+              <span v-else class="tb-muted">-</span>
+            </template>
+          </el-table-column>
           <el-table-column label="文档" prop="sheet_title" min-width="150" show-overflow-tooltip />
           <el-table-column label="策略 / 模式" width="165">
             <template #default="{ row }">
@@ -1079,6 +1086,108 @@
         </el-table>
       </section>
     </template>
+
+    <!-- ========== Tab 3: 失败任务列表（按单日筛选） ========== -->
+    <template v-else>
+      <section class="tb-card">
+        <div class="tb-bar">
+          <h2>
+            失败任务列表
+            <el-tag size="small" :type="failedTasks.length ? 'danger' : 'success'" style="margin-left: 8px">
+              {{ failedDate }} · 共 {{ failedTasks.length }} 条
+            </el-tag>
+          </h2>
+          <div class="tb-bar-right">
+            <el-date-picker
+              v-model="failedDate"
+              type="date"
+              value-format="YYYY-MM-DD"
+              :clearable="false"
+              placeholder="选择日期"
+              size="small"
+              style="width: 145px"
+              @change="loadFailedTasks"
+            />
+            <el-button
+              size="small"
+              type="warning"
+              :loading="retryingAllFailed"
+              :disabled="!failedTasks.length || failedHasActiveRun || Boolean(retryingFailedTaskId)"
+              @click="handleRetryAllFailed"
+            >
+              一键重试（{{ failedTasks.length }}）
+            </el-button>
+            <el-button size="small" :loading="failedLoading" @click="loadFailedTasks">刷新</el-button>
+          </div>
+        </div>
+
+        <el-alert
+          v-if="failedHasActiveRun"
+          type="info"
+          :closable="false"
+          show-icon
+          title="当前本机有批次任务正在执行中，列表每 3 秒自动刷新，执行完成后可继续重试。"
+          style="margin-bottom: 12px"
+        />
+
+        <el-table
+          :data="failedTasks"
+          v-loading="failedLoading"
+          max-height="560"
+          size="small"
+          border
+          :empty-text="`${failedDate} 暂无失败任务`"
+        >
+          <el-table-column label="失败时间" width="160">
+            <template #default="{ row }">{{ formatTime(row.failed_at || row.finished_at || row.created_at) }}</template>
+          </el-table-column>
+          <el-table-column
+            v-if="nodeInfo.db_mode === 'postgres'"
+            label="执行设备"
+            prop="worker_id"
+            width="140"
+            show-overflow-tooltip
+          />
+          <el-table-column label="人员名称" prop="owner_name" width="95" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span v-if="row.owner_name">{{ row.owner_name }}</span>
+              <span v-else class="tb-muted">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="编号" prop="row_code" width="90" />
+          <el-table-column label="平台" prop="platform_name" width="76" />
+          <el-table-column label="账号" prop="account_name" width="125" show-overflow-tooltip />
+          <el-table-column label="标题" prop="title" min-width="150" show-overflow-tooltip />
+          <el-table-column label="失败原因" min-width="220" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span class="tb-err">{{ row.error_message || '未知错误' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="136" fixed="right" align="center">
+            <template #default="{ row }">
+              <el-button
+                size="small"
+                type="warning"
+                plain
+                :loading="retryingFailedTaskId === row.id"
+                :disabled="failedHasActiveRun || retryingAllFailed || Boolean(retryingFailedTaskId)"
+                @click="handleRetrySingleFailed(row)"
+              >
+                重试
+              </el-button>
+              <el-button
+                size="small"
+                link
+                type="primary"
+                @click="jumpToRun(row.run_id)"
+              >
+                批次
+              </el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </section>
+    </template>
   </div>
 </template>
 
@@ -1177,6 +1286,22 @@ const currentRun = ref(null)
 const currentTasks = ref([])
 const retryingTaskId = ref('')
 let pollTimer = null
+
+// 失败任务列表（按单日筛选）
+function getTodayDateStr() {
+  const d = new Date()
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+const failedDate = ref(getTodayDateStr())
+const failedTasks = ref([])
+const failedLoading = ref(false)
+const failedHasActiveRun = ref(false)
+const retryingFailedTaskId = ref('')
+const retryingAllFailed = ref(false)
+let failedPollTimer = null
 
 // 连续自动托管状态
 const autopilotLoading = ref(false)
@@ -1828,6 +1953,98 @@ function stopPolling() {
   }
 }
 
+async function loadFailedTasks(silent = false) {
+  if (!failedDate.value) {
+    failedDate.value = getTodayDateStr()
+  }
+  if (!silent) {
+    failedLoading.value = true
+  }
+  try {
+    const res = await tencentBatchApi.listFailedTasks(failedDate.value)
+    failedTasks.value = res.data?.tasks || []
+    failedHasActiveRun.value = Boolean(res.data?.has_active_local_run)
+    scheduleFailedPolling()
+  } finally {
+    if (!silent) {
+      failedLoading.value = false
+    }
+  }
+}
+
+function stopFailedPolling() {
+  if (failedPollTimer) {
+    clearInterval(failedPollTimer)
+    failedPollTimer = null
+  }
+}
+
+function scheduleFailedPolling() {
+  stopFailedPolling()
+  if (activeTab.value === 'failed' && failedHasActiveRun.value) {
+    failedPollTimer = setInterval(async () => {
+      if (activeTab.value !== 'failed') {
+        stopFailedPolling()
+        return
+      }
+      try {
+        const res = await tencentBatchApi.listFailedTasks(failedDate.value)
+        failedTasks.value = res.data?.tasks || []
+        failedHasActiveRun.value = Boolean(res.data?.has_active_local_run)
+        if (!failedHasActiveRun.value) {
+          stopFailedPolling()
+          loadAutopilotStatus(false).catch(() => {})
+        }
+      } catch {
+        stopFailedPolling()
+      }
+    }, 3000)
+  }
+}
+
+async function handleRetrySingleFailed(task) {
+  if (!task?.run_id || !task?.id || retryingFailedTaskId.value || retryingAllFailed.value) return
+  retryingFailedTaskId.value = task.id
+  try {
+    const res = await tencentBatchApi.retryTask(task.run_id, task.id)
+    ElMessage.success(res.msg || '已重新入队该任务')
+    await Promise.all([
+      loadFailedTasks(true),
+      loadAutopilotStatus(false).catch(() => {})
+    ])
+  } catch {
+    // 错误提示已由请求拦截器统一处理
+  } finally {
+    retryingFailedTaskId.value = ''
+  }
+}
+
+async function handleRetryAllFailed() {
+  if (!failedTasks.value.length || retryingAllFailed.value || failedHasActiveRun.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确认一键重试 ${failedDate.value} 的全部 ${failedTasks.value.length} 条失败任务？系统将按原批次依次串行执行。`,
+      '确认一键重试',
+      { type: 'warning', confirmButtonText: '确认重试', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  retryingAllFailed.value = true
+  try {
+    const res = await tencentBatchApi.retryFailedTasksByDate(failedDate.value)
+    ElMessage.success(res.msg || '已一键重新入队')
+    await Promise.all([
+      loadFailedTasks(true),
+      loadAutopilotStatus(false).catch(() => {})
+    ])
+  } catch {
+    // 错误提示已由请求拦截器统一处理
+  } finally {
+    retryingAllFailed.value = false
+  }
+}
+
 const runProgress = computed(() => {
   if (!currentRun.value || !currentRun.value.total_tasks) return 0
   const done = (currentRun.value.success_count || 0) + (currentRun.value.failed_count || 0) + (currentRun.value.skipped_count || 0)
@@ -2132,8 +2349,17 @@ onMounted(async () => {
   ])
 })
 
+watch(activeTab, (tab) => {
+  if (tab === 'failed') {
+    loadFailedTasks()
+  } else {
+    stopFailedPolling()
+  }
+})
+
 onUnmounted(() => {
   stopPolling()
+  stopFailedPolling()
   if (autopilotTimer) {
     clearInterval(autopilotTimer)
     autopilotTimer = null

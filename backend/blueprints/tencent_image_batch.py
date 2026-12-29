@@ -33,6 +33,10 @@ import db as _db
 from impl.registry import get_platform
 from services import publish_executor
 from services.article_cover import prepare_article_cover
+from services.platform_ai_rewrite import (
+    AIRewriteBlockedError,
+    review_and_rewrite_for_platform,
+)
 from services.tencent_sheet import (
     DEFAULT_XHS_BLOCK_KEYWORDS,
     PLATFORM_SHEET_COLUMNS,
@@ -1427,6 +1431,51 @@ def _execute_single_task(
     title = (task["title"] or "").strip()
     content = (task["content"] or "").strip()
     topics_raw = (task["topics_raw"] or "").strip()
+
+    # 平台级文案审查与 AI 改写（仅针对已启用的目标平台，改写结果仅用于当前平台本次发送，不影响其他平台与原文）
+    ai_rewrite_meta: dict[str, Any] = {}
+    try:
+        ai_res = review_and_rewrite_for_platform(
+            platform_key=pkey,
+            title=title,
+            content=content,
+            topics_raw=topics_raw,
+            run_id=str(task.get("run_id") or ""),
+            task_id=str(task.get("id") or ""),
+            row_code=str(task.get("row_code") or ""),
+            account_name=str(task.get("account_name") or ""),
+            source="batch_publish",
+            workspace_user=str(task.get("_run_workspace_user") or "").strip() or _db.get_workspace_user(),
+            allow_cache=True,
+        )
+        if ai_res.get("rewritten"):
+            ai_rewrite_meta = {
+                "aiRewritten": True,
+                "aiRewriteId": ai_res.get("history_id") or "",
+                "aiTriggers": ai_res.get("triggers") or [],
+                "aiModel": ai_res.get("model") or "",
+                "aiCacheHit": bool(ai_res.get("cache_hit")),
+                "originalTitle": title,
+            }
+            title = ai_res["title"]
+            content = ai_res["content"]
+            topics_raw = ai_res["topics_raw"]
+            logger.info(
+                "[tencent_batch] 平台 %s 触发 AI 改写 code=%s triggers=%s history_id=%s",
+                pkey,
+                task.get("row_code"),
+                ai_res.get("triggers"),
+                ai_res.get("history_id"),
+            )
+    except AIRewriteBlockedError as exc:
+        logger.warning(
+            "[tencent_batch] 平台 %s AI 审查改写拦截 code=%s: %s",
+            pkey,
+            task.get("row_code"),
+            exc,
+        )
+        return False, str(exc), "", ""
+
     tags = parse_topics(topics_raw)
 
     batch_id = str(uuid.uuid4())
@@ -1457,6 +1506,7 @@ def _execute_single_task(
         "tencentRowCode": task["row_code"],
         "tencentRunId": task["run_id"],
         "dry_run": dry_run,
+        **ai_rewrite_meta,
     }
 
     if work_type == "article":
@@ -4888,6 +4938,72 @@ def _active_workspace_filter(conn) -> str:
     return ""
 
 
+def _attach_run_owner_names(conn, runs_list: list[dict[str, Any]], ws_user: str = "") -> None:
+    """为批次列表补齐每个批次涉及的归属人员名称（去重保序，存量空 owner_name 兜底查绑定表）。"""
+    if not runs_list:
+        return
+    run_ids = [r["id"] for r in runs_list]
+    ph = ",".join("?" * len(run_ids))
+    order_col = "seq" if getattr(conn, "is_postgres", False) else "rowid"
+    if ws_user:
+        task_rows = conn.execute(
+            f"""
+            SELECT t.run_id, t.owner_name, t.account_id
+            FROM tencent_batch_tasks t
+            JOIN account_workspaces w ON w.account_id = t.account_id
+            WHERE w.username = ? AND t.run_id IN ({ph})
+            ORDER BY t.{order_col} ASC
+            """,
+            (ws_user, *run_ids),
+        ).fetchall()
+    else:
+        task_rows = conn.execute(
+            f"""
+            SELECT t.run_id, t.owner_name, t.account_id
+            FROM tencent_batch_tasks t
+            WHERE t.run_id IN ({ph})
+            ORDER BY t.{order_col} ASC
+            """,
+            tuple(run_ids),
+        ).fetchall()
+
+    acc_owner_map: dict[int, str] = {}
+    need_fallback = any(
+        not (tr["owner_name"] or "").strip() and tr["account_id"] is not None
+        for tr in task_rows
+    )
+    if (
+        need_fallback
+        and _db.table_exists(conn, "account_owner_bindings")
+        and _db.table_exists(conn, "account_owners")
+    ):
+        for br in conn.execute(
+            """
+            SELECT b.account_id, o.name AS owner_name
+            FROM account_owner_bindings b
+            JOIN account_owners o ON o.id = b.owner_id
+            """
+        ).fetchall():
+            oname = (br["owner_name"] or "").strip()
+            if oname:
+                acc_owner_map[int(br["account_id"])] = oname
+
+    owners_by_run: dict[str, list[str]] = {}
+    for tr in task_rows:
+        rid = tr["run_id"]
+        name = (tr["owner_name"] or "").strip()
+        if not name and tr["account_id"] is not None:
+            name = acc_owner_map.get(int(tr["account_id"]), "")
+        if not name:
+            continue
+        bucket = owners_by_run.setdefault(rid, [])
+        if name not in bucket:
+            bucket.append(name)
+
+    for item in runs_list:
+        item["owner_names"] = "、".join(owners_by_run.get(item["id"], []))
+
+
 @tencent_batch_bp.get("/runs")
 def list_runs():
     with _connect() as conn:
@@ -4935,12 +5051,15 @@ def list_runs():
                         item["success_count"] = int(a["success_count"] or 0)
                         item["failed_count"] = int(a["failed_count"] or 0)
                         item["skipped_count"] = int(a["skipped_count"] or 0)
+                _attach_run_owner_names(conn, result, ws_user=ws_user)
             return _ok(result)
 
         rows = conn.execute(
             "SELECT * FROM tencent_batch_runs ORDER BY created_at DESC LIMIT 30"
         ).fetchall()
-    return _ok([dict(r) for r in rows])
+        result = [dict(r) for r in rows]
+        _attach_run_owner_names(conn, result)
+    return _ok(result)
 
 
 @tencent_batch_bp.get("/runs/<run_id>")
@@ -5148,6 +5267,205 @@ def retry_single_task(run_id: str, task_id: str):
 
     _enqueue_run(run_id)
     return _ok({"run_id": run_id, "task_id": task_id, "retried": 1}, msg="已重新入队该任务")
+
+
+def _parse_single_day_param(raw_date: Any) -> str:
+    """解析单日筛选参数（YYYY-MM-DD），空值默认今天，非法格式抛 ValueError。"""
+    day = str(raw_date or "").strip()
+    if not day:
+        return datetime.now().strftime("%Y-%m-%d")
+    try:
+        parsed = datetime.strptime(day, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError("日期格式无效，请使用 YYYY-MM-DD 格式") from exc
+    return parsed.strftime("%Y-%m-%d")
+
+
+def _query_failed_tasks_by_date(conn, day: str, ws_user: str = "") -> list[dict[str, Any]]:
+    """查询指定单日（按失败时间/创建时间归属当天）的失败任务列表，兼容工作区隔离与人员名称兜底。"""
+    order_col = "seq" if getattr(conn, "is_postgres", False) else "rowid"
+    date_expr = "substr(COALESCE(NULLIF(t.finished_at, ''), NULLIF(t.created_at, ''), r.created_at), 1, 10)"
+    if ws_user:
+        rows = conn.execute(
+            f"""
+            SELECT t.*,
+                   r.status AS run_status,
+                   r.created_at AS run_created_at,
+                   r.sheet_title AS sheet_title,
+                   r.dry_run AS dry_run,
+                   r.strategy AS strategy,
+                   r.worker_id AS worker_id
+            FROM tencent_batch_tasks t
+            JOIN tencent_batch_runs r ON r.id = t.run_id
+            JOIN account_workspaces w ON w.account_id = t.account_id
+            WHERE t.status = 'failed'
+              AND w.username = ?
+              AND {date_expr} = ?
+            ORDER BY COALESCE(NULLIF(t.finished_at, ''), NULLIF(t.created_at, ''), r.created_at) DESC,
+                     t.{order_col} DESC
+            """,
+            (ws_user, day),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            SELECT t.*,
+                   r.status AS run_status,
+                   r.created_at AS run_created_at,
+                   r.sheet_title AS sheet_title,
+                   r.dry_run AS dry_run,
+                   r.strategy AS strategy,
+                   r.worker_id AS worker_id
+            FROM tencent_batch_tasks t
+            JOIN tencent_batch_runs r ON r.id = t.run_id
+            WHERE t.status = 'failed'
+              AND {date_expr} = ?
+            ORDER BY COALESCE(NULLIF(t.finished_at, ''), NULLIF(t.created_at, ''), r.created_at) DESC,
+                     t.{order_col} DESC
+            """,
+            (day,),
+        ).fetchall()
+
+    tasks = [dict(r) for r in rows]
+    acc_owner_map: dict[int, str] = {}
+    need_fallback = any(
+        not (t.get("owner_name") or "").strip() and t.get("account_id") is not None
+        for t in tasks
+    )
+    if (
+        need_fallback
+        and _db.table_exists(conn, "account_owner_bindings")
+        and _db.table_exists(conn, "account_owners")
+    ):
+        for br in conn.execute(
+            """
+            SELECT b.account_id, o.name AS owner_name
+            FROM account_owner_bindings b
+            JOIN account_owners o ON o.id = b.owner_id
+            """
+        ).fetchall():
+            oname = (br["owner_name"] or "").strip()
+            if oname:
+                acc_owner_map[int(br["account_id"])] = oname
+
+    for t in tasks:
+        t["platform_name"] = SUPPORTED_PLATFORMS.get(t["platform"], {}).get("name", t["platform"])
+        if not (t.get("owner_name") or "").strip() and t.get("account_id") is not None:
+            t["owner_name"] = acc_owner_map.get(int(t["account_id"]), "")
+        t["failed_at"] = t.get("finished_at") or t.get("created_at") or t.get("run_created_at") or ""
+    return tasks
+
+
+@tencent_batch_bp.get("/failed-tasks")
+def list_failed_tasks():
+    try:
+        day = _parse_single_day_param(request.args.get("date"))
+    except ValueError as exc:
+        return _err(str(exc), 400)
+
+    with _connect() as conn:
+        ws_user = _active_workspace_filter(conn)
+        tasks = _query_failed_tasks_by_date(conn, day, ws_user=ws_user)
+        has_active = bool(_find_active_local_run(conn))
+    return _ok(
+        {
+            "date": day,
+            "tasks": tasks,
+            "total": len(tasks),
+            "has_active_local_run": has_active,
+        }
+    )
+
+
+@tencent_batch_bp.post("/failed-tasks/retry")
+def retry_failed_tasks_by_date():
+    data = request.get_json(silent=True) or {}
+    try:
+        day = _parse_single_day_param(data.get("date"))
+    except ValueError as exc:
+        return _err(str(exc), 400)
+
+    enqueued_run_ids: list[str] = []
+    skipped_msgs: list[str] = []
+    total_retried = 0
+
+    with _state_lock:
+        with _connect() as conn:
+            running = _find_active_local_run(conn)
+            if running:
+                return _err("本机已有批量图文任务正在执行，请稍后再重试", 409)
+
+            ws_user = _active_workspace_filter(conn)
+            tasks = _query_failed_tasks_by_date(conn, day, ws_user=ws_user)
+            if not tasks:
+                return _err(f"{day} 没有可重试的失败任务", 400)
+
+            # 按原批次时间正序分组，保证同日多批次串行入队
+            by_run: dict[str, list[dict[str, Any]]] = {}
+            for t in reversed(tasks):
+                by_run.setdefault(t["run_id"], []).append(t)
+
+            for rid, run_tasks in by_run.items():
+                run_row = conn.execute(
+                    "SELECT * FROM tencent_batch_runs WHERE id = ?", (rid,)
+                ).fetchone()
+                if not run_row:
+                    continue
+                run_dict = dict(run_row)
+                if run_dict.get("status") in ("queued", "running"):
+                    skipped_msgs.append(f"批次 {rid[:8]} 正在执行中")
+                    continue
+
+                claim_ok, claim_err = _reclaim_rows_for_retry(conn, run_dict, run_tasks)
+                if not claim_ok:
+                    skipped_msgs.append(claim_err)
+                    continue
+
+                target_ids = [t["id"] for t in run_tasks]
+                placeholders = ",".join("?" for _ in target_ids)
+                changed = conn.execute(
+                    f"""
+                    UPDATE tencent_batch_tasks
+                    SET status = 'pending', error_message = '', started_at = '', finished_at = ''
+                    WHERE run_id = ? AND id IN ({placeholders}) AND status = 'failed'
+                    """,
+                    [rid, *target_ids],
+                ).rowcount
+                if changed <= 0:
+                    continue
+
+                conn.execute(
+                    "UPDATE tencent_batch_runs SET status = 'queued', message = '按日期一键重试已入队', finished_at = '' WHERE id = ?",
+                    (rid,),
+                )
+                _sync_autopilot_slot_for_run(conn, rid, "running", "已按日期一键重试")
+                _refresh_run_counters(conn, rid)
+                total_retried += changed
+                enqueued_run_ids.append(rid)
+
+            if not enqueued_run_ids:
+                conn.rollback()
+                err_detail = "；".join(skipped_msgs) if skipped_msgs else f"{day} 没有可重试的失败任务"
+                return _err(err_detail, 409 if skipped_msgs else 400)
+
+            conn.commit()
+
+    for rid in enqueued_run_ids:
+        _enqueue_run(rid)
+
+    msg = f"已一键重新入队 {day} 的 {total_retried} 条失败任务（共 {len(enqueued_run_ids)} 个批次）"
+    if skipped_msgs:
+        msg += f"；已跳过 {len(skipped_msgs)} 个冲突批次"
+    return _ok(
+        {
+            "date": day,
+            "retried": total_retried,
+            "runs": len(enqueued_run_ids),
+            "run_ids": enqueued_run_ids,
+            "skipped": skipped_msgs,
+        },
+        msg=msg,
+    )
 
 
 # ---------------------------------------------------------------------------
