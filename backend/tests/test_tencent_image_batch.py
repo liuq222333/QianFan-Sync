@@ -4037,6 +4037,206 @@ def test_zhihu_bind_modal_guard_waits_and_protects_escape(monkeypatch):
     assert tp.detect_calls == 4
 
 
+def test_zhihu_batch_image_upload_clears_once_resets_input_and_retries(monkeypatch):
+    """知乎正文多图上传：连续传完所有图后仅末尾清空 1 次；同图复传可识别；失败重试会重置 input.value 并保留诊断信息。"""
+    import asyncio
+    from impl.zhihu.platform import ZhihuPlatform
+
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    # 1) 3 张图（含 2 张不同路径但图床同 URL + 1 张重复路径）：不中途清空，仅最后清空 1 次
+    clear_calls = []
+
+    async def _fake_clear(page, max_rounds=5):
+        clear_calls.append(len(page.editor_imgs))
+        page.editor_imgs.clear()
+        return True
+
+    monkeypatch.setattr(ZhihuPlatform, "_clear_zhihu_editor", staticmethod(_fake_clear))
+
+    class _BatchUploadPage:
+        def __init__(self):
+            self.editor_imgs = []
+            self.input_resets = 0
+            self.upload_calls = []
+            self.editor_focused = 0
+
+        def is_closed(self):
+            return False
+
+        def locator(self, sel):
+            page = self
+
+            class _Loc:
+                @property
+                def first(self):
+                    return self
+
+                async def count(self):
+                    return 1
+
+                async def click(self, **_kwargs):
+                    page.editor_focused += 1
+
+                async def evaluate(self, script):
+                    if "el.value = ''" in script:
+                        page.input_resets += 1
+
+                async def set_input_files(self, path):
+                    page.upload_calls.append(str(path))
+                    if str(path).endswith("1.jpg") or str(path).endswith("2.jpg"):
+                        # 模拟同图不同文件名拿到相同知乎图床 URL
+                        page.editor_imgs.append("https://picx.zhimg.com/v2-same.jpg")
+                    else:
+                        page.editor_imgs.append("https://picx.zhimg.com/v2-third.jpg")
+
+            return _Loc()
+
+        async def evaluate(self, script, *_args):
+            if "设置手机号" in script:
+                return ""
+            if "ed.focus()" in script:
+                self.editor_focused += 1
+                return True
+            if "querySelectorAll" in script and ".public-DraftEditor-content img" in script:
+                return list(self.editor_imgs)
+            return ""
+
+    bp = _BatchUploadPage()
+    platform = ZhihuPlatform()
+    urls = asyncio.run(
+        platform._upload_article_images_to_zhihu(
+            bp,
+            ["/tmp/1.jpg", "/tmp/2.jpg", "/tmp/3.jpg", "/tmp/1.jpg"],
+            per_attempt_timeout=15,
+            max_attempts=2,
+        )
+    )
+    assert urls == [
+        "https://picx.zhimg.com/v2-same.jpg",
+        "https://picx.zhimg.com/v2-same.jpg",
+        "https://picx.zhimg.com/v2-third.jpg",
+        "https://picx.zhimg.com/v2-same.jpg",
+    ]
+    # 4 个槽位里有 1 个重复路径复用缓存 -> 只真正上传 3 次、重置 input.value 3 次
+    assert len(bp.upload_calls) == 3
+    assert bp.input_resets == 3
+    assert bp.editor_focused >= 1
+    # 仅在全部传完后统一清空 1 次（清空时编辑器里保留了 3 张图）
+    assert clear_calls == [3]
+
+    # 2) 第 1 次上传卡在 blob: 超时 -> 第 2 次重试清空残留 + 重置 input.value 后成功
+    clear_calls.clear()
+    now = [0.0]
+
+    class _FakeLoop:
+        def time(self):
+            now[0] += 10.0
+            return now[0]
+
+    monkeypatch.setattr(asyncio, "get_event_loop", lambda: _FakeLoop())
+
+    class _RetrySuccessPage(_BatchUploadPage):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        def locator(self, sel):
+            page = self
+
+            class _Loc:
+                @property
+                def first(self):
+                    return self
+
+                async def count(self):
+                    return 1
+
+                async def click(self, **_kwargs):
+                    page.editor_focused += 1
+
+                async def evaluate(self, script):
+                    if "el.value = ''" in script:
+                        page.input_resets += 1
+
+                async def set_input_files(self, path):
+                    page.attempts += 1
+                    page.upload_calls.append(str(path))
+                    if page.attempts == 1:
+                        # 首次卡在 blob:
+                        page.editor_imgs.append("blob:https://zhuanlan.zhihu.com/stuck")
+                    else:
+                        page.editor_imgs.append("https://picx.zhimg.com/v2-recovered.jpg")
+
+            return _Loc()
+
+    rsp = _RetrySuccessPage()
+    urls2 = asyncio.run(
+        platform._upload_article_images_to_zhihu(
+            rsp, ["/tmp/retry.jpg"], per_attempt_timeout=15, max_attempts=3
+        )
+    )
+    assert urls2 == ["https://picx.zhimg.com/v2-recovered.jpg"]
+    assert rsp.attempts == 2
+    assert rsp.input_resets == 2
+    # 第 1 次重试前清 1 次卡死 blob + 全部完成后清 1 次
+    assert len(clear_calls) == 2
+
+    # 3) 全部重试均卡在 blob: -> 截图并抛出含编辑器图片状态与页面提示的诊断异常
+    now[0] = 0.0
+
+    class _AlwaysStuckPage(_BatchUploadPage):
+        def __init__(self):
+            super().__init__()
+            self.screenshot_called = False
+
+        async def screenshot(self, **_kwargs):
+            self.screenshot_called = True
+
+        def locator(self, sel):
+            page = self
+
+            class _Loc:
+                @property
+                def first(self):
+                    return self
+
+                async def count(self):
+                    return 1
+
+                async def click(self, **_kwargs):
+                    return None
+
+                async def evaluate(self, script):
+                    if "el.value = ''" in script:
+                        page.input_resets += 1
+
+                async def set_input_files(self, path):
+                    page.upload_calls.append(str(path))
+                    page.editor_imgs = ["blob:https://zhuanlan.zhihu.com/always-stuck"]
+
+            return _Loc()
+
+        async def evaluate(self, script, *_args):
+            if "Notification-textSection" in script:
+                return "图片上传失败，请稍后重试"
+            return await super().evaluate(script, *_args)
+
+    asp = _AlwaysStuckPage()
+    with pytest.raises(RuntimeError, match=r"图片上传超时\(stuck\.jpg.*blob=1.*图片上传失败"):
+        asyncio.run(
+            platform._upload_article_images_to_zhihu(
+                asp, ["/tmp/stuck.jpg"], per_attempt_timeout=15, max_attempts=2
+            )
+        )
+    assert asp.screenshot_called is True
+    assert len(asp.upload_calls) == 2
+
+
+
 
 
 

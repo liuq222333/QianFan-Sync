@@ -17,6 +17,7 @@ import os
 import tempfile
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from queue import Queue
 from urllib.parse import unquote, urlparse
@@ -1871,8 +1872,48 @@ class ZhihuPlatform(BasePlatform):
         raise RuntimeError(f"[文章][知乎] 无法解析正文图片 src: {src}")
 
     @staticmethod
+    async def _focus_zhihu_editor(page, click_editor: bool = False) -> None:
+        """把焦点与光标移到知乎 Draft.js 正文编辑器末尾（避免焦点滞留在标题框导致传图无响应）。"""
+        try:
+            if click_editor:
+                ed_loc = page.locator(".public-DraftEditor-content").first
+                if await ed_loc.count() > 0:
+                    await ed_loc.click(timeout=3000)
+                    await asyncio.sleep(0.2)
+        except Exception:
+            pass
+        try:
+            await page.evaluate(
+                """() => {
+                  const ed = document.querySelector('.public-DraftEditor-content');
+                  if (!ed) return false;
+                  ed.focus();
+                  const sel = window.getSelection();
+                  if (sel) {
+                    const range = document.createRange();
+                    range.selectNodeContents(ed);
+                    range.collapse(false);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                  }
+                  return true;
+                }"""
+            )
+        except Exception:
+            pass
+
+    @staticmethod
     async def _clear_zhihu_editor(page, max_rounds: int = 5) -> bool:
-        """可靠清空知乎 Draft.js 正文编辑器（含图片 atomic block），校验 img 归零。"""
+        """可靠清空知乎 Draft.js 正文编辑器（含多张图片 atomic block），校验 img 归零。"""
+        try:
+            init_imgs = await page.evaluate(
+                """() => document.querySelectorAll('.public-DraftEditor-content img').length"""
+            )
+            if isinstance(init_imgs, int) and init_imgs > 0:
+                max_rounds = max(max_rounds, init_imgs + 3)
+        except Exception:
+            pass
+
         for round_idx in range(max_rounds):
             # 若此时突然弹出绑定手机号/安全验证弹窗，立即暂停等待，绝不点击遮罩把弹窗点关
             await ZhihuPlatform._wait_for_bind_or_verify_modal_if_present(
@@ -1965,77 +2006,165 @@ class ZhihuPlatform(BasePlatform):
             return False
         return True
 
-    async def _upload_article_images_to_zhihu(self, page, local_paths):
-        """逐张通过编辑器图片通道上传本地图片,收集知乎图床 URL。
+    async def _upload_article_images_to_zhihu(
+        self,
+        page,
+        local_paths,
+        *,
+        per_attempt_timeout: int = 45,
+        max_attempts: int = 3,
+    ):
+        """通过编辑器图片通道连续上传本地图片,收集全部知乎图床 URL 后仅在末尾统一清空一次编辑器。
 
-        每张: set_input_files → 轮询编辑器出现新增 http src 的 img
-        (blob: 是上传中,http 才是完成)→ 记录 URL → 可靠清空编辑器并校验
-        img 归零(避免后续粘贴 HTML 时产生重复图片)。
-        任一张超时/失败 → 抛异常终止。
+        相比旧版「每传 1 张立刻清空编辑器」的做法:
+        - 上传前先把焦点移入正文编辑器（避免焦点仍停在标题框导致 set_input_files 不触发）
+        - 每次上传前先清空 <input type="file"> 的 value，确保重试或连续上传一定触发 change 事件
+        - 连续传完所有不重复图片后，只在最后统一调用一次 _clear_zhihu_editor(page)，大幅减少删图扰动与耗时
+        - 每轮等待 45s（最多 3 次），重试前自动聚焦正文、清理卡住的 blob 占位并全轮次接入手机绑定弹窗守卫
+        - 若最终仍超时，采集编辑器当前 img 与页面 Toast 提示并保存截图，便于定位
         """
-        img_input = page.locator(_ARTICLE_IMG_INPUT).first
         urls = []
+        uploaded_cache: dict[str, str] = {}
         loop = asyncio.get_event_loop()
+        total = len(local_paths)
+        any_uploaded = False
+
+        # 先把焦点从标题框移入正文编辑器
+        await self._wait_for_bind_or_verify_modal_if_present(
+            page, stage="上传图片准备"
+        )
+        await self._focus_zhihu_editor(page, click_editor=True)
+        await asyncio.sleep(0.3)
+
         for i, path in enumerate(local_paths):
-            await self._wait_for_bind_or_verify_modal_if_present(
-                page, stage=f"上传图片{i + 1}"
-            )
-            before = await page.evaluate(
-                """() => [...document.querySelectorAll(
-                    '.public-DraftEditor-content img')].map((im) => im.src)"""
-            )
-            await img_input.set_input_files(path)
+            path_key = str(path)
+            if path_key in uploaded_cache:
+                urls.append(uploaded_cache[path_key])
+                logger.info(
+                    "[文章][知乎] 图片 %d/%d 复用已上传图床 URL: %s",
+                    i + 1, total, uploaded_cache[path_key][:80],
+                )
+                continue
+
             new_src = ""
-            deadline = loop.time() + 90
-            while loop.time() < deadline:
-                if await self._wait_for_bind_or_verify_modal_if_present(
-                    page, stage=f"上传图片{i + 1}中"
-                ):
-                    deadline = loop.time() + 90
-                srcs = await page.evaluate(
-                    """() => [...document.querySelectorAll(
-                        '.public-DraftEditor-content img')].map((im) => im.src)"""
+            last_diag_srcs: list[str] = []
+            for attempt in range(max(1, int(max_attempts))):
+                await self._wait_for_bind_or_verify_modal_if_present(
+                    page, stage=f"上传图片{i + 1}"
                 )
-                added = [
-                    s for s in srcs
-                    if s.startswith("http") and s not in before
-                ]
-                if added:
-                    new_src = added[-1]
-                    break
-                await asyncio.sleep(1.5)
-            if not new_src:
-                # 冷启动偶发超时(OSS 签名/首传慢),自动重试一次
-                logger.warning(
-                    "[文章][知乎] 图片上传超时,重试一次: %s",
-                    Path(path).name,
-                )
-                await img_input.set_input_files(path)
-                deadline2 = loop.time() + 90
-                while loop.time() < deadline2:
-                    srcs2 = await page.evaluate(
-                        """() => [...document.querySelectorAll(
-                            '.public-DraftEditor-content img')].map((im) => im.src)"""
+                if attempt > 0:
+                    logger.warning(
+                        "[文章][知乎] 图片 %d/%d 第 %d 次上传超时/失败，重置上传通道后重试(%d/%d): %s",
+                        i + 1, total, attempt, attempt + 1, max_attempts, Path(path).name,
                     )
-                    added2 = [
-                        s for s in srcs2
-                        if s.startswith("http") and s not in before
+                    # 已收集的前序图床 URL 已保存在 urls 中，重试前清空可能残留的卡死 blob 占位
+                    await self._clear_zhihu_editor(page)
+                    await self._focus_zhihu_editor(page, click_editor=True)
+                    await asyncio.sleep(0.5)
+                else:
+                    await self._focus_zhihu_editor(page, click_editor=False)
+
+                img_input = page.locator(_ARTICLE_IMG_INPUT).first
+                # 重置 input.value，防止浏览器对相同路径再次赋值时不派发 change 事件
+                try:
+                    await img_input.evaluate("el => { el.value = ''; }")
+                except Exception:
+                    pass
+
+                before_raw = await page.evaluate(
+                    """() => [...document.querySelectorAll(
+                        '.public-DraftEditor-content img')].map((im) => im.src || '')"""
+                ) or []
+                before_http = [
+                    s for s in before_raw
+                    if isinstance(s, str) and s.startswith(("http://", "https://"))
+                ]
+                before_counter = Counter(before_http)
+
+                await img_input.set_input_files(path)
+
+                attempt_started = loop.time()
+                deadline = attempt_started + max(5, int(per_attempt_timeout))
+                while loop.time() < deadline:
+                    if hasattr(page, "is_closed") and page.is_closed():
+                        raise RuntimeError(
+                            f"[文章][知乎] 浏览器窗口已关闭，图片上传中断({Path(path).name})"
+                        )
+                    if await self._wait_for_bind_or_verify_modal_if_present(
+                        page, stage=f"上传图片{i + 1}中"
+                    ):
+                        deadline = loop.time() + max(5, int(per_attempt_timeout))
+                    srcs = await page.evaluate(
+                        """() => [...document.querySelectorAll(
+                            '.public-DraftEditor-content img')].map((im) => im.src || '')"""
+                    ) or []
+                    last_diag_srcs = [s for s in srcs if isinstance(s, str)]
+                    cur_http = [
+                        s for s in last_diag_srcs
+                        if s.startswith(("http://", "https://"))
                     ]
-                    if added2:
-                        new_src = added2[-1]
-                        break
+                    diff = Counter(cur_http) - before_counter
+                    if diff:
+                        # 取最新出现的增量图床 URL（兼容追加、替换与同图多引场景）
+                        for candidate in reversed(cur_http):
+                            if diff.get(candidate, 0) > 0:
+                                new_src = candidate
+                                break
+                        if new_src:
+                            break
+
+                    # 若已等待 >= 5s 且页面出现明确上传失败 Toast（且无 blob 正在上传），提前结束本轮触发重试
+                    if (loop.time() - attempt_started) >= 5:
+                        has_blob = any(s.startswith("blob:") for s in last_diag_srcs)
+                        if not has_blob:
+                            hints = await self._collect_zhihu_page_hints(page)
+                            if any(
+                                kw in hints
+                                for kw in ("上传失败", "图片导入失败", "图片上传失败", "网络异常", "操作过于频繁")
+                            ):
+                                logger.warning(
+                                    "[文章][知乎] 检测到页面上传失败提示，提前进入重试: %s",
+                                    hints,
+                                )
+                                break
+
                     await asyncio.sleep(1.5)
+
+                if new_src:
+                    break
+
             if not new_src:
+                hints = await self._collect_zhihu_page_hints(page)
+                blob_cnt = sum(1 for s in last_diag_srcs if s.startswith("blob:"))
+                http_cnt = sum(1 for s in last_diag_srcs if s.startswith(("http://", "https://")))
+                log_dir = Path(BASE_DIR / "logs")
+                try:
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    await page.screenshot(
+                        path=str(log_dir / "zhihu_article_publish_fail.png"),
+                        full_page=True,
+                    )
+                except Exception:
+                    pass
+                detail_parts = [f"编辑器图片状态: http={http_cnt}, blob={blob_cnt}"]
+                if hints:
+                    detail_parts.append(f"页面提示: {hints}")
                 raise RuntimeError(
-                    f"[文章][知乎] 图片上传超时({Path(path).name})"
+                    f"[文章][知乎] 图片上传超时({Path(path).name}，{'；'.join(detail_parts)})"
                 )
+
+            uploaded_cache[path_key] = new_src
             urls.append(new_src)
+            any_uploaded = True
             logger.info(
                 "[文章][知乎] 图片 %d/%d 已上传图床: %s",
-                i + 1, len(local_paths), new_src[:80],
+                i + 1, total, new_src[:80],
             )
-            # 可靠清空编辑器并确认 img 归零，避免残留导致正文重复出图
-            await self._clear_zhihu_editor(page)
+            await asyncio.sleep(0.4)
+
+        # 全部图片收集完成后，统一清空一次编辑器，避免后续粘贴 HTML 时产生重复图片
+        if any_uploaded:
+            await self._clear_zhihu_editor(page, max_rounds=max(6, total + 3))
         return urls
 
     @staticmethod
