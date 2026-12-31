@@ -59,6 +59,10 @@ def _download_to_temp(url: str, filename: str) -> str:
     return path
 
 
+class _ZhihuBindVerifyError(RuntimeError):
+    """知乎绑定手机号/安全验证弹窗等待超时或浏览器关闭异常（不可被可选步骤吞掉）。"""
+
+
 class ZhihuPlatform(BasePlatform):
     platform_id = 14
     platform_key = "zhihu"
@@ -1642,10 +1646,26 @@ class ZhihuPlatform(BasePlatform):
                 except Exception:
                     pass
 
+                # 刚进入发布页就可能弹出「设置手机号/绑定手机号/安全验证」弹窗：
+                # 必须第一时间暂停等待 60s，绝不继续点击编辑区遮罩把弹窗点关
+                if await self._wait_for_bind_or_verify_modal_if_present(
+                    page, stage="进入发布页"
+                ):
+                    try:
+                        await context.storage_state(path=cookie_path)
+                    except Exception:
+                        pass
+
                 # 1. 标题
+                await self._wait_for_bind_or_verify_modal_if_present(
+                    page, stage="填写标题前"
+                )
                 logger.info("[文章][知乎] 填写标题(%d 字)", len(title))
                 title_box = page.locator("textarea.Input").first
                 await title_box.wait_for(state="visible", timeout=20000)
+                await self._wait_for_bind_or_verify_modal_if_present(
+                    page, stage="填写标题"
+                )
                 await title_box.fill(title[: _ARTICLE_TITLE_MAX])
                 await asyncio.sleep(0.5)
 
@@ -1653,6 +1673,9 @@ class ZhihuPlatform(BasePlatform):
                 clean_html = sanitize_article_html(html)
                 srcs = extract_img_srcs(clean_html)
                 if srcs:
+                    await self._wait_for_bind_or_verify_modal_if_present(
+                        page, stage="上传正文图片前"
+                    )
                     logger.info(
                         "[文章][知乎] 正文含 %d 张图片,开始上传图床...", len(srcs)
                     )
@@ -1670,23 +1693,36 @@ class ZhihuPlatform(BasePlatform):
                     logger.info("[文章][知乎] 正文无图片,跳过上传")
 
                 # 3. 粘贴正文
+                await self._wait_for_bind_or_verify_modal_if_present(
+                    page, stage="粘贴正文前"
+                )
                 logger.info("[文章][知乎] 粘贴正文 HTML(%d 字符)...", len(clean_html))
                 await self._paste_zhihu_html(page, clean_html)
 
                 # 4. 封面(可选,失败不阻塞)
                 if cover_path and Path(str(cover_path)).exists():
+                    await self._wait_for_bind_or_verify_modal_if_present(
+                        page, stage="设置封面"
+                    )
                     try:
                         logger.info("[文章][知乎] 设置封面: %s", cover_path)
                         await self._set_zhihu_cover(page, str(cover_path))
+                    except _ZhihuBindVerifyError:
+                        raise
                     except Exception as e:
                         logger.warning("[文章][知乎] 封面设置失败(跳过): %s", e)
 
                 # 4.1 创作声明(默认无声明不设置;失败不阻塞)
                 if creation_statement and creation_statement != "无声明":
+                    await self._wait_for_bind_or_verify_modal_if_present(
+                        page, stage="创作声明"
+                    )
                     try:
                         await self._set_zhihu_declaration(
                             page, creation_statement
                         )
+                    except _ZhihuBindVerifyError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             "[文章][知乎] 创作声明设置失败(跳过): %s", e
@@ -1699,8 +1735,13 @@ class ZhihuPlatform(BasePlatform):
                     if isinstance(t, str) and t.strip()
                 ][:_ARTICLE_TOPIC_MAX]
                 if clean_topics:
+                    await self._wait_for_bind_or_verify_modal_if_present(
+                        page, stage="设置话题"
+                    )
                     try:
                         await self._set_zhihu_topics(page, clean_topics)
+                    except _ZhihuBindVerifyError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             "[文章][知乎] 文章话题设置失败(跳过): %s", e
@@ -1708,10 +1749,15 @@ class ZhihuPlatform(BasePlatform):
 
                 # 4.3 投稿至问题(弹窗搜索选第一条;失败不阻塞)
                 if target_question and target_question.strip():
+                    await self._wait_for_bind_or_verify_modal_if_present(
+                        page, stage="投稿至问题"
+                    )
                     try:
                         await self._set_zhihu_target_question(
                             page, target_question.strip()
                         )
+                    except _ZhihuBindVerifyError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             "[文章][知乎] 投稿至问题设置失败(跳过): %s", e
@@ -1719,6 +1765,9 @@ class ZhihuPlatform(BasePlatform):
 
                 # 4.4 内容来源(弹窗: 来源下拉 + 自行拍摄子表单;失败不阻塞)
                 if content_source or source_self_shot:
+                    await self._wait_for_bind_or_verify_modal_if_present(
+                        page, stage="内容来源"
+                    )
                     try:
                         await self._set_zhihu_content_source(
                             page, content_source, bool(source_self_shot),
@@ -1726,6 +1775,8 @@ class ZhihuPlatform(BasePlatform):
                             shot_province=str(shot_province or ""),
                             shot_city=str(shot_city or ""),
                         )
+                    except _ZhihuBindVerifyError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             "[文章][知乎] 内容来源设置失败(跳过): %s", e
@@ -1734,15 +1785,23 @@ class ZhihuPlatform(BasePlatform):
                 # 4.6 定时发布(可选,仅直接发表模式;知乎约束未来 30 分钟~48 小时)
                 scheduled = False
                 if not is_draft and schedule_time_str:
+                    await self._wait_for_bind_or_verify_modal_if_present(
+                        page, stage="定时发布"
+                    )
                     try:
                         await self._set_zhihu_schedule(page, schedule_time_str)
                         scheduled = True
+                    except _ZhihuBindVerifyError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             "[文章][知乎] 定时设置失败(将立即发表): %s", e
                         )
 
                 # 5. 发布 / 停草稿
+                await self._wait_for_bind_or_verify_modal_if_present(
+                    page, stage="提交发布前"
+                )
                 if is_draft:
                     # Draft.js 编辑器自动保存草稿(「刚刚 · 草稿」),不点发布
                     logger.info(
@@ -1815,6 +1874,10 @@ class ZhihuPlatform(BasePlatform):
     async def _clear_zhihu_editor(page, max_rounds: int = 5) -> bool:
         """可靠清空知乎 Draft.js 正文编辑器（含图片 atomic block），校验 img 归零。"""
         for round_idx in range(max_rounds):
+            # 若此时突然弹出绑定手机号/安全验证弹窗，立即暂停等待，绝不点击遮罩把弹窗点关
+            await ZhihuPlatform._wait_for_bind_or_verify_modal_if_present(
+                page, stage="清空编辑器"
+            )
             state = await page.evaluate(
                 """() => {
                   const ed = document.querySelector('.public-DraftEditor-content');
@@ -1914,6 +1977,9 @@ class ZhihuPlatform(BasePlatform):
         urls = []
         loop = asyncio.get_event_loop()
         for i, path in enumerate(local_paths):
+            await self._wait_for_bind_or_verify_modal_if_present(
+                page, stage=f"上传图片{i + 1}"
+            )
             before = await page.evaluate(
                 """() => [...document.querySelectorAll(
                     '.public-DraftEditor-content img')].map((im) => im.src)"""
@@ -1922,6 +1988,10 @@ class ZhihuPlatform(BasePlatform):
             new_src = ""
             deadline = loop.time() + 90
             while loop.time() < deadline:
+                if await self._wait_for_bind_or_verify_modal_if_present(
+                    page, stage=f"上传图片{i + 1}中"
+                ):
+                    deadline = loop.time() + 90
                 srcs = await page.evaluate(
                     """() => [...document.querySelectorAll(
                         '.public-DraftEditor-content img')].map((im) => im.src)"""
@@ -2090,7 +2160,12 @@ class ZhihuPlatform(BasePlatform):
             if not open_:
                 return
             await asyncio.sleep(0.8)
-        # 超时兜底 Escape
+        # 超时兜底 Escape（若当前弹出的是绑定手机号/安全验证弹窗，绝不能按 Escape 关掉它）
+        if await ZhihuPlatform._detect_zhihu_bind_or_verify_modal(page):
+            await ZhihuPlatform._wait_for_bind_or_verify_modal_if_present(
+                page, stage="等待弹窗关闭"
+            )
+            return
         try:
             await page.keyboard.press("Escape")
             await asyncio.sleep(1)
@@ -2150,6 +2225,9 @@ class ZhihuPlatform(BasePlatform):
 
         added_count = 0
         for topic in topics:
+            await ZhihuPlatform._wait_for_bind_or_verify_modal_if_present(
+                page, stage=f"设置话题({topic})"
+            )
             tinput = page.locator('input[aria-label="搜索话题"]').first
             if not await tinput.is_visible():
                 add_btn = page.locator(
@@ -2171,6 +2249,9 @@ class ZhihuPlatform(BasePlatform):
                 await add_btn.scroll_into_view_if_needed(timeout=10000)
                 await add_btn.click(timeout=8000)
                 await asyncio.sleep(1.5)
+                await ZhihuPlatform._wait_for_bind_or_verify_modal_if_present(
+                    page, stage=f"打开话题输入({topic})"
+                )
                 tinput = page.locator('input[aria-label="搜索话题"]').first
             await tinput.wait_for(state="visible", timeout=10000)
             await tinput.click()
@@ -2240,12 +2321,17 @@ class ZhihuPlatform(BasePlatform):
             if not ok:
                 raise RuntimeError(f"话题 chip 未出现: {topic}")
             added_count += 1
-            # 关掉可能仍开的联想浮层
-            try:
-                await page.keyboard.press("Escape")
-                await asyncio.sleep(0.8)
-            except Exception:
-                pass
+            # 关掉可能仍开的联想浮层（按 Escape 前先检查是否弹出绑定手机号/验证弹窗，绝不误关！）
+            if await ZhihuPlatform._detect_zhihu_bind_or_verify_modal(page):
+                await ZhihuPlatform._wait_for_bind_or_verify_modal_if_present(
+                    page, stage="话题后弹窗"
+                )
+            else:
+                try:
+                    await page.keyboard.press("Escape")
+                    await asyncio.sleep(0.8)
+                except Exception:
+                    pass
         logger.info("[文章][知乎] 文章话题已设置(%d/%d 个)", added_count, len(topics))
 
     @staticmethod
@@ -2949,6 +3035,65 @@ class ZhihuPlatform(BasePlatform):
             return str(hit or "").strip()
         except Exception:
             return ""
+
+    @classmethod
+    async def _wait_for_bind_or_verify_modal_if_present(
+        cls,
+        page,
+        stage: str = "",
+        verify_wait_seconds: int = 60,
+    ) -> bool:
+        """全流程弹窗护卫：在任意编辑阶段检测到「设置手机号 / 绑定手机号 / 安全验证」弹窗时，
+        立刻暂停所有点击与按键（绝不点遮罩、绝不按 Escape 关掉弹窗），等待 verify_wait_seconds 秒
+        供人工完成绑定或验证；完成后继续流程，超时仍未关闭则截图并报错。
+
+        返回: True 表示本次命中并等待弹窗完成关闭；False 表示当前无此类弹窗。
+        """
+        hit = await cls._detect_zhihu_bind_or_verify_modal(page)
+        if not hit:
+            return False
+
+        stage_label = f"[{stage}]" if stage else ""
+        logger.warning(
+            "[文章][知乎]%s 检测到「%s」弹窗，暂停所有操作并等待 %ds 供人工绑定手机号或完成验证...",
+            stage_label,
+            hit,
+            verify_wait_seconds,
+        )
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + max(1, int(verify_wait_seconds))
+
+        while True:
+            if hasattr(page, "is_closed") and page.is_closed():
+                raise _ZhihuBindVerifyError(
+                    f"[文章][知乎]{stage_label} 浏览器窗口已关闭，未完成「{hit}」"
+                )
+            still = await cls._detect_zhihu_bind_or_verify_modal(page)
+            if not still:
+                logger.info(
+                    "[文章][知乎]%s 「%s」弹窗已关闭，继续执行发布流程",
+                    stage_label,
+                    hit,
+                )
+                await asyncio.sleep(1.5)
+                return True
+            if loop.time() >= deadline:
+                log_dir = Path(BASE_DIR / "logs")
+                try:
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    await page.screenshot(
+                        path=str(log_dir / "zhihu_article_publish_fail.png"),
+                        full_page=True,
+                    )
+                except Exception:
+                    pass
+                msg = (
+                    f"[文章][知乎]{stage_label} 触发「{still}」弹窗，等待 {verify_wait_seconds}s 后仍未完成绑定/验证，"
+                    "发布失败（现场截图见 data/logs/zhihu_article_publish_fail.png）"
+                )
+                logger.error(msg)
+                raise _ZhihuBindVerifyError(msg)
+            await asyncio.sleep(1)
 
     @staticmethod
     async def _collect_zhihu_page_hints(page) -> str:

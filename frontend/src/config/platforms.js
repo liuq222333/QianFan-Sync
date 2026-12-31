@@ -25,6 +25,7 @@ import logoWeixinGzh from '@/assets/logos/weixin_gzh.png'
 import logoTaobaoGuanghe from '@/assets/logos/taobao_guanghe.png'
 import logoJingmai from '@/assets/logos/jingmai.png'
 import logoDayu from '@/assets/logos/dayu.png'
+import logoSohu from '@/assets/logos/sohu.png'
 
 import { WEIBO_CATEGORIES } from './weibo-categories'
 import { CHANNELS_MARK_TAGS, CHANNELS_SHOOT_REGIONS } from './channels-mark-tags'
@@ -889,6 +890,20 @@ export const PLATFORMS = {
       { key: 'videoFormat', label: '视频格式', type: 'radio', options: [{ label: '横版', value: 'landscape' }, { label: '竖版', value: 'portrait' }] },
     ],
     defaultSettings: { title: '', description: '', creationDeclaration: '', dayuRepostUrl: '', category: '', scheduleTime: '', tags: [] },
+  },
+  SOHU: {
+    id: 22,
+    key: 'sohu',
+    name: '搜狐号',
+    shortName: '搜狐',
+    letter: '狐',
+    logo: logoSohu,
+    color: '#FFBF00',
+    bgColor: 'rgba(255, 191, 0, 0.15)',
+    cssClass: 'sohu',
+    creatorUrl: 'https://mp.sohu.com/',
+    settingsFields: [],
+    defaultSettings: { title: '', description: '', tags: [] },
   },
   // 注: jd (id=20) 已合并到 jingmai (id=19) — 同一个产品 dr.jd.com/jm/
 }

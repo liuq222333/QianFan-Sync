@@ -207,6 +207,22 @@
                 @config-changed="onChannelConfigChanged"
                 @publish-result="onPublishResult"
               />
+              <BilibiliArticlePanel
+                ref="bilibiliPanelRef"
+                :account-id="selectedPlatform === 'bilibili' ? selectedAccountId : null"
+                :disabled="publishing"
+                v-show="selectedPlatform === 'bilibili'"
+                @config-changed="onChannelConfigChanged"
+                @publish-result="onPublishResult"
+              />
+              <SohuArticlePanel
+                ref="sohuPanelRef"
+                :account-id="selectedPlatform === 'sohu' ? selectedAccountId : null"
+                :disabled="publishing"
+                v-show="selectedPlatform === 'sohu'"
+                @config-changed="onChannelConfigChanged"
+                @publish-result="onPublishResult"
+              />
             </div>
 
             <!-- No account selected hint -->
@@ -322,6 +338,8 @@ import CsdnArticlePanel from '@/components/csdn/ArticlePublishPanel.vue'
 import WeiboArticlePanel from '@/components/weibo/ArticlePublishPanel.vue'
 import DayuArticlePanel from '@/components/dayu/ArticlePublishPanel.vue'
 import ToutiaoArticlePanel from '@/components/toutiao/ArticlePublishPanel.vue'
+import BilibiliArticlePanel from '@/components/bilibili/ArticlePublishPanel.vue'
+import SohuArticlePanel from '@/components/sohu/ArticlePublishPanel.vue'
 import GuideTour from '@/components/GuideTour.vue'
 import { articleGuideSteps, GUIDE_KEYS, isGuideDone, markGuideDone } from '@/config/guides'
 import { useAutoSave } from '@/composables/useAutoSave'
@@ -332,7 +350,7 @@ const appStore = useAppStore()
 appStore.loadAccountCheckMode()
 const route = useRoute()
 
-const ARTICLE_PLATFORM_KEYS = ['weixin_gzh', 'zhihu', 'baijiahao', 'csdn', 'weibo', 'dayu', 'toutiao']
+const ARTICLE_PLATFORM_KEYS = ['weixin_gzh', 'zhihu', 'baijiahao', 'csdn', 'weibo', 'dayu', 'toutiao', 'bilibili', 'sohu']
 const ARTICLE_PLATFORMS = platformList.filter(p => ARTICLE_PLATFORM_KEYS.includes(p.key))
 
 // ========== Left Sidebar State ==========
@@ -375,6 +393,8 @@ const ARTICLE_COVER_RECOMMEND = {
   weibo: '16:9（1000×563）',
   dayu: '16:9（1280×720）',
   toutiao: '16:9（1200×675）',
+  bilibili: '默认关闭自定义封面（自动截取正文开头）',
+  sohu: '不填则自动从正文摘取图片作为封面（>450×300）',
 }
 const currentCoverRecommend = computed(() => {
   const key = selectedPlatform.value
@@ -512,6 +532,8 @@ const csdnPanelRef = ref(null)
 const weiboPanelRef = ref(null)
 const dayuPanelRef = ref(null)
 const toutiaoPanelRef = ref(null)
+const bilibiliPanelRef = ref(null)
+const sohuPanelRef = ref(null)
 
 function getPanel(key) {
   const map = {
@@ -522,6 +544,8 @@ function getPanel(key) {
     weibo: weiboPanelRef,
     dayu: dayuPanelRef,
     toutiao: toutiaoPanelRef,
+    bilibili: bilibiliPanelRef,
+    sohu: sohuPanelRef,
   }
   return map[key]?.value
 }
@@ -855,6 +879,14 @@ async function loadDraft(draftId) {
     const toutiaoPanel = getPanel('toutiao')
     if (toutiaoPanel && dd.platformConfigs?.toutiao) {
       toutiaoPanel.restoreConfigs(dd.platformConfigs.toutiao, dd.panelAccountOverrides || {})
+    }
+    const bilibiliPanel = getPanel('bilibili')
+    if (bilibiliPanel && dd.platformConfigs?.bilibili) {
+      bilibiliPanel.restoreConfigs(dd.platformConfigs.bilibili, dd.panelAccountOverrides || {})
+    }
+    const sohuPanel = getPanel('sohu')
+    if (sohuPanel && dd.platformConfigs?.sohu) {
+      sohuPanel.restoreConfigs(dd.platformConfigs.sohu, dd.panelAccountOverrides || {})
     }
 
     ;(dd.publishAccountIds || []).forEach(id => publishAccountIds.add(id))

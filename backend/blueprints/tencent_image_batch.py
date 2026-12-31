@@ -189,6 +189,27 @@ SUPPORTED_PLATFORMS: dict[str, dict[str, Any]] = {
         "max_tags": 5,
         "supports_list_works": False,
     },
+    "bilibili": {
+        "key": "bilibili",
+        "id": 5,
+        "name": "B站",
+        "mode": "article",
+        "min_title": 1,
+        "max_title": 30,
+        "max_tags": 1,
+        "supports_list_works": True,
+        "fixed_daily_limit": 1,
+    },
+    "sohu": {
+        "key": "sohu",
+        "id": 22,
+        "name": "搜狐号",
+        "mode": "article",
+        "min_title": 5,
+        "max_title": 72,
+        "max_tags": 0,
+        "supports_list_works": True,
+    },
 }
 
 _PLATFORM_ID_TO_KEY = {cfg["id"]: key for key, cfg in SUPPORTED_PLATFORMS.items()}
@@ -1669,8 +1690,8 @@ def _execute_single_task(
                 err_msg = f"演练通过（{pcfg['name']} 演练模式跳过实际提交）"
         else:
             cover_local = ""
-            # 知乎仅 1 张配图时不重复设置文章封面（避免标题上方封面大图与正文唯一配图重复）
-            if local_paths and not (pkey == "zhihu" and len(local_paths) <= 1):
+            # 知乎仅 1 张配图时不重复设置文章封面；B 站/搜狐号批量图文默认不传封面（由平台自动处理）
+            if local_paths and not (pkey == "zhihu" and len(local_paths) <= 1) and pkey not in ("bilibili", "sohu"):
                 cover_local = prepare_article_cover(resolve_material_path(local_paths[0]), pkey)
             publish_kwargs = {
                 "title": eff_title,
@@ -1682,6 +1703,8 @@ def _execute_single_task(
             }
             if pkey == "zhihu" and tags:
                 publish_kwargs["topics"] = tags[:3]
+            if pkey == "bilibili" and tags:
+                publish_kwargs["topics"] = tags
             if pkey == "baijiahao":
                 publish_kwargs["cover_mode"] = "single"
             if pkey == "csdn":
@@ -2511,6 +2534,33 @@ def _get_account_sent_days_before(
     return days_by_acc
 
 
+def _get_platform_fixed_daily_limit_by_acc(
+    conn: sqlite3.Connection,
+    account_ids: list[int],
+) -> dict[int, int]:
+    """查询账号所属平台是否声明了固定每日发送上限（如 B 站固定为 1，不参与随机抽签）。"""
+    if not account_ids:
+        return {}
+    pid_to_fixed = {
+        int(cfg["id"]): int(cfg["fixed_daily_limit"])
+        for cfg in SUPPORTED_PLATFORMS.values()
+        if cfg.get("fixed_daily_limit") is not None
+    }
+    if not pid_to_fixed or not _db.table_exists(conn, "user_info"):
+        return {}
+    uniq_ids = sorted({int(aid) for aid in account_ids})
+    ph = ",".join("?" * len(uniq_ids))
+    out: dict[int, int] = {}
+    for r in conn.execute(
+        f"SELECT id, type FROM user_info WHERE id IN ({ph})",
+        uniq_ids,
+    ).fetchall():
+        lim = pid_to_fixed.get(int(r["type"]))
+        if lim is not None:
+            out[int(r["id"])] = max(1, lim)
+    return out
+
+
 def _get_or_create_daily_account_quotas(
     conn: sqlite3.Connection,
     account_ids: list[int],
@@ -2519,8 +2569,9 @@ def _get_or_create_daily_account_quotas(
 ) -> dict[int, dict[str, Any]]:
     """读取或首次随机生成并锁定今日各账号的阶梯养号每日配额。
 
-    同一归属人名下的所有平台账号统一共享同一套当日配额（同一已发天数、周阶段与当日随机篇数），
-    避免同一人在同一天内各平台每日发送数量不一致；未绑定归属人的账号按单账号独立计算。
+    同一归属人名下的非固定配额平台账号统一共享同一套当日配额（同一已发天数、周阶段与当日随机篇数），
+    避免同一人在同一天内各平台每日发送数量不一致；配置了 fixed_daily_limit 的平台（如 B 站固定为 1）
+    按固定上限独立锁定，不参与随机抽签，也不影响同人其他平台的随机配额；未绑定归属人的账号按单账号独立计算。
     """
     if not account_ids:
         return {}
@@ -2528,6 +2579,8 @@ def _get_or_create_daily_account_quotas(
     acc_to_owner, owner_to_all_accs = _get_account_owner_map(conn, uniq_ids)
 
     query_ids = sorted(set(uniq_ids) | {aid for accs in owner_to_all_accs.values() for aid in accs})
+    fixed_limit_by_acc = _get_platform_fixed_daily_limit_by_acc(conn, query_ids)
+
     existing: dict[int, dict[str, Any]] = {}
     placeholders = ",".join("?" * len(query_ids))
     for r in conn.execute(
@@ -2546,18 +2599,31 @@ def _get_or_create_daily_account_quotas(
             "daily_limit": int(r["daily_limit"]),
         }
 
-    # 按归属人分组；未绑定归属人的账号各自成组
+    # 按归属人分组：同人名下「非固定配额」账号共享随机抽签，「固定配额」账号（如 B 站=1）单独锁定
     groups: list[tuple[int | None, list[int]]] = []
+    fixed_acc_ids: list[int] = []
     seen_owners: set[int] = set()
+    seen_fixed: set[int] = set()
     for aid in uniq_ids:
         oid = acc_to_owner.get(aid)
         if oid is not None:
             if oid not in seen_owners:
                 seen_owners.add(oid)
-                members = sorted(set(owner_to_all_accs.get(oid, [])) | {aid})
-                groups.append((oid, members))
+                all_members = sorted(set(owner_to_all_accs.get(oid, [])) | {aid})
+                normal_members = [m for m in all_members if m not in fixed_limit_by_acc]
+                if normal_members:
+                    groups.append((oid, normal_members))
+                for m in all_members:
+                    if m in fixed_limit_by_acc and m not in seen_fixed:
+                        seen_fixed.add(m)
+                        fixed_acc_ids.append(m)
         else:
-            groups.append((None, [aid]))
+            if aid in fixed_limit_by_acc:
+                if aid not in seen_fixed:
+                    seen_fixed.add(aid)
+                    fixed_acc_ids.append(aid)
+            else:
+                groups.append((None, [aid]))
 
     need_write = False
     for oid, members in groups:
@@ -2569,16 +2635,60 @@ def _get_or_create_daily_account_quotas(
             if any(existing[m] != first for m in members[1:]):
                 need_write = True
                 break
+    if not need_write:
+        for aid in fixed_acc_ids:
+            flim = fixed_limit_by_acc[aid]
+            ex = existing.get(aid)
+            if not ex or ex["daily_limit"] != flim or ex["min_limit"] != flim or ex["max_limit"] != flim:
+                need_write = True
+                break
 
     if need_write:
-        owner_sent_days_map = _get_owner_sent_days_before(conn, today_str) if seen_owners else {}
+        owner_sent_days_map = _get_owner_sent_days_before(conn, today_str) if (seen_owners or fixed_acc_ids) else {}
         acc_sent_days_map = (
             _get_account_sent_days_before(conn, today_str)
-            if any(oid is None for oid, _ in groups)
+            if (any(oid is None for oid, _ in groups) or fixed_acc_ids)
             else {}
         )
         rand = rng or random
         now_iso = datetime.now().isoformat()
+
+        def _upsert_quota(aid: int, canonical: dict[str, Any]) -> None:
+            if aid not in existing:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tencent_account_daily_quotas
+                        (day, account_id, sent_days, week_stage, min_limit, max_limit, daily_limit, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        today_str,
+                        aid,
+                        canonical["sent_days"],
+                        canonical["week_stage"],
+                        canonical["min_limit"],
+                        canonical["max_limit"],
+                        canonical["daily_limit"],
+                        now_iso,
+                    ),
+                )
+            elif existing[aid] != canonical:
+                conn.execute(
+                    """
+                    UPDATE tencent_account_daily_quotas
+                    SET sent_days = ?, week_stage = ?, min_limit = ?, max_limit = ?, daily_limit = ?
+                    WHERE day = ? AND account_id = ?
+                    """,
+                    (
+                        canonical["sent_days"],
+                        canonical["week_stage"],
+                        canonical["min_limit"],
+                        canonical["max_limit"],
+                        canonical["daily_limit"],
+                        today_str,
+                        aid,
+                    ),
+                )
 
         for oid, members in groups:
             present = [existing[m] for m in members if m in existing]
@@ -2603,7 +2713,7 @@ def _get_or_create_daily_account_quotas(
                     "daily_limit": aligned_limit,
                 }
             else:
-                # 今日首次为该归属人抽签：同一人只抽一次，名下全部平台共享
+                # 今日首次为该归属人抽签：同一人只抽一次，名下非固定配额平台共享
                 sent_days = (
                     owner_sent_days_map.get(oid, 0)
                     if oid is not None
@@ -2620,41 +2730,22 @@ def _get_or_create_daily_account_quotas(
                 }
 
             for aid in members:
-                if aid not in existing:
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO tencent_account_daily_quotas
-                            (day, account_id, sent_days, week_stage, min_limit, max_limit, daily_limit, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            today_str,
-                            aid,
-                            canonical["sent_days"],
-                            canonical["week_stage"],
-                            canonical["min_limit"],
-                            canonical["max_limit"],
-                            canonical["daily_limit"],
-                            now_iso,
-                        ),
-                    )
-                elif existing[aid] != canonical:
-                    conn.execute(
-                        """
-                        UPDATE tencent_account_daily_quotas
-                        SET sent_days = ?, week_stage = ?, min_limit = ?, max_limit = ?, daily_limit = ?
-                        WHERE day = ? AND account_id = ?
-                        """,
-                        (
-                            canonical["sent_days"],
-                            canonical["week_stage"],
-                            canonical["min_limit"],
-                            canonical["max_limit"],
-                            canonical["daily_limit"],
-                            today_str,
-                            aid,
-                        ),
-                    )
+                _upsert_quota(aid, canonical)
+
+        for aid in fixed_acc_ids:
+            flim = fixed_limit_by_acc[aid]
+            oid = acc_to_owner.get(aid)
+            sent_days = owner_sent_days_map.get(oid, 0) if oid is not None else acc_sent_days_map.get(aid, 0)
+            week_stage, _, _ = _compute_ramp_stage(sent_days)
+            canonical = {
+                "sent_days": sent_days,
+                "week_stage": week_stage,
+                "min_limit": flim,
+                "max_limit": flim,
+                "daily_limit": flim,
+            }
+            _upsert_quota(aid, canonical)
+
         conn.commit()
         req_ph = ",".join("?" * len(uniq_ids))
         existing = {}
@@ -2694,6 +2785,7 @@ def _resolve_account_quotas(
     if _uses_ramp_quota(cfg):
         return _get_or_create_daily_account_quotas(conn, account_ids, today_str, rng=rng)
     fixed_limit = max(1, int(cfg.get("daily_limit") or 2))
+    fixed_limit_by_acc = _get_platform_fixed_daily_limit_by_acc(conn, account_ids)
     acc_to_owner, _ = _get_account_owner_map(conn, account_ids)
     owner_sent_days_map = _get_owner_sent_days_before(conn, today_str) if acc_to_owner else {}
     acc_sent_days_map = _get_account_sent_days_before(conn, today_str)
@@ -2703,12 +2795,13 @@ def _resolve_account_quotas(
         oid = acc_to_owner.get(int_aid)
         sent_days = owner_sent_days_map.get(oid, 0) if oid is not None else acc_sent_days_map.get(int_aid, 0)
         week_stage, _, _ = _compute_ramp_stage(sent_days)
+        eff_limit = fixed_limit_by_acc.get(int_aid, fixed_limit)
         out[int_aid] = {
             "sent_days": sent_days,
             "week_stage": week_stage,
-            "min_limit": fixed_limit,
-            "max_limit": fixed_limit,
-            "daily_limit": fixed_limit,
+            "min_limit": eff_limit,
+            "max_limit": eff_limit,
+            "daily_limit": eff_limit,
         }
     return out
 
@@ -4405,6 +4498,9 @@ def _build_auto_fifo_plan(
         # 语义：先提到队首执行，执行完成后移动到队尾 -> 最终落位于队尾
         q.append(oid)
 
+    today_succ_by_acc, _ = _get_today_account_usage(conn)
+    planned_count_by_acc: dict[int, int] = {}
+
     def _emit_row_tasks(
         cand: dict[str, Any],
         chosen_owner: dict[str, Any],
@@ -4428,7 +4524,22 @@ def _build_auto_fifo_plan(
                     }
                 )
                 continue
+            fixed_lim = pcfg.get("fixed_daily_limit")
             for acc in accs:
+                aid = int(acc["id"])
+                if fixed_lim is not None:
+                    used_total = today_succ_by_acc.get(aid, 0) + planned_count_by_acc.get(aid, 0)
+                    if used_total >= int(fixed_lim):
+                        skipped.append(
+                            {
+                                "row_code": cand["code"],
+                                "platform": pkey,
+                                "account_name": acc["name"],
+                                "reason": f"{pcfg['name']}每个账号每天最多发送 {int(fixed_lim)} 条，今日已达上限",
+                            }
+                        )
+                        continue
+                    planned_count_by_acc[aid] = planned_count_by_acc.get(aid, 0) + 1
                 items.append(
                     {
                         "row_code": cand["code"],
@@ -4780,6 +4891,8 @@ def _build_plan_items(
     rr_cursor: dict[str, int] = {p: 0 for p in platform_accounts}
     xhs_keywords = _get_xhs_block_keywords(conn)
     active_claims = _load_active_row_claims(conn, sheet_url)
+    today_succ_by_acc, _ = _get_today_account_usage(conn)
+    planned_count_by_acc: dict[int, int] = {}
 
     for row in target_rows:
         code = str(row.get("code") or "").strip()
@@ -4856,6 +4969,7 @@ def _build_plan_items(
                 # 策略 B（默认）：全量广播给该平台选中的所有账号
                 chosen_accs = accs
 
+            fixed_lim = pcfg.get("fixed_daily_limit")
             for acc in chosen_accs:
                 if skip_published and (
                     (code, pkey, acc["id"]) in done_pairs
@@ -4870,6 +4984,20 @@ def _build_plan_items(
                         }
                     )
                     continue
+                aid = int(acc["id"])
+                if fixed_lim is not None:
+                    used_total = today_succ_by_acc.get(aid, 0) + planned_count_by_acc.get(aid, 0)
+                    if used_total >= int(fixed_lim):
+                        skipped.append(
+                            {
+                                "row_code": code,
+                                "platform": pkey,
+                                "account_name": acc["name"],
+                                "reason": f"{pcfg['name']}每个账号每天最多发送 {int(fixed_lim)} 条，今日已达上限",
+                            }
+                        )
+                        continue
+                    planned_count_by_acc[aid] = planned_count_by_acc.get(aid, 0) + 1
                 items.append(
                     {
                         "row_code": code,

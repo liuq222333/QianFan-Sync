@@ -3870,6 +3870,172 @@ def test_failed_tasks_list_and_retry_by_date(tmp_path, monkeypatch):
     assert client.post("/api/tencent-batch/failed-tasks/retry", json={"date": "2026-12-28"}).status_code == 409
 
 
+def test_zhihu_bind_modal_guard_waits_and_protects_escape(monkeypatch):
+    """知乎进入发布页及编辑中途出现「设置手机号」弹窗时：暂停等待 60s，绝不按 Escape 误关弹窗。"""
+    import asyncio
+    from impl.zhihu.platform import ZhihuPlatform
+
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    # 1) 无弹窗 -> 直接返回 False
+    class _CleanPage:
+        def is_closed(self):
+            return False
+
+        async def evaluate(self, _script, *_args):
+            return ""
+
+    assert asyncio.run(
+        ZhihuPlatform._wait_for_bind_or_verify_modal_if_present(_CleanPage(), stage="进入发布页")
+    ) is False
+
+    # 2) 进入发布页即出现「设置手机号」，轮询 2 次后人工完成关闭 -> 返回 True
+    class _RecoverPage:
+        def __init__(self):
+            self.checks = 0
+
+        def is_closed(self):
+            return False
+
+        async def evaluate(self, _script, *_args):
+            self.checks += 1
+            return "设置手机号" if self.checks <= 2 else ""
+
+    rp = _RecoverPage()
+    assert asyncio.run(
+        ZhihuPlatform._wait_for_bind_or_verify_modal_if_present(rp, stage="进入发布页", verify_wait_seconds=60)
+    ) is True
+    assert rp.checks == 3
+
+    # 3) 弹窗持续超过 60s -> 抛出带阶段与 60s 提示的异常
+    class _StuckPage:
+        def __init__(self):
+            self.screenshot_called = False
+
+        def is_closed(self):
+            return False
+
+        async def evaluate(self, _script, *_args):
+            return "设置手机号"
+
+        async def screenshot(self, **_kwargs):
+            self.screenshot_called = True
+
+    now = [0.0]
+
+    class _FakeLoop:
+        def time(self):
+            now[0] += 25.0
+            return now[0]
+
+    monkeypatch.setattr(asyncio, "get_event_loop", lambda: _FakeLoop())
+    sp = _StuckPage()
+    with pytest.raises(RuntimeError, match=r"进入发布页.*设置手机号.*60s"):
+        asyncio.run(
+            ZhihuPlatform._wait_for_bind_or_verify_modal_if_present(sp, stage="进入发布页", verify_wait_seconds=60)
+        )
+    assert sp.screenshot_called is True
+
+    # 4) _wait_modal_closed 超时兜底时检测到「设置手机号」弹窗 -> 绝不按 Escape，改为等待人工关闭
+    now[0] = 0.0
+    escape_calls = []
+
+    class _ModalClosedProtectPage:
+        def __init__(self):
+            self.modal_checks = 0
+
+        def is_closed(self):
+            return False
+
+        class _Kbd:
+            async def press(self, key):
+                escape_calls.append(key)
+
+        @property
+        def keyboard(self):
+            return self._Kbd()
+
+        async def evaluate(self, script, *_args):
+            if "Modal-inner" in script:
+                return 1  # 弹窗仍在
+            if "设置手机号" in script:
+                self.modal_checks += 1
+                # 第 1 次在 _wait_modal_closed 判定为手机绑定弹窗，第 2~3 次在护卫中等待后关闭
+                return "设置手机号" if self.modal_checks <= 2 else ""
+            return ""
+
+    mp = _ModalClosedProtectPage()
+    asyncio.run(ZhihuPlatform._wait_modal_closed(mp, timeout_s=1))
+    assert escape_calls == []
+    assert mp.modal_checks == 3
+
+    # 5) _set_zhihu_topics 选完话题后若刚好弹出「设置手机号」 -> 不按 Escape 关弹窗，改为等待关闭
+    now[0] = 0.0
+    topic_escape_calls = []
+
+    class _FakeTopicInput:
+        async def is_visible(self):
+            return True
+
+        async def wait_for(self, **_kwargs):
+            return None
+
+        async def click(self):
+            return None
+
+        async def fill(self, _v):
+            return None
+
+        async def press_sequentially(self, _t, **_kwargs):
+            return None
+
+    class _FakeLocator:
+        def __init__(self, target):
+            self.first = target
+
+    class _TopicModalPage:
+        def __init__(self):
+            self.detect_calls = 0
+
+        def is_closed(self):
+            return False
+
+        class _Kbd:
+            async def press(self, key):
+                topic_escape_calls.append(key)
+
+        @property
+        def keyboard(self):
+            return self._Kbd()
+
+        def locator(self, _sel):
+            return _FakeLocator(_FakeTopicInput())
+
+        async def evaluate(self, script, *_args):
+            if "scrollTo" in script:
+                return None
+            if "设置手机号" in script:
+                self.detect_calls += 1
+                # 第 1 次进入话题循环时无弹窗；选完话题按 Escape 前(第 2~3 次)弹出，第 4 次人工完成关闭
+                if self.detect_calls == 1:
+                    return ""
+                return "设置手机号" if self.detect_calls <= 3 else ""
+            if "querySelectorAll('div, ul')" in script:
+                return "电商拍摄"
+            if "startsWith('文章话题')" in script:
+                return True
+            return ""
+
+    tp = _TopicModalPage()
+    asyncio.run(ZhihuPlatform._set_zhihu_topics(tp, ["电商拍摄"]))
+    assert topic_escape_calls == []
+    assert tp.detect_calls == 4
+
+
+
 
 
 

@@ -131,6 +131,22 @@ PLATFORM_META: dict[str, dict[str, Any]] = {
         "default_max_title": 30,
         "default_max_content": 1000,
     },
+    "bilibili": {
+        "key": "bilibili",
+        "name": "B站",
+        "mode": "article",
+        "default_min_title": 1,
+        "default_max_title": 30,
+        "default_max_content": 5000,
+    },
+    "sohu": {
+        "key": "sohu",
+        "name": "搜狐号",
+        "mode": "article",
+        "default_min_title": 5,
+        "default_max_title": 72,
+        "default_max_content": 5000,
+    },
 }
 
 DEFAULT_LLM_CONFIG: dict[str, Any] = {

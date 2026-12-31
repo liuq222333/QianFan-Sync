@@ -52,6 +52,10 @@ ARTICLE_PLATFORM_MAP = {
     "大鱼号": 21,
     "toutiao": 13,
     "今日头条": 13,
+    "bilibili": 5,
+    "B站": 5,
+    "sohu": 22,
+    "搜狐号": 22,
 }
 
 # 忽略字段:正文 HTML 单独接收,不进 account_configs 的通用拷贝
@@ -325,6 +329,14 @@ def publish_article():
                 creation_declaration=(
                     config.get("creationDeclaration", "") or ""
                 ),
+                # B 站专栏设置: 可见范围 / 原创 / AI辅助声明 / 评论开关 / 精选评论
+                bili_visibility=config.get("biliVisibility", "所有人可见") or "所有人可见",
+                bili_original=bool(config.get("biliOriginal", False)),
+                bili_ai_declaration=bool(config.get("biliAiDeclaration", False)),
+                bili_comment_enabled=config.get("biliCommentEnabled", True),
+                bili_selected_comment=bool(config.get("biliSelectedComment", False)),
+                # 搜狐号文章设置: 必须登录才能查看全文
+                sohu_login_required=bool(config.get("sohuLoginRequired", False)),
                 enableTimer=bool(schedule_time) and not is_draft,
                 schedule_time_str=schedule_time,
                 is_draft=is_draft,

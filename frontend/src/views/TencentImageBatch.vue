@@ -1207,6 +1207,8 @@ import csdnLogo from '@/assets/logos/csdn.png'
 import weixinGzhLogo from '@/assets/logos/weixin_gzh.png'
 import weiboLogo from '@/assets/logos/weibo.png'
 import alipayLogo from '@/assets/logos/alipay.png'
+import bilibiliLogo from '@/assets/logos/bilibili.png'
+import sohuLogo from '@/assets/logos/sohu.png'
 
 const platformLogos = {
   douyin: douyinLogo,
@@ -1219,7 +1221,9 @@ const platformLogos = {
   csdn: csdnLogo,
   weixin_gzh: weixinGzhLogo,
   weibo: weiboLogo,
-  alipay: alipayLogo
+  alipay: alipayLogo,
+  bilibili: bilibiliLogo,
+  sohu: sohuLogo
 }
 
 const activeTab = ref('plan')

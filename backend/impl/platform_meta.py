@@ -364,6 +364,11 @@ PLATFORM_META: dict[str, dict] = {
             {"key": "videoFormat", "label": "视频格式", "type": "radio", "options": _opt("landscape", "portrait")},
         ],
     },
+    "sohu": {
+        "name": "搜狐号",
+        "creator_url": "https://mp.sohu.com/",
+        "fields": [],
+    },
 }
 
 
@@ -391,6 +396,7 @@ DEFAULT_CONFIGS: dict[str, dict] = {
     "taobao_guanghe": {"title": "", "description": "", "guangheClaim": "", "guangheLinkType": "", "guangheProducts": [], "guangheShops": [], "scheduleTime": "", "tags": []},
     "jingmai": {"title": "", "description": "", "jdRelatedType": "", "jdProducts": [], "jdNovel": "", "jdNovelData": None, "jdDeclaration": "", "scheduleTime": "", "tags": []},
     "dayu": {"title": "", "description": "", "creationDeclaration": "", "dayuRepostUrl": "", "category": "", "scheduleTime": "", "tags": []},
+    "sohu": {"title": "", "description": "", "tags": []},
 }
 
 

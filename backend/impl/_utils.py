@@ -1474,6 +1474,7 @@ PLATFORM_SYNC_URLS = {
     18: "https://creator.guanghe.taobao.com/",
     19: "https://dr.jd.com/jm/",
     21: "https://mp.dayu.com/dashboard/index",
+    22: "https://mp.sohu.com/mpfe/v4/contentManagement/first/page",
 }
 
 

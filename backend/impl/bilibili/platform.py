@@ -39,6 +39,8 @@ from .._manual_review import (
 
 BILIBILI_UPLOAD_URL = "https://member.bilibili.com/platform/upload/video/frame"
 BILIBILI_MANAGE_URL = "https://member.bilibili.com/platform/upload-manager/article"
+BILIBILI_ARTICLE_EDIT_URL = "https://member.bilibili.com/platform/upload/text/new-edit"
+BILIBILI_OPUS_MANAGE_URL = "https://member.bilibili.com/platform/upload-manager/opus"
 BILIBILI_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 BILIBILI_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
 
@@ -2108,6 +2110,490 @@ class BilibiliPlatform(BasePlatform):
             logger.info(f"[定时发布] schedule time setting failed: {exc}")
 
     # ------------------------------------------------------------------
+    # Article / Opus publish (专栏图文发布)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_article_blocks(html_str: str) -> list[tuple[str, str]]:
+        """把文章富文本 HTML 按顺序拆解为 ('text', 段落文本) 与 ('img', 图片src) 列表。"""
+        from html.parser import HTMLParser
+
+        blocks: list[tuple[str, str]] = []
+        buf: list[str] = []
+        drop_depth = 0
+        block_tags = {
+            "p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+            "li", "blockquote", "pre", "section", "article", "tr",
+        }
+
+        def flush_text():
+            text = "".join(buf).strip()
+            buf.clear()
+            if text:
+                blocks.append(("text", text))
+
+        class _Parser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                nonlocal drop_depth
+                t = tag.lower()
+                if t in ("script", "style"):
+                    drop_depth += 1
+                    return
+                if drop_depth:
+                    return
+                if t == "img":
+                    flush_text()
+                    attr_map = dict(attrs)
+                    src = (attr_map.get("src") or "").strip()
+                    if src:
+                        blocks.append(("img", src))
+                elif t == "br":
+                    flush_text()
+                elif t in block_tags and buf:
+                    flush_text()
+
+            def handle_startendtag(self, tag, attrs):
+                self.handle_starttag(tag, attrs)
+
+            def handle_endtag(self, tag):
+                nonlocal drop_depth
+                t = tag.lower()
+                if t in ("script", "style"):
+                    if drop_depth:
+                        drop_depth -= 1
+                    return
+                if drop_depth:
+                    return
+                if t in block_tags:
+                    flush_text()
+
+            def handle_data(self, data):
+                if drop_depth:
+                    return
+                cleaned = data.replace("\r", "")
+                if cleaned:
+                    buf.append(cleaned)
+
+        parser = _Parser(convert_charrefs=True)
+        parser.feed(html_str or "")
+        parser.close()
+        flush_text()
+        return blocks
+
+    @staticmethod
+    def _resolve_article_image_path(src: str) -> str:
+        """将文章 HTML 中的 img src 解析为本地文件路径。"""
+        from urllib.parse import unquote, urlparse
+        from storage import resolve_material_path
+
+        raw = (src or "").strip()
+        if not raw:
+            return ""
+        # 1) 直接是已存在的本地文件
+        p = Path(raw)
+        if p.is_file():
+            return str(p)
+        # 2) 解析 /api/materials/file/<stored_path> 或完整 localhost URL
+        path_part = urlparse(raw).path if "://" in raw else raw
+        path_part = unquote(path_part)
+        prefix = "/api/materials/file/"
+        if prefix in path_part:
+            stored = path_part.split(prefix, 1)[1].lstrip("/")
+            resolved = resolve_material_path(stored)
+            if resolved and Path(resolved).is_file():
+                return resolved
+        # 3) 直接交给 storage.resolve_material_path 兜底
+        resolved = resolve_material_path(raw)
+        if resolved and Path(resolved).is_file():
+            return resolved
+        return ""
+
+    @staticmethod
+    async def _select_article_topic(frame, page, topics: list[str]) -> str:
+        """在专栏编辑器「添加话题」弹窗中按顺序搜索候选话题，命中第一个有结果的即选中确认。"""
+        candidates = []
+        seen = set()
+        for t in topics or []:
+            kw = str(t or "").strip().lstrip("#").strip()
+            if kw and kw not in seen:
+                seen.add(kw)
+                candidates.append(kw)
+        if not candidates:
+            return ""
+
+        topic_btn = frame.locator("button.topic-button").first
+        if await topic_btn.count() == 0:
+            logger.warning("[bilibili article] 未找到添加话题按钮，跳过话题设置")
+            return ""
+
+        await topic_btn.scroll_into_view_if_needed()
+        await topic_btn.click(timeout=5000)
+        await asyncio.sleep(1.2)
+
+        search_input = frame.locator("input.topic-search-input").first
+        try:
+            await search_input.wait_for(state="visible", timeout=5000)
+        except Exception:
+            logger.warning("[bilibili article] 话题搜索框未出现，跳过话题设置")
+            return ""
+
+        selected_name = ""
+        for kw in candidates:
+            try:
+                await search_input.fill("")
+                await asyncio.sleep(0.2)
+                # 等待话题搜索接口返回
+                try:
+                    async with page.expect_response(
+                        lambda r: "/x/topic/pub/search" in r.url and r.status == 200,
+                        timeout=6000,
+                    ):
+                        await search_input.fill(kw)
+                except Exception:
+                    await asyncio.sleep(1.5)
+                await asyncio.sleep(0.6)
+
+                radios = frame.locator(".topic-dialog .vui_radio.topic-radio")
+                count = await radios.count()
+                if count <= 0:
+                    logger.info(f"[bilibili article] 话题「{kw}」无搜索结果，尝试下一个")
+                    continue
+
+                # 优先挑选名称精确/包含关键词的项，否则选第一条
+                pick_idx = 0
+                for idx in range(min(count, 8)):
+                    txt = (await radios.nth(idx).inner_text()).strip()
+                    first_line = txt.splitlines()[0].strip() if txt else ""
+                    if first_line == kw or kw.lower() in first_line.lower():
+                        pick_idx = idx
+                        selected_name = first_line or kw
+                        break
+                if not selected_name:
+                    txt0 = (await radios.first.inner_text()).strip()
+                    selected_name = txt0.splitlines()[0].strip() if txt0 else kw
+
+                await radios.nth(pick_idx).click(timeout=5000)
+                await asyncio.sleep(0.4)
+                confirm_btn = frame.locator(".topic-dialog button:has-text('确认')").first
+                if await confirm_btn.count() == 0:
+                    confirm_btn = frame.locator("button:has-text('确认')").last
+                await confirm_btn.click(timeout=5000)
+                await asyncio.sleep(0.8)
+                logger.info(f"[bilibili article] 已选择话题: {selected_name} (关键词: {kw})")
+                return selected_name
+            except Exception as exc:
+                logger.warning(f"[bilibili article] 搜索话题「{kw}」异常: {exc}")
+
+        # 所有候选均未命中：关闭弹窗避免遮挡后续按钮
+        try:
+            cancel_btn = frame.locator(".topic-dialog button:has-text('取消')").first
+            if await cancel_btn.count() > 0:
+                await cancel_btn.click(timeout=3000)
+            else:
+                await page.keyboard.press("Escape")
+            await asyncio.sleep(0.5)
+        except Exception:
+            pass
+        logger.info("[bilibili article] 所有候选话题均未命中，跳过话题设置")
+        return ""
+
+    def publish_article(
+        self,
+        title: str,
+        html: str,
+        account_file: list[str] | str,
+        cover_path: str = "",
+        topics: list[str] | None = None,
+        tags: list[str] | None = None,
+        bili_visibility: str = "所有人可见",
+        bili_original: bool = False,
+        bili_ai_declaration: bool = False,
+        bili_comment_enabled: bool = True,
+        bili_selected_comment: bool = False,
+        is_draft: bool = False,
+        dry_run: bool = False,
+        **kwargs,
+    ) -> bool:
+        """发布 B 站专栏图文（新版编辑器 https://member.bilibili.com/platform/upload/text/new-edit）。
+
+        - dry_run=True 或 is_draft=True：点击「保存为草稿」存入 B 站草稿箱，不正式发布。
+        - 自定义封面默认保持关闭（不传 cover_path 时不开启自定义封面开关）。
+        - 话题弹窗为单选：按顺序搜索 topics/tags，命中第一个有结果的即选中确认，全无匹配则跳过。
+        """
+        cookie_list = [account_file] if isinstance(account_file, str) else list(account_file or [])
+        if not cookie_list:
+            raise ValueError("缺少 B 站账号 Cookie 文件")
+        cookie_name = cookie_list[0]
+        cookie_path = str(Path(BASE_DIR / "cookiesFile" / cookie_name))
+
+        acc_name = get_account_name_by_cookie_file(cookie_name) or Path(cookie_name).stem
+        bind_account_name(acc_name)
+
+        eff_title = _sanitize_title((title or "").strip())[:50]
+        if not eff_title:
+            raise ValueError("B 站专栏标题不能为空")
+
+        blocks = self._parse_article_blocks(html)
+        if not blocks:
+            raise ValueError("B 站专栏正文内容为空")
+
+        candidate_topics: list[str] = []
+        for src_list in (topics, tags):
+            if isinstance(src_list, str):
+                candidate_topics.extend(
+                    [t.strip() for t in src_list.replace("，", ",").split(",") if t.strip()]
+                )
+            elif isinstance(src_list, (list, tuple)):
+                candidate_topics.extend([str(t).strip() for t in src_list if str(t).strip()])
+
+        async def _run() -> bool:
+            save_as_draft = bool(dry_run or is_draft or _PUBLISH_DRY_RUN)
+            use_headless = not manual_review_enabled()
+            browser = await self.create_browser(headless=use_headless)
+            try:
+                context = await self.create_context(browser, storage_state=cookie_path)
+                page = await context.new_page()
+                await page.set_viewport_size({"width": 1440, "height": 900})
+
+                await page.goto(
+                    BILIBILI_ARTICLE_EDIT_URL,
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+
+                # 等待 read-editor iframe 加载完成
+                frame = None
+                for _ in range(30):
+                    if "passport.bilibili.com" in page.url:
+                        raise RuntimeError("B 站登录态已失效，请重新登录账号")
+                    frame = next((f for f in page.frames if "read-editor" in f.url), None)
+                    if frame:
+                        try:
+                            if await frame.locator("textarea.title-input__inner").count() > 0:
+                                break
+                        except Exception:
+                            pass
+                    await asyncio.sleep(0.5)
+
+                if not frame:
+                    raise RuntimeError("未找到 B 站专栏编辑器 iframe (read-editor)")
+
+                # 1) 填写标题
+                title_el = frame.locator("textarea.title-input__inner").first
+                await title_el.wait_for(state="visible", timeout=15000)
+                await title_el.fill(eff_title)
+                await asyncio.sleep(0.3)
+                logger.info(f"[bilibili article] 已填写标题: {eff_title}")
+
+                # 2) 按顺序写入正文文本与图片
+                editor = frame.locator(".tiptap.ProseMirror").first
+                await editor.wait_for(state="visible", timeout=15000)
+                await editor.click()
+                await asyncio.sleep(0.3)
+
+                img_tool = frame.locator("eva3-toolbar-image").first
+                uploaded_imgs = 0
+                for btype, bval in blocks:
+                    if btype == "text":
+                        await page.keyboard.insert_text(bval)
+                        await page.keyboard.press("Enter")
+                        await asyncio.sleep(0.15)
+                    elif btype == "img":
+                        local_img = self._resolve_article_image_path(bval)
+                        if not local_img:
+                            logger.warning(f"[bilibili article] 跳过无法解析的正文图片: {bval}")
+                            continue
+                        try:
+                            async with page.expect_response(
+                                lambda r: "/draw/upload_bfs" in r.url and r.request.method == "POST",
+                                timeout=25000,
+                            ) as resp_info:
+                                async with page.expect_file_chooser(timeout=8000) as fc_info:
+                                    await img_tool.click()
+                                fc = await fc_info.value
+                                await fc.set_files(local_img)
+                            resp = await resp_info.value
+                            try:
+                                body = await resp.json()
+                                if body.get("code") != 0:
+                                    logger.warning(
+                                        f"[bilibili article] 图片上传返回异常: {body}"
+                                    )
+                                else:
+                                    uploaded_imgs += 1
+                            except Exception:
+                                uploaded_imgs += 1
+                            await asyncio.sleep(1.0)
+                            # 确保光标移到正文末尾再换行
+                            await editor.click()
+                            await page.keyboard.press("Control+End")
+                            await page.keyboard.press("Enter")
+                            await asyncio.sleep(0.2)
+                        except Exception as exc:
+                            logger.warning(f"[bilibili article] 上传正文图片失败 ({local_img}): {exc}")
+
+                logger.info(
+                    f"[bilibili article] 正文写入完成: 共 {len(blocks)} 块, 成功上传图片 {uploaded_imgs} 张"
+                )
+
+                # 3) 滚动到发布设置区域并配置可选项
+                settings_btn = frame.locator("button.settings-button").first
+                if await settings_btn.count() > 0:
+                    await settings_btn.click()
+                    await asyncio.sleep(0.8)
+
+                # 可见范围
+                if bili_visibility == "仅自己可见":
+                    try:
+                        vis_item = frame.locator(".form-item", has_text="可见范围").first
+                        self_radio = vis_item.get_by_text("仅自己可见", exact=False).first
+                        await self_radio.click(timeout=5000)
+                        await asyncio.sleep(0.3)
+                    except Exception as exc:
+                        logger.warning(f"[bilibili article] 设置仅自己可见失败: {exc}")
+
+                # 评论开关（默认开启）
+                if bili_comment_enabled is False:
+                    try:
+                        cmt_item = frame.locator(".form-item", has_text="评论开关").first
+                        sw = cmt_item.locator(".vui_switch").first
+                        inp = cmt_item.locator("input.vui_switch-input").first
+                        if await inp.is_checked():
+                            await sw.click(timeout=5000)
+                            await asyncio.sleep(0.3)
+                    except Exception as exc:
+                        logger.warning(f"[bilibili article] 关闭评论开关失败: {exc}")
+
+                # 精选评论（默认关闭）
+                if bili_selected_comment:
+                    try:
+                        sel_item = frame.locator(".form-item", has_text="精选评论").first
+                        sw = sel_item.locator(".vui_switch").first
+                        inp = sel_item.locator("input.vui_switch-input").first
+                        if not await inp.is_checked():
+                            await sw.click(timeout=5000)
+                            await asyncio.sleep(0.3)
+                    except Exception as exc:
+                        logger.warning(f"[bilibili article] 开启精选评论失败: {exc}")
+
+                # 创作声明：原创 / AI 辅助创作声明
+                if bili_original:
+                    try:
+                        orig_cb = frame.locator(".declaration-item", has_text="声明此文章为原创").first
+                        inp = orig_cb.locator("input[type='checkbox']").first
+                        if not await inp.is_checked():
+                            await orig_cb.locator("label.vui_checkbox").first.click(timeout=5000)
+                            await asyncio.sleep(0.3)
+                    except Exception as exc:
+                        logger.warning(f"[bilibili article] 勾选原创声明失败: {exc}")
+
+                if bili_ai_declaration:
+                    try:
+                        ai_cb = frame.locator(".declaration-item", has_text="AI辅助创作声明").first
+                        inp = ai_cb.locator("input[type='checkbox']").first
+                        if not await inp.is_checked():
+                            await ai_cb.locator("label.vui_checkbox").first.click(timeout=5000)
+                            await asyncio.sleep(0.3)
+                    except Exception as exc:
+                        logger.warning(f"[bilibili article] 勾选 AI 辅助创作声明失败: {exc}")
+
+                # 话题（按顺序搜索，命中第一个即选中；均无结果则跳过）
+                if candidate_topics:
+                    await self._select_article_topic(frame, page, candidate_topics)
+
+                # 提交前截图
+                try:
+                    log_dir = Path(BASE_DIR) / "logs"
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    await page.screenshot(
+                        path=str(log_dir / "bilibili_article_before_submit.png"),
+                        full_page=False,
+                    )
+                except Exception:
+                    pass
+
+                # 人工审核模式
+                if manual_review_enabled() and not save_as_draft:
+                    await pause_after_input(page, "bilibili")
+                    return await wait_for_manual_publish(page, "bilibili")
+
+                # 4) 保存为草稿 或 正式发布
+                if save_as_draft:
+                    draft_btn = frame.locator("button:has-text('保存为草稿')").first
+                    await draft_btn.wait_for(state="visible", timeout=10000)
+                    api_result = {}
+                    try:
+                        async with page.expect_response(
+                            lambda r: "/article/draft/" in r.url and r.request.method == "POST",
+                            timeout=15000,
+                        ) as resp_info:
+                            await draft_btn.click()
+                        resp = await resp_info.value
+                        api_result = await resp.json()
+                    except Exception as exc:
+                        logger.warning(f"[bilibili article] 等待草稿接口响应异常: {exc}")
+
+                    if api_result:
+                        if api_result.get("code") == 0:
+                            logger.info(
+                                f"[bilibili article] 已保存为草稿: article_id={api_result.get('data', {}).get('article_id')}"
+                            )
+                            return True
+                        raise RuntimeError(
+                            f"B 站保存草稿失败: code={api_result.get('code')} {api_result.get('message', '')}"
+                        )
+                    await asyncio.sleep(2)
+                    logger.info("[bilibili article] 已触发保存为草稿")
+                    return True
+
+                # 正式发布
+                pub_btn = frame.locator("button.vui_button--blue:has-text('发布')").first
+                if await pub_btn.count() == 0:
+                    pub_btn = frame.locator("button:has-text('发布')").last
+                await pub_btn.wait_for(state="visible", timeout=10000)
+
+                pub_result = {}
+                try:
+                    async with page.expect_response(
+                        lambda r: r.request.method == "POST"
+                        and "bilibili.com/x/" in r.url
+                        and any(k in r.url for k in ("create/opus", "article/publish", "article/add", "opus/create"))
+                        and "/draft/" not in r.url,
+                        timeout=20000,
+                    ) as resp_info:
+                        await pub_btn.click()
+                    resp = await resp_info.value
+                    pub_result = await resp.json()
+                except Exception as exc:
+                    logger.info(f"[bilibili article] 未截获标准发布响应（将通过页面状态确认）: {exc}")
+
+                if pub_result:
+                    if pub_result.get("code") == 0:
+                        logger.info(f"[bilibili article] 专栏发布成功: {pub_result.get('data')}")
+                        return True
+                    raise RuntimeError(
+                        f"B 站专栏发布失败: code={pub_result.get('code')} {pub_result.get('message', '')}"
+                    )
+
+                await asyncio.sleep(3)
+                # 兜底检查页面是否出现错误提示或成功跳转
+                if "new-edit" not in page.url:
+                    logger.info(f"[bilibili article] 页面已跳转至 {page.url}，视为发布成功")
+                    return True
+                body_text = await frame.evaluate("() => document.body.innerText || ''")
+                if "发布成功" in body_text or "投稿成功" in body_text:
+                    logger.info("[bilibili article] 页面提示发布成功")
+                    return True
+                raise RuntimeError("点击发布后未确认到成功响应，请检查账号等级/每日发文上限或页面提示")
+            finally:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+
+        return asyncio.run(_run())
+
+    # ------------------------------------------------------------------
     # List works (作品列表抓取)
     # ------------------------------------------------------------------
 
@@ -2116,17 +2602,12 @@ class BilibiliPlatform(BasePlatform):
     ) -> list[dict]:
         """抓取稿件管理页的作品列表（按发布时间倒序）。
 
-        实现（2026-11 踩点）：稿件管理页 BILIBILI_MANAGE_URL 加载后，页面自己
-        会请求 ``member.bilibili.com/x/web/archives``（含转码中 is_pubing），
-        返回 arc_audits[].Archive（bvid/title/state_desc/ctime/ptime） +
-        arc_audits[].stat（view/danmaku/reply/favorite/coin/share/like）。
-        这里用页内 fetch 直调同一接口（credentials 自动带 cookie），比解析
-        hash class 的 DOM 稳定，且 ps 可控。
-
-        work_type 仅支持 'video'（B站只有视频稿件）；其它类型 → []。
-        异常一律 log + return []，不影响调用方。
+        - work_type == 'video'：调 ``member.bilibili.com/x/web/archives`` 抓取视频稿件。
+        - work_type == 'article'：调 ``api.bilibili.com/x/polymer/web-dynamic/v1/opus/creationlist``
+          抓取图文/专栏管理列表，返回 ``https://www.bilibili.com/opus/<dyn_id>`` 链接。
+        其它类型 → []；异常一律 log + return []，不影响调用方。
         """
-        if work_type != "video":
+        if work_type not in ("video", "article"):
             return []
 
         cookie_path = str(Path(BASE_DIR / "cookiesFile" / cookie_file))
@@ -2135,8 +2616,13 @@ class BilibiliPlatform(BasePlatform):
             context = await self.create_context(browser, storage_state=cookie_path)
             page = await context.new_page()
             try:
+                target_url = (
+                    BILIBILI_OPUS_MANAGE_URL
+                    if work_type == "article"
+                    else BILIBILI_MANAGE_URL
+                )
                 await page.goto(
-                    BILIBILI_MANAGE_URL, wait_until="domcontentloaded", timeout=30000
+                    target_url, wait_until="domcontentloaded", timeout=30000
                 )
                 await asyncio.sleep(3)
                 if "passport.bilibili.com" in page.url:
@@ -2144,6 +2630,73 @@ class BilibiliPlatform(BasePlatform):
                     return []
 
                 ps = max(1, min(int(limit or 20), 50))
+
+                if work_type == "article":
+                    result = await page.evaluate(
+                        """async (ps) => {
+                            const q = new URLSearchParams({
+                                pn: '1',
+                                ps: String(ps),
+                                classification_type: '0',
+                                creation_type: '0',
+                                client_type: '1',
+                            });
+                            const resp = await fetch(
+                                'https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/creationlist?'
+                                + q.toString(),
+                                {credentials: 'include'},
+                            );
+                            return await resp.json();
+                        }""",
+                        ps,
+                    )
+                    if not isinstance(result, dict) or result.get("code") != 0:
+                        logger.info(
+                            "[bilibili list_works(article)] 接口返回异常: %s",
+                            str(result)[:200],
+                        )
+                        return []
+
+                    def _safe_int(val):
+                        if val is None or isinstance(val, bool):
+                            return None
+                        s = str(val).strip().replace(",", "")
+                        if not s or s == "-":
+                            return None
+                        try:
+                            if s.endswith("万"):
+                                return int(float(s[:-1]) * 10000)
+                            if s.endswith("亿"):
+                                return int(float(s[:-1]) * 100000000)
+                            return int(float(s))
+                        except ValueError:
+                            return None
+
+                    works = []
+                    for item in (result.get("data") or {}).get("items") or []:
+                        dyn_id = str(item.get("dyn_id") or "").strip()
+                        stat = item.get("stat") or {}
+                        fg = item.get("filter_group") or {}
+                        works.append({
+                            "work_id": dyn_id,
+                            "work_type": "article",
+                            "title": (item.get("title") or "").strip(),
+                            "publish_time": (item.get("pub_time") or "").strip(),
+                            "url": f"https://www.bilibili.com/opus/{dyn_id}" if dyn_id else "",
+                            "views": _safe_int(stat.get("view")),
+                            "likes": _safe_int(stat.get("like")),
+                            "favorites": _safe_int(stat.get("favorite")),
+                            "comments": _safe_int(stat.get("reply")),
+                            "share": None,
+                            "status": fg.get("reason") or "",
+                        })
+                    logger.info(
+                        "[bilibili list_works(article)] 抓到 %d 条图文作品 (total=%s)",
+                        len(works),
+                        (result.get("data") or {}).get("total"),
+                    )
+                    return works
+
                 result = await page.evaluate(
                     """async (ps) => {
                         const q = new URLSearchParams({

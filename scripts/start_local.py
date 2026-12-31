@@ -1,4 +1,4 @@
-"""本地启动已安装的后端和 Vite。保留现有进程、源码、依赖和数据库。"""
+"""本地启动已安装的后端和 Vite。启动前自动关闭占用端口的旧进程，确保加载最新代码。"""
 import argparse
 import json
 import os
@@ -45,14 +45,83 @@ def check(url, frontend=False):
             raise RuntimeError("标签接口未返回成功状态")
 
 
+def _find_pids_on_port(port):
+    """查找正在监听指定端口的进程 PID 列表。"""
+    pids = set()
+    my_pid = os.getpid()
+    if os.name == "nt":
+        try:
+            out = subprocess.check_output(
+                ["netstat", "-ano", "-p", "TCP"],
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+            )
+            suffix = f":{port}"
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[3].upper() == "LISTENING":
+                    local_addr = parts[1]
+                    if local_addr.endswith(suffix):
+                        try:
+                            pid = int(parts[4])
+                            if pid > 0 and pid != my_pid:
+                                pids.add(pid)
+                        except ValueError:
+                            pass
+        except Exception as exc:
+            print(f"查询端口 {port} 占用进程失败: {exc}")
+    else:
+        try:
+            out = subprocess.check_output(
+                ["lsof", "-ti", f":{port}"],
+                text=True,
+                errors="ignore",
+            )
+            for line in out.splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    pid = int(line)
+                    if pid > 0 and pid != my_pid:
+                        pids.add(pid)
+        except Exception:
+            pass
+    return sorted(pids)
+
+
+def stop_existing(port, name):
+    """关闭占用指定端口的旧进程并等待端口释放。"""
+    pids = _find_pids_on_port(port)
+    if not pids:
+        return
+    print(f"检测到旧{name}正在占用端口 {port} (PID: {', '.join(map(str, pids))})，正在关闭...")
+    for pid in pids:
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            else:
+                os.kill(pid, 15)
+        except Exception as exc:
+            print(f"关闭旧{name}进程 {pid} 失败: {exc}")
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if not listening(port):
+            print(f"旧{name}已关闭，端口 {port} 已释放")
+            return
+        time.sleep(0.3)
+    print(f"警告：端口 {port} 在 8 秒后仍处于占用状态")
+
+
 def start(name, cwd, command, url, port, env, children, frontend=False):
     if listening(port):
-        try:
-            check(url, frontend)
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise RuntimeError(f"端口 {port} 已占用且检查失败，未结束任何已有进程。{exc}") from exc
-        print(f"复用{name} {url}")
-        return
+        stop_existing(port, name)
+    if listening(port):
+        raise RuntimeError(f"端口 {port} 仍被占用，无法启动{name}")
 
     log = DATA / "logs" / f"local-{cwd}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -77,7 +146,7 @@ def start(name, cwd, command, url, port, env, children, frontend=False):
 
 def run(children, no_open):
     api = f"http://127.0.0.1:{API_PORT}"
-    web = f"http://localhost:{WEB_PORT}"
+    web = f"http://127.0.0.1:{WEB_PORT}"
     env = dict(os.environ, SAU_DATA_DIR=str(DATA), SAU_PORT=str(API_PORT),
                SAU_LOCAL_ONLY=os.environ.get("SAU_LOCAL_ONLY", "1"), BROWSER="none", PYTHONUTF8="1")
     browser = ROOT / "dependency/cloakbrowser/chrome.exe"
@@ -88,12 +157,12 @@ def run(children, no_open):
             print(f"未找到 {program}，部分视频功能不可用")
     vite = ROOT / "frontend/node_modules/vite/bin/vite.js"
     node = shutil.which("node")
-    if not listening(WEB_PORT) and (not node or not vite.is_file()):
+    if not node or not vite.is_file():
         raise RuntimeError("缺少 Node.js 或 Vite，请检查 frontend 下的依赖")
 
     start("后端", "backend", [sys.executable, "-u", "app.py"], api, API_PORT, env, children)
     start("前端", "frontend", [node, "--dns-result-order=ipv4first", str(vite),
-          "--port", str(WEB_PORT), "--strictPort"], web, WEB_PORT, env, children, frontend=True)
+          "--host", "127.0.0.1", "--port", str(WEB_PORT), "--strictPort"], web, WEB_PORT, env, children, frontend=True)
     print(f"数据库和标签接口检查通过，请访问 {web}")
     if not no_open:
         webbrowser.open(web)
