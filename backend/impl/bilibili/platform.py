@@ -2348,12 +2348,25 @@ class BilibiliPlatform(BasePlatform):
 
         async def _run() -> bool:
             save_as_draft = bool(dry_run or is_draft or _PUBLISH_DRY_RUN)
-            use_headless = not manual_review_enabled()
-            browser = await self.create_browser(headless=use_headless)
+            # 与知乎/百家号/公众号等平台保持一致，默认有头弹出浏览器便于观察与重试排查
+            browser = await self.create_browser(headless=False)
             try:
                 context = await self.create_context(browser, storage_state=cookie_path)
                 page = await context.new_page()
                 await page.set_viewport_size({"width": 1440, "height": 900})
+
+                init_check_data: dict = {}
+
+                async def _on_init_check(resp):
+                    if "opus_init_check" in resp.url and resp.status == 200:
+                        try:
+                            body = await resp.json()
+                            if isinstance(body, dict) and body.get("code") == 0:
+                                init_check_data.update(body.get("data") or {})
+                        except Exception:
+                            pass
+
+                page.on("response", lambda r: asyncio.create_task(_on_init_check(r)))
 
                 await page.goto(
                     BILIBILI_ARTICLE_EDIT_URL,
@@ -2378,9 +2391,33 @@ class BilibiliPlatform(BasePlatform):
                 if not frame:
                     raise RuntimeError("未找到 B 站专栏编辑器 iframe (read-editor)")
 
+                # 0) 预检 B 站专栏发文权限（避免账号未转正/超限时傻等 30s 报元素不可用）
+                await asyncio.sleep(0.5)
+                verify = init_check_data.get("verify") or {}
+                verify_reasons = [
+                    ("banned", "B 站账号已被封禁，无法发布专栏"),
+                    ("level_unsufficient", "B 站账号等级不足（LV0），需完成「转正答题」升级到 LV1+ 后才能发布专栏"),
+                    ("unreal_name", "B 站账号未完成实名认证，无法发布专栏"),
+                    ("unbind_phone", "B 站账号未绑定手机号，无法发布专栏"),
+                    ("post_count_exceeded", "B 站账号今日专栏发布数量已达上限（LV1-3 每天 1 篇，LV4-6 每天 5 篇）"),
+                ]
+                for vkey, vmsg in verify_reasons:
+                    vitem = verify.get(vkey)
+                    if isinstance(vitem, dict) and vitem.get("result"):
+                        raise RuntimeError(vmsg)
+
                 # 1) 填写标题
                 title_el = frame.locator("textarea.title-input__inner").first
                 await title_el.wait_for(state="visible", timeout=15000)
+                if await title_el.is_disabled():
+                    page_tip = ""
+                    try:
+                        page_tip = (await frame.evaluate("() => (document.body.innerText || '').trim().split('\\n')[0] || ''")).strip()
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"B 站专栏编辑器处于禁用状态（{page_tip or '账号暂无专栏发布权限，请检查是否已完成转正答题或达到每日上限'}）"
+                    )
                 await title_el.fill(eff_title)
                 await asyncio.sleep(0.3)
                 logger.info(f"[bilibili article] 已填写标题: {eff_title}")

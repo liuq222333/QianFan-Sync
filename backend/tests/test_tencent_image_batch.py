@@ -704,6 +704,8 @@ def test_expanded_11_platforms_csdn_tags_and_optional_writeback_cols(tmp_path, m
         "weixin_gzh",
         "weibo",
         "alipay",
+        "bilibili",
+        "sohu",
     }
     assert set(tb.SUPPORTED_PLATFORMS.keys()) == expected_keys
 

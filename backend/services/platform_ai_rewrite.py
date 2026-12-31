@@ -983,24 +983,49 @@ def review_and_rewrite_for_platform(
                     "attempts": 0,
                 }
 
-    # 2) 组装提示词并调用大模型，带确定性二次校验重试
+    # 2) 组装提示词并调用大模型，带安全字数余量 + 确定性二次校验强纠偏重试
+    min_t = int(pcfg.get("min_title_len") or 0)
+    max_t = int(pcfg.get("max_title_len") or 100)
+    max_c = int(pcfg.get("max_content_len") or 0)
+    check_title_len = bool(pcfg.get("check_title_length", True))
+    check_content_len = bool(pcfg.get("check_content_length", True)) and max_c > 0
+
+    # 为对冲大模型对中文字数计数偏大（常超 10%~20%），提前给出更紧的安全目标字数
+    safe_title_target = max(min_t, int(max_t * 0.85)) if max_t >= 10 else max_t
+    safe_content_target = max(20, int(max_c * 0.80)) if max_c > 0 else 0
+
     constraints: list[str] = []
     if pcfg.get("keywords"):
         constraints.append(f"- 严禁出现以下任何违禁关键词（包含大小写变体及否定句中出现）：{', '.join(pcfg['keywords'])}")
-    if pcfg.get("check_title_length", True):
-        constraints.append(
-            f"- 标题字数必须严格控制在 {pcfg['min_title_len']} ~ {pcfg['max_title_len']} 个字之间（含标点符号）"
-        )
-    if pcfg.get("check_content_length", True) and int(pcfg.get("max_content_len") or 0) > 0:
-        constraints.append(
-            f"- 正文字数必须严格不超过 {pcfg['max_content_len']} 个字"
-        )
+    if check_title_len:
+        if check["title_issue"].startswith("标题超长"):
+            constraints.append(
+                f"- 标题字数必须严格控制在 {min_t} ~ {max_t} 个字之间（含标点符号），建议直接精简到 {safe_title_target} 字以内"
+            )
+        else:
+            constraints.append(
+                f"- 标题字数必须严格控制在 {min_t} ~ {max_t} 个字之间（含标点符号）"
+            )
+    if check_content_len:
+        if check["content_issue"]:
+            need_cut_init = max(20, len(orig_content) - safe_content_target)
+            constraints.append(
+                f"- 正文字数硬上限为 {max_c} 字（含标点与换行）。当前原文共 {len(orig_content)} 字，"
+                f"请直接精简压缩至约 {safe_content_target} 字以内（至少删减 {need_cut_init} 字）"
+            )
+            constraints.append(
+                "- 压缩正文时允许合并相近要点、精简并列举例、删除过渡废话并重组句式，不要只在原句上抠删几个虚词；宁可精炼简短，也绝不能超过硬上限"
+            )
+        else:
+            constraints.append(
+                f"- 正文字数必须严格不超过 {max_c} 个字（含标点与换行），建议控制在 {safe_content_target} 字以内"
+            )
     if pcfg.get("check_topics", True):
         constraints.append("- 话题文案保留以 # 开头、空格分隔的格式，若某个话题含违禁词请替换为合规同义话题或删除")
 
     system_msg = (
         f"{pcfg['prompt']}\n\n"
-        "【强制输出规范】\n"
+        "【强制输出规范（优先级高于一切，任何与此处冲突的字数说明均以本规范为准）】\n"
         + "\n".join(constraints)
         + '\n- 必须且仅返回一个合法的 JSON 对象，不要输出任何额外解释文字或 Markdown 代码块，格式为：\n'
         '{"title": "改写后的标题", "content": "改写后的正文（保留合理换行）", "topics_raw": "改写后的话题文案"}'
@@ -1014,12 +1039,14 @@ def review_and_rewrite_for_platform(
         "请严格按要求改写并返回 JSON。"
     )
 
-    messages: list[dict[str, str]] = [
+    base_messages: list[dict[str, str]] = [
         {"role": "system", "content": system_msg},
         {"role": "user", "content": user_msg},
     ]
+    messages: list[dict[str, str]] = list(base_messages)
 
     max_attempts = 1 + max(0, int(llm_cfg.get("max_retries", 2)))
+    base_temp = float(llm_cfg.get("temperature", 0.4))
     last_err = ""
     cand_title = orig_title
     cand_content = orig_content
@@ -1027,7 +1054,10 @@ def review_and_rewrite_for_platform(
 
     for attempt in range(1, max_attempts + 1):
         try:
-            raw_reply = _call_llm_chat(messages, llm_cfg)
+            # 重试轮适度提高温度打破低温度复读惯性
+            attempt_temp = min(0.85, round(base_temp + (attempt - 1) * 0.15, 2))
+            attempt_llm_cfg = {**llm_cfg, "temperature": attempt_temp} if attempt > 1 else llm_cfg
+            raw_reply = _call_llm_chat(messages, attempt_llm_cfg)
             parsed = _extract_json_object(raw_reply)
             cand_title = str(parsed.get("title") if parsed.get("title") is not None else orig_title).strip()
             cand_content = str(parsed.get("content") if parsed.get("content") is not None else orig_content).strip()
@@ -1080,7 +1110,7 @@ def review_and_rewrite_for_platform(
                     "attempts": attempt,
                 }
 
-            # 二次校验未通过：把具体问题反馈给大模型纠正重试
+            # 二次校验未通过：计算精确超额并逐轮压紧安全目标，强制大幅压缩/重写
             last_err = f"AI 改写结果未通过合规校验: {'；'.join(recheck['triggers'])}"
             logger.warning(
                 "[platform_ai_rewrite] 第 %d/%d 次改写未通过复检 platform=%s code=%s: %s",
@@ -1090,17 +1120,44 @@ def review_and_rewrite_for_platform(
                 row_code,
                 last_err,
             )
-            messages.append({"role": "assistant", "content": raw_reply})
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"上一版改写仍未通过校验：{'；'.join(recheck['triggers'])}。\n"
-                        f"当前标题长度={len(cand_title)}字，正文长度={len(cand_content)}字。\n"
-                        "请彻底修正上述问题后，重新仅返回合规的 JSON 对象。"
-                    ),
-                }
-            )
+            correction_lines: list[str] = [
+                f"第 {attempt} 版改写未通过系统硬校验：{'；'.join(recheck['triggers'])}。",
+                f"上一版实际字数：标题={len(cand_title)}字，正文={len(cand_content)}字。",
+            ]
+            if recheck["matched_keywords"]:
+                correction_lines.append(
+                    f"- 仍残留违禁词：{', '.join(recheck['matched_keywords'])}，必须彻底删除或换用完全不含这些字眼的表达。"
+                )
+            if check_content_len and len(cand_content) > max_c:
+                # 逐轮压紧压缩比例：第 1 次失败后目标 0.72*max_c，第 2 次及以后 0.62*max_c
+                ratio = 0.72 if attempt == 1 else 0.62
+                retry_target = max(20, int(max_c * ratio))
+                over_by = len(cand_content) - max_c
+                cut_need = max(over_by + 30, len(cand_content) - retry_target)
+                correction_lines.append(
+                    f"- 正文仍超出硬上限 {over_by} 字！禁止只在上一版上小修小补，必须大刀阔斧删减至少 {cut_need} 字，"
+                    f"直接重写为不超过 {retry_target} 字的精炼版本（请合并多条编号清单、删去冗余举例与铺垫，宁短勿超）。"
+                )
+            if check_title_len and len(cand_title) > max_t:
+                retry_t_target = max(min_t, int(max_t * 0.80))
+                correction_lines.append(
+                    f"- 标题仍超出上限 {len(cand_title) - max_t} 字，请直接压缩至 {retry_t_target} 字以内（绝不超过 {max_t} 字）。"
+                )
+            elif check_title_len and min_t > 0 and len(cand_title) < min_t:
+                correction_lines.append(
+                    f"- 标题不足 {min_t} 字，请补充完整至 {min_t} ~ {max_t} 字之间。"
+                )
+            correction_lines.append("请严格修正后，仅输出合规的 JSON 对象。")
+
+            # 仅因超字数失败时基于原始上下文重置纠偏，避免旧长稿锚定导致模型反复复读
+            if recheck["content_issue"] and not recheck["matched_keywords"]:
+                messages = [
+                    *base_messages,
+                    {"role": "user", "content": "\n".join(correction_lines)},
+                ]
+            else:
+                messages.append({"role": "assistant", "content": raw_reply})
+                messages.append({"role": "user", "content": "\n".join(correction_lines)})
         except Exception as exc:
             last_err = str(exc)
             logger.warning(

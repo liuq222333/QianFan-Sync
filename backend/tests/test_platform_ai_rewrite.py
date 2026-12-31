@@ -197,3 +197,53 @@ def test_platform_config_blueprint_routes(tmp_path, monkeypatch):
     assert plats["douyin"]["enabled"] is True
     assert plats["douyin"]["prompt"] == "自定义抖音提示词"
     assert plats["zhihu"]["enabled"] is False
+    assert plats["bilibili"]["platform_name"] == "B站"
+    assert plats["bilibili"]["max_title_len"] == 30
+    assert plats["sohu"]["platform_name"] == "搜狐号"
+    assert plats["sohu"]["min_title_len"] == 5 and plats["sohu"]["max_title_len"] == 72
+
+
+def test_content_length_headroom_and_escalating_retry_compression(tmp_path, monkeypatch):
+    _setup_isolated_db(tmp_path, monkeypatch)
+    par.save_llm_config({"api_key": "sk-test-key", "model": "deepseek-chat", "temperature": 0.4, "max_retries": 2})
+    par.save_platform_config(
+        "kuaishou",
+        {
+            "enabled": True,
+            "keywords": [],
+            "check_title_length": True,
+            "min_title_len": 1,
+            "max_title_len": 30,
+            "check_content_length": True,
+            "max_content_len": 430,
+            "on_failure": "block",
+        },
+    )
+
+    seen_calls = []
+
+    def _fake_llm(messages, llm_cfg):
+        seen_calls.append({"messages": list(messages), "temperature": llm_cfg["temperature"]})
+        if len(seen_calls) == 1:
+            # 模拟第 1 轮仍超长（470 字）
+            return json.dumps({"title": "内容营销是什么", "content": "测" * 470, "topics_raw": "#营销"})
+        # 第 2 轮返回精简后的 320 字
+        return json.dumps({"title": "内容营销是什么", "content": "精" * 320, "topics_raw": "#营销"})
+
+    monkeypatch.setattr(par, "_call_llm_chat", _fake_llm)
+    res = par.review_and_rewrite_for_platform("kuaishou", "内容营销是什么", "原" * 488, "#营销", row_code="LYTW357")
+    assert res["rewritten"] is True
+    assert res["attempts"] == 2
+    assert len(res["content"]) == 320
+
+    # 第 1 轮系统提示词包含安全目标余量(430 * 0.8 = 344)与允许合并精简指令
+    sys_msg = seen_calls[0]["messages"][0]["content"]
+    assert "344" in sys_msg and "允许合并相近要点" in sys_msg
+    assert seen_calls[0]["temperature"] == 0.4
+
+    # 第 2 轮重试提高了温度，且不把冗长失败稿拼进 assistant 历史，并给出更紧目标(430 * 0.72 = 309)和删减字数
+    assert seen_calls[1]["temperature"] == 0.55
+    assert len(seen_calls[1]["messages"]) == 3
+    retry_user = seen_calls[1]["messages"][-1]["content"]
+    assert "超出硬上限 40 字" in retry_user and "309" in retry_user
+

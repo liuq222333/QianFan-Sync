@@ -901,7 +901,7 @@ export const PLATFORMS = {
     color: '#FFBF00',
     bgColor: 'rgba(255, 191, 0, 0.15)',
     cssClass: 'sohu',
-    creatorUrl: 'https://mp.sohu.com/',
+    creatorUrl: 'https://mp.sohu.com/mpfe/v4/contentManagement/first/page',
     settingsFields: [],
     defaultSettings: { title: '', description: '', tags: [] },
   },

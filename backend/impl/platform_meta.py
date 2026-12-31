@@ -366,7 +366,7 @@ PLATFORM_META: dict[str, dict] = {
     },
     "sohu": {
         "name": "搜狐号",
-        "creator_url": "https://mp.sohu.com/",
+        "creator_url": "https://mp.sohu.com/mpfe/v4/contentManagement/first/page",
         "fields": [],
     },
 }

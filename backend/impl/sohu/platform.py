@@ -457,14 +457,18 @@ class SohuPlatform(BasePlatform):
         if not blocks:
             raise ValueError("搜狐号文章正文内容为空")
 
+        def _sohu_title_len(s: str) -> float:
+            """搜狐号标题长度按汉字=1、ASCII半角=0.5 计，要求 5-72 字。"""
+            return sum(0.5 if ord(ch) < 128 else 1.0 for ch in s)
+
         eff_title = (title or "").strip()
-        if len(eff_title) < 5:
+        if _sohu_title_len(eff_title) < 5:
             first_text = next((v for t, v in blocks if t == "text" and v), "")
             if first_text:
                 eff_title = f"{eff_title} {first_text}".strip() if eff_title else first_text
+        if _sohu_title_len(eff_title) < 5:
+            eff_title = f"{eff_title} 精彩图文分享".strip()
         eff_title = eff_title[:72]
-        if len(eff_title) < 5:
-            eff_title = (eff_title + " 精彩内容分享")[:72]
 
         eff_decl = (creation_declaration or "").strip() or "无需声明"
         if eff_decl not in SOHU_DECLARATION_OPTIONS:
@@ -625,32 +629,82 @@ class SohuPlatform(BasePlatform):
                     await asyncio.sleep(2)
                     return True
 
-                # 正式发布
-                pub_btn = page.locator("li.publish-report-btn", has_text="发布").first
+                # 正式发布（部分文章如不足 200 字会弹出 .win-mask 二次确认框「确认发布文章么？→ 确定」）
+                pub_btn = page.locator('li[report-attr*="content-button-commit"]').first
+                if await pub_btn.count() == 0:
+                    pub_btn = page.locator("li.publish-report-btn", has_text="发布").first
                 if await pub_btn.count() == 0:
                     pub_btn = page.get_by_text("发布", exact=True).first
-                pub_result = {}
-                try:
-                    async with page.expect_response(
-                        lambda r: r.request.method == "POST"
-                        and "/mpbp/bp/news/v4/news/" in r.url
-                        and "/draft/" not in r.url,
-                        timeout=20000,
-                    ) as resp_info:
-                        await pub_btn.click(timeout=8000)
-                    pub_result = await (await resp_info.value).json()
-                except Exception as exc:
-                    logger.info("[sohu article] 未截获标准发布响应（将检查页面状态）: %s", exc)
 
+                pub_captured = {"body": None, "url": ""}
+
+                async def _capture_pub_resp(resp):
+                    url = resp.url or ""
+                    if (
+                        resp.request.method in ("POST", "PUT")
+                        and "/mpbp/bp/news/" in url
+                        and "/draft" not in url
+                        and "/users/news" not in url
+                    ):
+                        try:
+                            pub_captured["body"] = await resp.json()
+                            pub_captured["url"] = url
+                        except Exception:
+                            pass
+
+                page.on("response", lambda r: asyncio.create_task(_capture_pub_resp(r)))
+
+                await pub_btn.click(timeout=8000)
+                await asyncio.sleep(1.5)
+
+                # 检测二次确认弹窗（如「确认发布文章么？」）并点「确定」
+                for _ in range(3):
+                    if pub_captured["body"] is not None:
+                        break
+                    confirm_btn = page.locator(".win-mask").get_by_text("确定", exact=True).first
+                    try:
+                        if await confirm_btn.count() > 0 and await confirm_btn.is_visible():
+                            logger.info("[sohu article] 检测到发布二次确认弹窗，点击「确定」")
+                            await confirm_btn.click(timeout=5000)
+                            await asyncio.sleep(1.5)
+                            break
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.5)
+
+                # 等待发布 API 响应或页面跳转（最长 20s；若弹出错误 toast 立即抛出）
+                deadline = asyncio.get_event_loop().time() + 20
+                while asyncio.get_event_loop().time() < deadline:
+                    if pub_captured["body"] is not None:
+                        break
+                    if "addarticle" not in (page.url or "").lower():
+                        break
+                    try:
+                        err_toast = page.locator(".el-message--error .el-message__content").first
+                        if await err_toast.count() > 0 and await err_toast.is_visible():
+                            toast_txt = (await err_toast.inner_text()).strip()
+                            if toast_txt:
+                                raise RuntimeError(f"搜狐号页面校验提示: {toast_txt}")
+                    except RuntimeError:
+                        raise
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.5)
+
+                pub_result = pub_captured["body"]
                 if pub_result:
                     if pub_result.get("success") is True or pub_result.get("code") == 2000000:
-                        logger.info("[sohu article] 文章发布成功: data=%s", pub_result.get("data"))
+                        logger.info(
+                            "[sohu article] 文章发布成功 (%s): data=%s",
+                            pub_captured["url"],
+                            pub_result.get("data"),
+                        )
                         return True
                     raise RuntimeError(
                         f"搜狐号文章发布失败: code={pub_result.get('code')} {pub_result.get('msg', '')}"
                     )
 
-                await asyncio.sleep(3)
+                await asyncio.sleep(2)
                 if "addarticle" not in (page.url or "").lower():
                     logger.info("[sohu article] 页面已跳转至 %s，视为发布成功", page.url)
                     return True
@@ -681,6 +735,7 @@ class SohuPlatform(BasePlatform):
             page = await context.new_page()
             captured_aid = {"val": ""}
             captured_news = {"body": None}
+            captured_headers = {}
 
             async def _on_resp(resp):
                 url = resp.url or ""
@@ -691,6 +746,10 @@ class SohuPlatform(BasePlatform):
                         captured_aid["val"] = qs["accountId"][0]
                 if "/mpbp/bp/news/v4/users/news?" in url and resp.status == 200:
                     try:
+                        hdrs = resp.request.headers or {}
+                        for hk in ("sp-cm", "dv-id", "x-requested-with"):
+                            if hdrs.get(hk):
+                                captured_headers[hk] = hdrs[hk]
                         captured_news["body"] = await resp.json()
                     except Exception:
                         pass
@@ -710,21 +769,24 @@ class SohuPlatform(BasePlatform):
                 body = captured_news["body"]
                 aid = captured_aid["val"]
                 ps = max(1, min(int(limit or 20), 50))
-                if (not body or ps > 10) and aid:
-                    body = await page.evaluate(
-                        """async ({aid, ps}) => {
+                if (not body or ps > 10) and aid and captured_headers:
+                    extra_body = await page.evaluate(
+                        """async ({aid, ps, headers}) => {
                             const url = `/mpbp/bp/news/v4/users/news?psize=${ps}&newsType=0&statusType=1&columnId=&pno=1&streamId=&accountId=${aid}`;
-                            const r = await fetch(url, {credentials: 'include'});
+                            const r = await fetch(url, {credentials: 'include', headers});
                             return await r.json();
                         }""",
-                        {"aid": aid, "ps": ps},
+                        {"aid": aid, "ps": ps, "headers": captured_headers},
                     )
+                    if isinstance(extra_body, dict) and (extra_body.get("success") or extra_body.get("data")):
+                        body = extra_body
 
                 if not isinstance(body, dict):
                     return []
                 data = body.get("data") or {}
                 raw_items = (
-                    data.get("list")
+                    data.get("news")
+                    or data.get("list")
                     or data.get("content")
                     or data.get("newsList")
                     or (data if isinstance(data, list) else [])
@@ -746,7 +808,14 @@ class SohuPlatform(BasePlatform):
                     elif not url and item_aid:
                         url = f"https://www.sohu.com/a/{wid}_{item_aid}"
 
-                    pub_ts = it.get("publicTime") or it.get("publishTime") or it.get("updateTime") or ""
+                    pub_ts = (
+                        it.get("postTime")
+                        or it.get("publicTime")
+                        or it.get("publishTime")
+                        or it.get("createdTime")
+                        or it.get("modifiedTime")
+                        or ""
+                    )
                     pub_time = ""
                     if isinstance(pub_ts, (int, float)) and pub_ts > 0:
                         ts_sec = pub_ts / 1000.0 if pub_ts > 1e12 else pub_ts
@@ -763,10 +832,10 @@ class SohuPlatform(BasePlatform):
                         "title": (it.get("title") or "").strip(),
                         "publish_time": pub_time,
                         "url": url,
-                        "views": it.get("pv") or it.get("readCount") or it.get("viewCount"),
+                        "views": it.get("pv") if it.get("pv") is not None else (it.get("readCount") or it.get("viewCount")),
                         "likes": it.get("likeCount") or it.get("praiseCount"),
                         "favorites": it.get("collectCount"),
-                        "comments": it.get("commentCount"),
+                        "comments": it.get("cmt") if it.get("cmt") is not None else it.get("commentCount"),
                         "share": it.get("shareCount"),
                     })
                 logger.info("[sohu list_works] 抓到 %d 篇文章", len(works))
